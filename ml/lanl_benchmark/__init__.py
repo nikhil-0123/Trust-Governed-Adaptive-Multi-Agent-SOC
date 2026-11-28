@@ -40,8 +40,24 @@ from .pipeline import (
     build_lanl_block_parquet_dataset,
     lanl_chronological_split_with_embargo,
 )
+from .dataset_ops import (
+    ACCEPTED_LANL_MANIFEST_SHA256,
+    DEFAULT_PILOT_BLOCK_BOUNDS,
+    DEFAULT_SUBSET_BLOCK_BOUNDS,
+    LanlExtractBlockBounds,
+    build_reproducible_lanl_subset,
+    extract_lanl_contiguous_blocks,
+    verify_accepted_lanl_dataset,
+)
 
 __all__ = [
+    "ACCEPTED_LANL_MANIFEST_SHA256",
+    "DEFAULT_PILOT_BLOCK_BOUNDS",
+    "DEFAULT_SUBSET_BLOCK_BOUNDS",
+    "LanlExtractBlockBounds",
+    "build_reproducible_lanl_subset",
+    "extract_lanl_contiguous_blocks",
+    "verify_accepted_lanl_dataset",
     "LANL_SCHEMA_VERSION",
     "LANL_FEATURE_COLUMNS",
     "LANL_AVAILABILITY_COLUMNS",
