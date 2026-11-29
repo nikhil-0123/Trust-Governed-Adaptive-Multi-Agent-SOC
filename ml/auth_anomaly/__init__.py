@@ -34,7 +34,9 @@ from .collector import (
     validate_isolated_ml_paths,
 )
 from .scenarios import (
+    SCENARIO_SCHEMA_VERSION,
     CoverageStatus,
+    LabelUncertainty,
     ScenarioFamily,
     ScenarioRecord,
     create_pseudonymized_scenario,
@@ -42,8 +44,10 @@ from .scenarios import (
     save_scenario_manifest,
     scenario_manifest_to_label_assignments,
     validate_scenario_manifest,
+    validate_v2_pilot_manifest,
 )
 from .splitting import (
+    assess_pilot_and_training_readiness,
     chronological_split_with_embargo,
     scenario_grouped_split,
     combined_chronological_scenario_split,
@@ -77,7 +81,9 @@ __all__ = [
     "OfflineCollectionSummary",
     "OfflineSecurityAuthCollector",
     "validate_isolated_ml_paths",
+    "SCENARIO_SCHEMA_VERSION",
     "CoverageStatus",
+    "LabelUncertainty",
     "ScenarioFamily",
     "ScenarioRecord",
     "create_pseudonymized_scenario",
@@ -85,6 +91,8 @@ __all__ = [
     "save_scenario_manifest",
     "scenario_manifest_to_label_assignments",
     "validate_scenario_manifest",
+    "validate_v2_pilot_manifest",
+    "assess_pilot_and_training_readiness",
     "chronological_split_with_embargo",
     "scenario_grouped_split",
     "combined_chronological_scenario_split",

@@ -25,4 +25,18 @@ python -m ml.lanl_benchmark verify-compat      # Prove validation prediction/met
 python -m ml.lanl_benchmark generate-report    # Render comparative Markdown benchmark summary from results JSON
 ```
 
-Held-out `test` evaluation pins external artifact hashes and frozen thresholds in [`phase3c_evaluation_spec_v1.0.0.json`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/lanl_benchmark/phase3c_evaluation_spec_v1.0.0.json), reserves an atomic single-shot lock under `<artifacts-dir>/execution_locks/`, and evaluates both `primary_strict` and `sensitivity_inclusive` test splits in one authorized run.
+Held-out `test` evaluation (`phase3c_test_81970c7366b2e8cee6fd0151`) is permanently closed (`status: COMPLETED`) using [`phase3c_evaluation_spec_v1.0.0.json`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/lanl_benchmark/phase3c_evaluation_spec_v1.0.0.json) (`D:\TGAM-SOC-Datasets\lanl_cyber1\artifacts\phase3c_v1.0.0\`). Preserved non-sensitive results and limitations live in [`ml/lanl_benchmark/PHASE3C_SUMMARY.md`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/lanl_benchmark/PHASE3C_SUMMARY.md). No further LANL training or held-out re-evaluation is permitted.
+
+## Native Windows Authentication Lab CLI (`ml.auth_anomaly`)
+
+Invoke offline native lab readiness, read-only Security log export, scenario verification, dataset assembly, and pilot audits safely isolated from production `windows-telemetry/` and `SOC/` paths:
+
+```text
+python -m ml.auth_anomaly readiness           # Non-mutating host/VM audit, Security channel size, & clock check
+python -m ml.auth_anomaly collect             # Incremental read-only Security 4624/4625 JSONL export (--dry-run supported)
+python -m ml.auth_anomaly validate-scenarios  # Enforce v2 independent scenario ledger fields & positive evidence refs
+python -m ml.auth_anomaly build-dataset       # Build HMAC-pseudonymized auth_anomaly_features_v1 JSONL/Parquet + quarantine
+python -m ml.auth_anomaly audit-pilot         # Verify SHA-256, schema invariants, & pilot vs training readiness gates
+```
+
+See [`ml/auth_anomaly/LAB_SETUP_AND_COLLECTION_GUIDE.md`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/auth_anomaly/LAB_SETUP_AND_COLLECTION_GUIDE.md) for workstation sizing, VirtualBox isolation, disposable account rules, and owner-approval gates before running Phase 3B-L.2 captures.

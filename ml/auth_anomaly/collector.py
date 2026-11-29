@@ -7,6 +7,7 @@ checkpoints, agent_identity.json, outbox.db, and soc_central.db.
 """
 
 from collections import deque
+from contextlib import ExitStack, closing
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
 import hashlib
@@ -14,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import xml.etree.ElementTree as ET
@@ -74,6 +76,9 @@ def validate_isolated_ml_paths(state_dir: Path, output_dir: Path) -> None:
         forbidden_roots.append(Path(os.environ["WINDOWS_CHECKPOINT_DIR"]).resolve())
 
     for target in (resolved_state, resolved_out):
+        if any(".tgam-mode-" in path.name.lower() or any(path.glob(".tgam-owner-*"))
+               for path in (target, *target.parents)):
+            raise CollectorIsolationError("Offline collector overlaps endpoint execution-mode state")
         for root in forbidden_roots:
             try:
                 target.relative_to(root)
@@ -246,6 +251,7 @@ class OfflineCollectionSummary:
     channel_config: Dict[str, Any]
     output_jsonl_path: str
     output_jsonl_sha256: str
+    truncated_by_max_batches: bool = False
 
 
 class OfflineSecurityAuthCollector:
@@ -295,13 +301,135 @@ class OfflineSecurityAuthCollector:
         with open(self.state_file, "r", encoding="utf-8") as f:
             return json.load(f)
 
-    def _save_state_atomic(self, state: Dict[str, Any]) -> None:
-        tmp = self.state_file.with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(state, f, indent=2, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self.state_file)
+    @staticmethod
+    def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("w", encoding="utf-8", newline="\n") as stream:
+            json.dump(data, stream, indent=2, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+
+    def _finish_publication(self, journal: Path) -> Dict[str, Any]:
+        entry = json.loads(journal.read_text(encoding="utf-8"))
+        summary = entry["summary"]
+        output = Path(summary["output_jsonl_path"])
+        if output.resolve().parent != self.output_dir.resolve() or output.suffix != ".jsonl":
+            raise ValueError("Pending capture belongs to another output directory")
+        session = summary["session_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session):
+            raise ValueError("Invalid pending session identifier")
+        pending = output.with_suffix(".jsonl.tmp")
+        source = pending if pending.exists() else output
+        with source.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if digest != summary["output_jsonl_sha256"]:
+            raise DiscontinuityError("Pending capture digest mismatch; checkpoint retained")
+        if source == pending:
+            os.replace(pending, output)
+        self._write_json_atomic(self.output_dir / f"collection_session_{session}.json", summary)
+        self._write_json_atomic(self.state_file, entry["state"])
+        journal.unlink()
+        return summary
+
+    def assess_readiness(self, min_recommended_log_bytes: int = 134_217_728) -> Dict[str, Any]:
+        """
+        Non-throwing read-only readiness probe for Phase 3B-L collection hosts.
+        Captures Security channel config, query capability, audit policy access,
+        timezone, and clock sync status without mutating OS settings or requesting UAC.
+        """
+        report: Dict[str, Any] = {
+            "checked_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "state_dir": str(self.state_dir),
+            "output_dir": str(self.output_dir),
+            "paths_isolated": True,
+            "channel_config": {},
+            "channel_config_error": None,
+            "security_log_readable": False,
+            "security_query_error": None,
+            "earliest_record_id": None,
+            "earliest_timestamp_utc": None,
+            "latest_record_id": None,
+            "latest_timestamp_utc": None,
+            "audit_policy_readable": False,
+            "audit_policy": {},
+            "audit_policy_error": None,
+            "timezone": None,
+            "clock_sync_source": None,
+            "clock_synchronized": None,
+            "log_size_adequate": False,
+            "ready_for_collection": False,
+            "blockers": [],
+        }
+
+        try:
+            gl_raw = self._run_cmd(["wevtutil", "gl", "Security"])
+            cfg = parse_wevtutil_gl_security(gl_raw)
+            report["channel_config"] = cfg
+            max_bytes = int(cfg.get("max_size_bytes") or 0)
+            report["log_size_adequate"] = max_bytes >= min_recommended_log_bytes
+            if not cfg.get("enabled", False):
+                report["blockers"].append("Security channel is disabled")
+            if max_bytes < min_recommended_log_bytes:
+                report["blockers"].append(
+                    f"Security maxSize ({max_bytes} B) < recommended {min_recommended_log_bytes} B for overwrite safety"
+                )
+        except Exception as exc:
+            report["channel_config_error"] = str(exc)
+            report["blockers"].append(f"wevtutil gl Security failed: {exc}")
+
+        try:
+            earliest_raw = self._run_cmd(["wevtutil", "qe", "Security", "/c:1", "/f:xml"])
+            latest_raw = self._run_cmd(["wevtutil", "qe", "Security", "/c:1", "/rd:true", "/f:xml"])
+            earliest_evs = parse_security_auth_xml(earliest_raw)
+            latest_evs = parse_security_auth_xml(latest_raw)
+            report["security_log_readable"] = True
+            if earliest_evs:
+                report["earliest_record_id"] = earliest_evs[0]["record_id"]
+                report["earliest_timestamp_utc"] = earliest_evs[0]["timestamp"]
+            if latest_evs:
+                report["latest_record_id"] = latest_evs[0]["record_id"]
+                report["latest_timestamp_utc"] = latest_evs[0]["timestamp"]
+        except Exception as exc:
+            report["security_query_error"] = str(exc)
+            report["blockers"].append(f"Security event query failed (requires Event Log Readers or elevation): {exc}")
+
+        try:
+            audit_raw = self._run_cmd(["auditpol", "/get", "/category:Logon/Logoff"])
+            policy = parse_auditpol_logon(audit_raw)
+            report["audit_policy_readable"] = True
+            report["audit_policy"] = policy
+            if policy.get("Logon") != "Success and Failure":
+                report["blockers"].append(
+                    f"Audit Logon policy is '{policy.get('Logon', 'unknown')}', expected 'Success and Failure'"
+                )
+        except Exception as exc:
+            report["audit_policy_error"] = str(exc)
+            report["blockers"].append(f"auditpol read failed (SeSecurityPrivilege required): {exc}")
+
+        try:
+            report["timezone"] = self._run_cmd(["tzutil", "/g"]).strip()
+        except Exception:
+            report["timezone"] = None
+
+        try:
+            w32_raw = self._run_cmd(["w32tm", "/query", "/status"])
+            for line in w32_raw.splitlines():
+                lower = line.lower()
+                if lower.startswith("source:"):
+                    report["clock_sync_source"] = line.split(":", 1)[1].strip()
+                elif lower.startswith("leap indicator:"):
+                    val = line.split(":", 1)[1].strip()
+                    report["clock_synchronized"] = "not synchronized" not in val.lower()
+            if report["clock_synchronized"] is False:
+                report["blockers"].append("Windows Time service reports clock not synchronized")
+        except Exception:
+            report["clock_synchronized"] = None
+
+        report["ready_for_collection"] = bool(
+            report["security_log_readable"] and report["channel_config"].get("enabled", False)
+        )
+        return report
 
     def inspect_environment_readiness(self) -> Dict[str, Any]:
         """Executes read-only checks of Security audit policy, log config, bounds, and Event 1102."""
@@ -333,6 +461,29 @@ class OfflineSecurityAuthCollector:
         if not session_id or not str(session_id).strip():
             raise ValueError("session_id must be non-empty")
 
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+            raise ValueError("session_id requires a safe filename component")
+        filename = output_filename or f"security_auth_{session_id}.jsonl"
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\.jsonl", filename):
+            raise ValueError("output_filename must be a local JSONL filename")
+        if max_batches < 1:
+            raise ValueError("max_batches must be positive")
+        journal = self.state_dir / "pending_collection.json"
+        # OS-released SQLite writer locks also serialize different sessions sharing an output directory.
+        with ExitStack() as locks:
+            for directory in sorted({self.state_dir.resolve(), self.output_dir.resolve()}):
+                conn = locks.enter_context(closing(sqlite3.connect(directory / ".collector-lock.sqlite", timeout=0)))
+                conn.execute("BEGIN IMMEDIATE")
+            if journal.exists():
+                recovered = self._finish_publication(journal)
+                if recovered["session_id"] == session_id:
+                    if Path(recovered["output_jsonl_path"]).name != filename:
+                        raise ValueError("Recovered session has a different output filename")
+                    return OfflineCollectionSummary(**recovered)
+            return self._collect_locked(session_id, max_batches, filename, journal)
+
+    def _collect_locked(self, session_id: str, max_batches: int, filename: str,
+                        journal: Path) -> OfflineCollectionSummary:
         collection_start_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         state = self._load_state()
         start_checkpoint = int(state.get("last_record_id", 0))
@@ -379,8 +530,7 @@ class OfflineSecurityAuthCollector:
                     "gap_end_utc": earliest["timestamp"] if earliest else collection_start_utc,
                 })
 
-        fname = output_filename or f"security_auth_{session_id}.jsonl"
-        out_path = self.output_dir / fname
+        out_path = self.output_dir.resolve() / filename
 
         cursor = start_checkpoint
         events_queried = 0
@@ -395,6 +545,7 @@ class OfflineSecurityAuthCollector:
                         existing_records.append(json.loads(line))
                         try:
                             rec_obj = existing_records[-1]
+                            seq = max(seq, int(rec_obj["collection_seq"]))
                             k = f"{rec_obj.get('channel_epoch', epoch)}:{rec_obj.get('record_id')}"
                             if k not in seen_set:
                                 seen_queue.append(k)
@@ -403,7 +554,8 @@ class OfflineSecurityAuthCollector:
                             pass
 
         new_records: List[Dict[str, Any]] = []
-        for _ in range(max_batches):
+        truncated_by_max_batches = False
+        for batch_idx in range(max_batches):
             if latest_rec_id is not None and cursor >= latest_rec_id:
                 break
 
@@ -443,12 +595,17 @@ class OfflineSecurityAuthCollector:
             cursor = max_batch_rec
             if len(batch) < self.batch_size:
                 break
+            if batch_idx == max_batches - 1 and (latest_rec_id is None or cursor < latest_rec_id):
+                truncated_by_max_batches = True
 
-        with open(out_path, "w", encoding="utf-8", newline="\n") as out_f:
+        tmp_out = out_path.with_suffix(".jsonl.tmp")
+        with open(tmp_out, "w", encoding="utf-8", newline="\n") as out_f:
             for item in existing_records + new_records:
                 out_f.write(json.dumps(item, sort_keys=True) + "\n")
-
-        out_hash = hashlib.sha256(out_path.read_bytes()).hexdigest()
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        with tmp_out.open("rb") as stream:
+            out_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         collection_end_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
         # Update persistent collector checkpoint state atomically
@@ -461,7 +618,6 @@ class OfflineSecurityAuthCollector:
             "gaps": state.get("gaps", []) + gap_details,
             "recent_seen_keys": list(seen_queue),
         }
-        self._save_state_atomic(new_state)
 
         summary = OfflineCollectionSummary(
             session_id=session_id,
@@ -484,10 +640,9 @@ class OfflineSecurityAuthCollector:
             channel_config=env["channel_config"],
             output_jsonl_path=str(out_path),
             output_jsonl_sha256=out_hash,
+            truncated_by_max_batches=truncated_by_max_batches,
         )
 
-        manifest_path = self.output_dir / f"collection_session_{session_id}.json"
-        with open(manifest_path, "w", encoding="utf-8", newline="\n") as mf:
-            json.dump(asdict(summary), mf, indent=2, sort_keys=True)
-
+        self._write_json_atomic(journal, {"state": new_state, "summary": asdict(summary)})
+        self._finish_publication(journal)
         return summary

@@ -84,6 +84,7 @@ class LabelAssignment:
     source_ip: Optional[str] = None
     source_ip_pseudonym: Optional[str] = None
     event_ids: Optional[Tuple[str, ...]] = None
+    host_pseudonym: Optional[str] = None
 
     def __post_init__(self):
         if not self.scenario_id or not str(self.scenario_id).strip():

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import os
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -75,7 +76,9 @@ def _match_label(
     source_ip_pseudonym: Optional[str],
     ts_epoch: float,
     labels: Sequence[LabelAssignment],
-) -> LabelAssignment:
+    host_pseudonym: Optional[str] = None,
+    allow_unlabeled: bool = False,
+) -> Optional[LabelAssignment]:
     matches: List[LabelAssignment] = []
     for lbl in labels:
         if lbl.event_ids is not None:
@@ -86,6 +89,8 @@ def _match_label(
             continue
         if lbl.host is not None and lbl.host.lower() != host.lower():
             continue
+        if lbl.host_pseudonym is not None and lbl.host_pseudonym != host_pseudonym:
+            continue
         if lbl.source_ip is not None:
             if not source_ip or lbl.source_ip != source_ip:
                 continue
@@ -95,6 +100,8 @@ def _match_label(
         matches.append(lbl)
 
     if not matches:
+        if allow_unlabeled:
+            return None
         raise ValueError(
             f"Unlabeled event '{event_id}' (host={host}, ip_pseudo={source_ip_pseudonym}, t={ts_epoch}): "
             "offline dataset requires explicit LabelAssignment provenance."
@@ -161,6 +168,7 @@ def build_auth_feature_dataset(
     log_clear_epochs_utc: Optional[Sequence[float]] = None,
     unrecoverable_gaps: Optional[Sequence[Tuple[float, float, str]]] = None,
     created_at_utc_override: Optional[str] = None,
+    quarantine_unlabeled_path: Optional[Path] = None,
 ) -> Tuple[List[AuthDatasetRow], DatasetManifest]:
     """
     Executes deterministic offline dataset preparation:
@@ -258,6 +266,7 @@ def build_auth_feature_dataset(
     sorted_gaps = sorted(unrecoverable_gaps or [], key=lambda g: (g[1], g[0]))
 
     rows: List[AuthDatasetRow] = []
+    quarantined_records: List[Dict[str, Any]] = []
     excluded_count = 0
     duplicate_count = 0
     label_dist = {"0": 0, "1": 0}
@@ -289,7 +298,9 @@ def build_auth_feature_dataset(
             excluded_count += 1
             continue
 
+        host_pseudo = pseudonymize_identifier(canon.destination_host, config.pseudonymization_salt, "host") or "host_unknown"
         ip_pseudo = pseudonymize_identifier(canon.source_ip, config.pseudonymization_salt, "ip")
+        acct_pseudo = pseudonymize_identifier(canon.target_account_id, config.pseudonymization_salt, "acct")
         lbl = _match_label(
             event_id=canon.event_id,
             host=canon.destination_host,
@@ -297,7 +308,28 @@ def build_auth_feature_dataset(
             source_ip_pseudonym=ip_pseudo,
             ts_epoch=canon.timestamp_epoch,
             labels=label_assignments,
+            host_pseudonym=host_pseudo,
+            allow_unlabeled=quarantine_unlabeled_path is not None,
         )
+        if lbl is None:
+            quarantined_records.append(
+                {
+                    "event_id": canon.event_id,
+                    "raw_record_id": canon.raw_record_id,
+                    "timestamp_utc": _parse_iso_utc(canon.timestamp_epoch),
+                    "timestamp_epoch": canon.timestamp_epoch,
+                    "host_pseudonym": host_pseudo,
+                    "source_ip_pseudonym": ip_pseudo,
+                    "account_pseudonym": acct_pseudo,
+                    "windows_event_id": int(contract_ev["evidence"]["windows_event_id"]),
+                    "logon_type": float(canon.logon_type) if canon.logon_type is not None else None,
+                    "can_predict": can_predict,
+                    "telemetry_origin": raw_origin,
+                    "quarantine_reason": "AMBIGUOUS_OR_UNSCOPED_OBSERVATION",
+                }
+            )
+            excluded_count += 1
+            continue
 
         if raw_is_sim and lbl.telemetry_origin == "genuine_windows":
             raise ValueError(
@@ -416,7 +448,22 @@ def build_auth_feature_dataset(
     )
 
     manifest_path = output_dir / f"{config.dataset_name}_v{config.dataset_version}.manifest.json"
-    with open(manifest_path, "w", encoding="utf-8", newline="\n") as mf:
+    manifest_tmp = manifest_path.with_suffix(".json.tmp")
+    with open(manifest_tmp, "w", encoding="utf-8", newline="\n") as mf:
         json.dump(asdict(manifest), mf, indent=2, sort_keys=True)
+        mf.flush()
+        os.fsync(mf.fileno())
+    os.replace(manifest_tmp, manifest_path)
+
+    if quarantine_unlabeled_path is not None:
+        q_path = Path(quarantine_unlabeled_path)
+        q_path.parent.mkdir(parents=True, exist_ok=True)
+        q_tmp = q_path.with_suffix(".jsonl.tmp")
+        with open(q_tmp, "w", encoding="utf-8", newline="\n") as qf:
+            for qitem in quarantined_records:
+                qf.write(json.dumps(qitem, sort_keys=True) + "\n")
+            qf.flush()
+            os.fsync(qf.fileno())
+        os.replace(q_tmp, q_path)
 
     return rows, manifest
