@@ -104,6 +104,14 @@ export function AnalysisPage({
   const recommendations = parsedOutput?.recommendations || [];
   const uncertainty = parsedOutput?.uncertainty || null;
   const assessmentSnapshot = parsedOutput?.assessment_snapshot || null;
+  const reasoningProvenance = parsedOutput?.reasoning_provenance || null;
+  const isRealLocalLlm = reasoningProvenance?.real_local_inference === true;
+  const isMockFallback = reasoningProvenance?.fallback_used === true;
+  const provenanceBadgeLabel = isRealLocalLlm
+    ? 'Real Local LLM'
+    : isMockFallback
+      ? 'Mock Fallback'
+      : 'Deterministic Mock';
 
   // Filtered claims based on tab and search
   const filteredClaims = useMemo(() => {
@@ -456,12 +464,37 @@ export function AnalysisPage({
                       <span>Max Severity:</span>
                       <span className="text-white">{assessmentSnapshot?.input_snapshot?.max_severity ?? activeIncident.max_severity}</span>
                     </div>
-                    <div className="flex justify-between text-slate-400">
-                      <span>Provenance:</span>
-                      <span className="text-purple-300 truncate max-w-[120px]" title={analysis.model_provenance}>
+                    <div className="flex justify-between items-center text-slate-400">
+                      <span>Execution Mode:</span>
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                          isRealLocalLlm
+                            ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700/50'
+                            : isMockFallback
+                              ? 'bg-amber-950/60 text-amber-300 border-amber-700/50'
+                              : 'bg-slate-800 text-slate-300 border-slate-700'
+                        }`}
+                      >
+                        {provenanceBadgeLabel}
+                      </span>
+                    </div>
+                    <div className="flex justify-between gap-2 text-slate-400">
+                      <span className="shrink-0">Provenance:</span>
+                      <span className="text-purple-300 text-right break-all" title={analysis.model_provenance}>
                         {analysis.model_provenance || 'Deterministic'}
                       </span>
                     </div>
+                    {reasoningProvenance?.execution_time_ms !== undefined && (
+                      <div className="flex justify-between text-slate-400">
+                        <span>Graph Latency:</span>
+                        <span className="text-slate-200">{reasoningProvenance.execution_time_ms} ms</span>
+                      </div>
+                    )}
+                    {reasoningProvenance?.fallback_reason && (
+                      <div className="text-[11px] text-amber-300/90 bg-amber-950/30 border border-amber-800/40 rounded p-2 break-words">
+                        Fallback reason: {reasoningProvenance.fallback_reason}
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

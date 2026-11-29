@@ -643,6 +643,36 @@ def get_incident_history(incident_id: str, token: str = Depends(verify_token), d
         historical_decisions=historical_decisions
     )
 
+
+@app.get("/api/v1/reasoning/health")
+def get_reasoning_health(token: str = Depends(verify_token)):
+    """Read-only status of configured LangGraph reasoning workflow and local Ollama daemon."""
+    cfg_path = os.path.join(os.path.dirname(__file__), "reasoning_config.json")
+    cfg = {}
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                cfg = json.load(f)
+        except Exception:
+            cfg = {}
+    provider_name = (os.getenv("TGAM_REASONING_PROVIDER") or cfg.get("provider") or "mock").strip().lower()
+    ollama_cfg = dict(cfg.get("ollama") or {})
+    base_url = (os.getenv("OLLAMA_BASE_URL") or ollama_cfg.get("base_url") or "http://127.0.0.1:11434").strip()
+    model = (os.getenv("OLLAMA_MODEL") or ollama_cfg.get("preferred_model") or cfg.get("model") or "qwen3:4b").strip()
+    from app.reasoning_provider import OllamaLLMProvider
+    try:
+        ollama_status = OllamaLLMProvider(base_url=base_url).check_health(model=model, timeout_seconds=1.0)
+    except Exception as exc:
+        ollama_status = {"reachable": False, "base_url": base_url, "models": [], "requested_model_present": False, "detail": str(exc)}
+    lg_cfg = dict(cfg.get("langgraph") or {})
+    return {
+        "langgraph_enabled": bool(lg_cfg.get("enabled", True)),
+        "graph_version": lg_cfg.get("graph_version", "langgraph_v1"),
+        "configured_provider": provider_name,
+        "preferred_model": model,
+        "ollama_health": ollama_status,
+    }
+
 @app.post("/api/v1/incidents/{incident_id}/governance/override", status_code=status.HTTP_501_NOT_IMPLEMENTED)
 def override_decision(incident_id: str, req: AnalystOverrideRequest, token: str = Depends(verify_token)):
     raise HTTPException(

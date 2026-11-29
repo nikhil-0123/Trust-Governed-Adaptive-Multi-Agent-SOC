@@ -46,3 +46,41 @@ class FinalAnalysis(BaseModel):
     model_provenance: str
     prompt_versions: Dict[str, Any]
     created_at: str
+    reasoning_provenance: Optional[Dict[str, Any]] = None
+
+
+class AnalysisOutputSchema(BaseModel):
+    """Constrained JSON schema for AnalysisAgent model responses."""
+    claims: List[Claim]
+
+
+class VerificationOutputSchema(BaseModel):
+    """Constrained JSON schema for VerificationAgent model responses."""
+    verification_status: Literal["VERIFIED", "PARTIALLY_VERIFIED", "UNVERIFIED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE"]
+    verification_reason: str
+    supporting_evidence: List[str]
+    contradictory_evidence: List[str]
+    confidence: float = Field(ge=0.0, le=1.0)
+
+
+class SynthesisOutputSchema(BaseModel):
+    """Constrained JSON schema for SynthesisAgent model responses."""
+    incident_summary: str
+    evidence_summary: str
+    verified_claims: List[Claim]
+    rejected_claims: List[Claim]
+    unsupported_claims: List[Claim]
+    verification_results: List[VerificationResult]
+    authoritative_mitre_context: List[Dict[str, Any]]
+    proposed_mitre_context: List[Dict[str, Any]]
+    uncertainty: Dict[str, Any]
+    recommendations: List[Recommendation]
+
+
+class SynthesisCompactOutputSchema(BaseModel):
+    """Compact constrained JSON schema omitting echoed immutable fields to reduce synthesis output latency."""
+    incident_summary: str
+    evidence_summary: str
+    proposed_mitre_context: List[Dict[str, Any]]
+    uncertainty: Dict[str, Any]
+    recommendations: List[Recommendation]

@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 from datetime import datetime, timezone
@@ -5,8 +6,8 @@ from typing import List, Dict, Any, Optional
 
 from pydantic import BaseModel, ValidationError
 
-from app.reasoning_models import Claim, VerificationResult, Recommendation, FinalAnalysis
-from app.reasoning_provider import LLMProvider, LLMProviderError
+from app.reasoning_models import Claim, VerificationResult, Recommendation, FinalAnalysis, SynthesisCompactOutputSchema, SynthesisOutputSchema
+from app.reasoning_provider import LLMProvider, LLMProviderError, OllamaLLMProvider
 
 
 class SynthesisInput(BaseModel):
@@ -45,6 +46,7 @@ class SynthesisAgent:
     def __init__(self, provider: LLMProvider, config: Dict[str, Any]):
         self.provider = provider
         self.config = config
+        self.last_call_metadata: Dict[str, Any] = {}
 
     def synthesize(self, input_data: SynthesisInput) -> FinalAnalysis:
         prompt_versions_map = self.config.get("prompt_versions", {})
@@ -62,17 +64,31 @@ class SynthesisAgent:
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
 
-        # Provider interaction
+        # Provider interaction (use compact schema for local Ollama so immutable arrays are not redundantly generated)
         try:
-            response = self.provider.generate(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                model=model_name,
-                timeout_seconds=timeout
-            )
+            gen_kwargs = {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "model": model_name,
+                "timeout_seconds": timeout,
+            }
+            if "response_format" in inspect.signature(self.provider.generate).parameters:
+                schema_cls = SynthesisCompactOutputSchema if isinstance(self.provider, OllamaLLMProvider) else SynthesisOutputSchema
+                gen_kwargs["response_format"] = schema_cls.model_json_schema()
+            response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error
             raise e
+
+        self.last_call_metadata = {
+            "provider": response.provider,
+            "model": response.model,
+            "request_id": response.request_id,
+            "real_local_inference": bool((response.metadata or {}).get("real_local_inference", response.provider == "ollama")),
+            "eval_count": (response.metadata or {}).get("eval_count"),
+            "prompt_eval_count": (response.metadata or {}).get("prompt_eval_count"),
+            "latency_ms": (response.metadata or {}).get("latency_ms"),
+        }
 
         # JSON Parsing
         try:
@@ -114,9 +130,45 @@ class SynthesisAgent:
                     pass
             return claims
 
-        verified_claims = parse_claims(parsed.get("verified_claims", []))
-        rejected_claims = parse_claims(parsed.get("rejected_claims", []))
-        unsupported_claims = parse_claims(parsed.get("unsupported_claims", []))
+        status_by_claim_id = {vr.claim_id: vr.verification_status for vr in final_verification}
+        uses_compact_claims = (
+            "verified_claims" not in parsed
+            and "rejected_claims" not in parsed
+            and "unsupported_claims" not in parsed
+            and isinstance(self.provider, OllamaLLMProvider)
+        )
+        if uses_compact_claims:
+            verified_claims = []
+            unsupported_claims = []
+            for c in input_data.candidate_claims:
+                c_copy = c.model_copy(deep=True)
+                st = status_by_claim_id.get(c.claim_id)
+                if st in ("VERIFIED", "PARTIALLY_VERIFIED"):
+                    c_copy.status = st
+                    verified_claims.append(c_copy)
+                else:
+                    c_copy.status = st or "UNSUPPORTED"
+                    unsupported_claims.append(c_copy)
+            rejected_claims = [c.model_copy(deep=True) for c in input_data.rejected_claims]
+        else:
+            verified_claims = parse_claims(parsed.get("verified_claims", []))
+            rejected_claims = parse_claims(parsed.get("rejected_claims", []))
+            unsupported_claims = parse_claims(parsed.get("unsupported_claims", []))
+
+            # Enforce verification state alignment: never let Synthesis upgrade UNVERIFIED/CONTRADICTED/INSUFFICIENT claims
+            if status_by_claim_id:
+                aligned_verified = []
+                unsupported_ids = {c.claim_id for c in unsupported_claims}
+                for c in verified_claims:
+                    st = status_by_claim_id.get(c.claim_id)
+                    if st in ("VERIFIED", "PARTIALLY_VERIFIED"):
+                        aligned_verified.append(c)
+                    else:
+                        c.status = st or "UNSUPPORTED"
+                        if c.claim_id not in unsupported_ids:
+                            unsupported_claims.append(c)
+                            unsupported_ids.add(c.claim_id)
+                verified_claims = aligned_verified
 
         # Check invented claim IDs in claims themselves
         all_parsed_claims = verified_claims + rejected_claims + unsupported_claims

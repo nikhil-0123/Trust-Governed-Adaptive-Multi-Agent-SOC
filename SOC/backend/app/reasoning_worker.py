@@ -1,16 +1,18 @@
 import threading
 import json
 import logging
+import os
 import sqlite3
 import uuid
 from datetime import datetime, timezone
 
 from app.database import get_db_connection
-from app.reasoning_provider import MockLLMProvider, LLMProviderError
+from app.reasoning_provider import MockLLMProvider, LLMProviderError, get_llm_provider
 from app.evidence_validator import EvidenceValidator
 from app.reasoning_agents import AnalysisAgent, AnalysisInput, AnalysisAgentParsingError
 from app.reasoning.verification import VerificationAgent, VerificationInput, VerificationAgentParsingError
 from app.reasoning.synthesis import SynthesisAgent, SynthesisInput, SynthesisAgentParsingError
+from app.reasoning.langgraph_workflow import ReasoningWorkflowRunner
 from app.reasoning_models import Claim
 
 logger = logging.getLogger(__name__)
@@ -25,13 +27,11 @@ class ReasoningWorker(threading.Thread):
         super().__init__(daemon=True, name="ReasoningWorker")
         self._stop_event = threading.Event()
         
-        # Load config
         self.config_path = config_path or "app/reasoning_config.json"
         try:
-            import os
             base_dir = os.path.dirname(__file__)
             full_path = os.path.join(base_dir, "reasoning_config.json") if not os.path.isabs(self.config_path) else self.config_path
-            with open(full_path, "r") as f:
+            with open(full_path, "r", encoding="utf-8") as f:
                 self.config = json.load(f)
         except Exception as e:
             logger.error(f"Failed to load reasoning config: {e}")
@@ -46,21 +46,40 @@ class ReasoningWorker(threading.Thread):
                     "synthesis": "synthesis_v1"
                 }
             }
-            
+
+        env_provider = os.getenv("TGAM_REASONING_PROVIDER", "").strip().lower()
+        if env_provider:
+            self.config["provider"] = env_provider
+        env_model = os.getenv("OLLAMA_MODEL", "").strip()
+        if env_model:
+            self.config["model"] = env_model
+        elif self.config.get("provider") == "ollama":
+            ollama_cfg = self.config.get("ollama") if isinstance(self.config.get("ollama"), dict) else {}
+            self.config["model"] = str(ollama_cfg.get("preferred_model") or "qwen3:4b")
+        env_base_url = os.getenv("OLLAMA_BASE_URL", "").strip()
+        if env_base_url:
+            ollama_cfg = dict(self.config.get("ollama") or {})
+            ollama_cfg["base_url"] = env_base_url
+            self.config["ollama"] = ollama_cfg
+
         self.poll_interval = self.config.get("worker", {}).get("poll_interval_seconds", 5)
         self.stale_timeout = self.config.get("worker", {}).get("stale_processing_seconds", 3600)
         self.max_evidence_events = self.config.get("worker", {}).get("max_evidence_events", 100)
-        
-        provider_name = self.config.get("provider", "mock")
-        if provider_name == "mock":
-            self.provider = MockLLMProvider()
-        else:
-            self.provider = MockLLMProvider() # Default back to mock if unknown
-            
+
+        self.provider = get_llm_provider(self.config)
         self.evidence_validator = EvidenceValidator()
         self.analysis_agent = AnalysisAgent(self.provider, self.evidence_validator, self.config)
         self.verification_agent = VerificationAgent(self.provider, self.evidence_validator, self.config)
         self.synthesis_agent = SynthesisAgent(self.provider, self.config)
+        lg_cfg = self.config.get("langgraph") if isinstance(self.config.get("langgraph"), dict) else {}
+        self.use_langgraph = bool(lg_cfg.get("enabled", True))
+        self.workflow_runner = ReasoningWorkflowRunner(
+            analysis_agent=self.analysis_agent,
+            verification_agent=self.verification_agent,
+            synthesis_agent=self.synthesis_agent,
+            evidence_validator=self.evidence_validator,
+            config=self.config,
+        )
 
     def start_worker(self):
         self.start()
@@ -275,83 +294,92 @@ class ReasoningWorker(threading.Thread):
         """, (incident_id,))
         auth_mitre = [dict(r) for r in cursor.fetchall()]
 
-        # ==== STAGE 1: Analysis ====
-        try:
-            analysis_input = AnalysisInput(
-                incident_id=incident_id,
-                assessment_id=assessment_id,
-                incident_summary=incident_context,
-                evidence=evidence_list,
-                entities=[],
-                authoritative_mitre_context=auth_mitre,
-                assessment_snapshot=assessment_snapshot
-            )
-            analysis_result = self.analysis_agent.generate_candidate_claims(analysis_input, conn)
-            accepted_claims = analysis_result.accepted_claims
-            rejected_claims = analysis_result.rejected_claims
-        except LLMProviderError as e:
-            raise Exception(f"PROVIDER_ERROR: {e}")
-        except AnalysisAgentParsingError as e:
-            raise Exception(f"PARSING_ERROR: {e}")
-        except Exception as e:
-            raise Exception(f"UNEXPECTED_ERROR: {e}")
-
-        # ==== STAGE 2: Verification ====
-        verification_results = []
-        for claim in accepted_claims:
-            try:
-                v_input = VerificationInput(
-                    incident_id=incident_id,
-                    assessment_id=assessment_id,
-                    claim=claim,
-                    evidence=evidence_list,
-                    authoritative_mitre_context=auth_mitre,
-                    assessment_snapshot=assessment_snapshot
-                )
-                res = self.verification_agent.verify_claim(v_input, conn)
-                verification_results.append(res)
-            except VerificationAgentParsingError:
-                # Per-claim parsing failure -> mark unsupported gracefully
-                from app.reasoning_models import VerificationResult
-                res = VerificationResult(
-                    claim_id=claim.claim_id,
-                    verification_status="UNVERIFIED",
-                    verification_reason="VALIDATION_ERROR: Claim verification output was malformed.",
-                    supporting_evidence=[],
-                    contradictory_evidence=[],
-                    confidence=0.0,
-                    verifier_agent_id="VerificationAgent"
-                )
-                verification_results.append(res)
-            except LLMProviderError as e:
-                # Global failure
-                raise Exception(f"PROVIDER_ERROR: {e}")
-            except Exception as e:
-                raise Exception(f"UNEXPECTED_ERROR: {e}")
-
-        # ==== STAGE 3: Synthesis ====
+        # ==== STAGES 1–3: LangGraph StateGraph (or sequential compatibility fallback) ====
         analysis_id = str(uuid.uuid4())
-        try:
-            s_input = SynthesisInput(
-                analysis_id=analysis_id,
+        if self.use_langgraph:
+            final_analysis = self.workflow_runner.run(
+                conn=conn,
                 incident_id=incident_id,
                 assessment_id=assessment_id,
                 incident_context=incident_context,
-                evidence=evidence_list,
-                candidate_claims=accepted_claims,
-                rejected_claims=rejected_claims,
-                verification_results=verification_results,
-                authoritative_mitre_context=auth_mitre,
-                proposed_mitre_context=[], # Handled purely by Synthesis output normally
-                assessment_snapshot=assessment_snapshot
+                evidence_list=evidence_list,
+                auth_mitre=auth_mitre,
+                assessment_snapshot=assessment_snapshot,
+                analysis_id=analysis_id,
             )
-            final_analysis = self.synthesis_agent.synthesize(s_input)
-        except SynthesisAgentParsingError as e:
-            raise Exception(f"PARSING_ERROR: {e}")
-        except LLMProviderError as e:
-            raise Exception(f"PROVIDER_ERROR: {e}")
-        except Exception as e:
-            raise Exception(f"UNEXPECTED_ERROR: {e}")
+        else:
+            # Sequential legacy path preserved when langgraph.enabled is false
+            try:
+                analysis_input = AnalysisInput(
+                    incident_id=incident_id,
+                    assessment_id=assessment_id,
+                    incident_summary=incident_context,
+                    evidence=evidence_list,
+                    entities=[],
+                    authoritative_mitre_context=auth_mitre,
+                    assessment_snapshot=assessment_snapshot
+                )
+                analysis_result = self.analysis_agent.generate_candidate_claims(analysis_input, conn)
+                accepted_claims = analysis_result.accepted_claims
+                rejected_claims = analysis_result.rejected_claims
+            except LLMProviderError as e:
+                raise Exception(f"PROVIDER_ERROR: {e}")
+            except AnalysisAgentParsingError as e:
+                raise Exception(f"PARSING_ERROR: {e}")
+            except Exception as e:
+                raise Exception(f"UNEXPECTED_ERROR: {e}")
+
+            verification_results = []
+            for claim in accepted_claims:
+                try:
+                    v_input = VerificationInput(
+                        incident_id=incident_id,
+                        assessment_id=assessment_id,
+                        claim=claim,
+                        evidence=evidence_list,
+                        authoritative_mitre_context=auth_mitre,
+                        assessment_snapshot=assessment_snapshot
+                    )
+                    res = self.verification_agent.verify_claim(v_input, conn)
+                    verification_results.append(res)
+                except VerificationAgentParsingError:
+                    from app.reasoning_models import VerificationResult
+                    res = VerificationResult(
+                        claim_id=claim.claim_id,
+                        verification_status="UNVERIFIED",
+                        verification_reason="VALIDATION_ERROR: Claim verification output was malformed.",
+                        supporting_evidence=[],
+                        contradictory_evidence=[],
+                        confidence=0.0,
+                        verifier_agent_id="VerificationAgent"
+                    )
+                    verification_results.append(res)
+                except LLMProviderError as e:
+                    raise Exception(f"PROVIDER_ERROR: {e}")
+                except Exception as e:
+                    raise Exception(f"UNEXPECTED_ERROR: {e}")
+
+            try:
+                s_input = SynthesisInput(
+                    analysis_id=analysis_id,
+                    incident_id=incident_id,
+                    assessment_id=assessment_id,
+                    incident_context=incident_context,
+                    evidence=evidence_list,
+                    candidate_claims=accepted_claims,
+                    rejected_claims=[],
+                    verification_results=verification_results,
+                    authoritative_mitre_context=auth_mitre,
+                    proposed_mitre_context=[],
+                    assessment_snapshot=assessment_snapshot
+                )
+                final_analysis = self.synthesis_agent.synthesize(s_input)
+            except SynthesisAgentParsingError as e:
+                raise Exception(f"PARSING_ERROR: {e}")
+            except LLMProviderError as e:
+                raise Exception(f"PROVIDER_ERROR: {e}")
+            except Exception as e:
+                raise Exception(f"UNEXPECTED_ERROR: {e}")
             
         # ==== STAGE 4: Final DB Persistence (Transaction B) ====
         try:

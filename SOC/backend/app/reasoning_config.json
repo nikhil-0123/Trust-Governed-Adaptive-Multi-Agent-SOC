@@ -1,12 +1,29 @@
 {
   "provider": "mock",
   "model": "test-model",
-  "timeout_seconds": 30,
+  "timeout_seconds": 120,
   "max_evidence_events": 100,
   "stale_processing_timeout_seconds": 300,
   "prompt_versions": {
     "analysis": "analysis_v1",
     "verification": "verification_v1",
     "synthesis": "synthesis_v1"
+  },
+  "ollama": {
+    "base_url": "http://127.0.0.1:11434",
+    "preferred_model": "qwen3:4b",
+    "alternative_model": "qwen3:1.7b",
+    "num_ctx": 4096,
+    "max_tokens": 1024,
+    "max_retries": 1,
+    "max_prompt_chars": 48000,
+    "fallback_to_mock": true
+  },
+  "langgraph": {
+    "enabled": true,
+    "graph_version": "langgraph_v1",
+    "recursion_limit": 10,
+    "max_node_retries": 1,
+    "max_claims_to_verify": 25
   }
 }

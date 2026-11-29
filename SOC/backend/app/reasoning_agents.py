@@ -1,3 +1,4 @@
+import inspect
 import json
 import os
 import sqlite3
@@ -5,7 +6,7 @@ from typing import List, Dict, Any
 
 from pydantic import BaseModel, ValidationError
 
-from app.reasoning_models import Claim
+from app.reasoning_models import AnalysisOutputSchema, Claim
 from app.reasoning_provider import LLMProvider, LLMProviderError
 from app.evidence_validator import EvidenceValidator
 
@@ -53,6 +54,7 @@ class AnalysisAgent:
         self.provider = provider
         self.validator = validator
         self.config = config
+        self.last_call_metadata: Dict[str, Any] = {}
 
     def generate_candidate_claims(self, input_data: AnalysisInput, conn: sqlite3.Connection) -> AnalysisResult:
         # Enforce max evidence limit strictly
@@ -77,17 +79,30 @@ class AnalysisAgent:
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
 
-        # Provider interaction
+        # Provider interaction (pass JSON schema when provider supports response_format)
         try:
-            response = self.provider.generate(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                model=model_name,
-                timeout_seconds=timeout
-            )
+            gen_kwargs = {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "model": model_name,
+                "timeout_seconds": timeout,
+            }
+            if "response_format" in inspect.signature(self.provider.generate).parameters:
+                gen_kwargs["response_format"] = AnalysisOutputSchema.model_json_schema()
+            response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error without fabricating claims
             raise e
+
+        self.last_call_metadata = {
+            "provider": response.provider,
+            "model": response.model,
+            "request_id": response.request_id,
+            "real_local_inference": bool((response.metadata or {}).get("real_local_inference", response.provider == "ollama")),
+            "eval_count": (response.metadata or {}).get("eval_count"),
+            "prompt_eval_count": (response.metadata or {}).get("prompt_eval_count"),
+            "latency_ms": (response.metadata or {}).get("latency_ms"),
+        }
 
         # JSON Parsing
         try:

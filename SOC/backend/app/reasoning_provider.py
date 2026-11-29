@@ -1,6 +1,11 @@
 import abc
 import hashlib
-from typing import Dict, Any, Optional
+import json
+import time
+import urllib.parse
+import uuid
+from typing import Dict, Any, Optional, Tuple, Union
+import httpx
 from pydantic import BaseModel
 
 class LLMProviderError(Exception):
@@ -38,7 +43,8 @@ class LLMProvider(abc.ABC):
         system_prompt: str,
         user_prompt: str,
         model: str,
-        timeout_seconds: int
+        timeout_seconds: int,
+        response_format: Optional[Union[str, Dict[str, Any]]] = None,
     ) -> ProviderResponse:
         """
         Generate raw model output from given prompts.
@@ -337,7 +343,8 @@ class MockLLMProvider(LLMProvider):
         system_prompt: str,
         user_prompt: str,
         model: str,
-        timeout_seconds: int
+        timeout_seconds: int,
+        response_format: Optional[Union[str, Dict[str, Any]]] = None,
     ) -> ProviderResponse:
         
         self._validate_inputs(system_prompt, user_prompt, model, timeout_seconds)
@@ -361,13 +368,180 @@ class MockLLMProvider(LLMProvider):
             metadata={"deterministic": True}
         )
 
+class _NonRetryableProviderError(LLMProviderError):
+    """Raised on deterministic 4xx client errors that should not be retried."""
+
+
+class OllamaLLMProvider(LLMProvider):
+    """
+    Local-only Ollama HTTP provider bound strictly to loopback (127.0.0.1 / localhost).
+    Executes no tools, restricts prompt/output sizes, and enforces JSON structured outputs.
+    """
+    _ALLOWED_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:11434",
+        num_ctx: int = 8192,
+        max_tokens: int = 2048,
+        max_retries: int = 1,
+        max_prompt_chars: int = 48000,
+    ):
+        clean_url = (base_url or "http://127.0.0.1:11434").strip().rstrip("/")
+        parsed = urllib.parse.urlparse(clean_url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https") or host not in self._ALLOWED_LOOPBACK_HOSTS:
+            raise LLMProviderConfigurationError(
+                f"OllamaLLMProvider must bind to loopback only (127.0.0.1/localhost), got '{base_url}'"
+            )
+        self.base_url = clean_url
+        self.num_ctx = max(1024, min(int(num_ctx), 32768))
+        self.max_tokens = max(128, min(int(max_tokens), 8192))
+        self.max_retries = max(0, min(int(max_retries), 3))
+        self.max_prompt_chars = max(2000, min(int(max_prompt_chars), 128000))
+
+    @staticmethod
+    def _strip_markdown_fences(raw_text: str) -> str:
+        text = (raw_text or "").strip()
+        if text.startswith("```"):
+            lines = text.splitlines()
+            if len(lines) >= 2 and lines[0].startswith("```"):
+                lines = lines[1:]
+                if lines and lines[-1].strip() == "```":
+                    lines = lines[:-1]
+                return "\n".join(lines).strip()
+        return text
+
+    def check_health(self, model: Optional[str] = None, timeout_seconds: float = 2.0) -> Dict[str, Any]:
+        """Non-mutating check of local Ollama daemon availability and installed model tags."""
+        url = f"{self.base_url}/api/tags"
+        try:
+            with httpx.Client(timeout=timeout_seconds, trust_env=False) as client:
+                resp = client.get(url)
+            if resp.status_code != 200:
+                return {
+                    "reachable": False,
+                    "base_url": self.base_url,
+                    "models": [],
+                    "requested_model_present": False,
+                    "detail": f"HTTP {resp.status_code}",
+                }
+            data = resp.json()
+            models = [m.get("name") for m in data.get("models", []) if isinstance(m, dict) and m.get("name")]
+            has_model = bool(model and any(m == model or m.split(":")[0] == model for m in models)) if model else False
+            return {
+                "reachable": True,
+                "base_url": self.base_url,
+                "models": models,
+                "requested_model_present": has_model,
+                "detail": "ok",
+            }
+        except Exception as exc:
+            return {
+                "reachable": False,
+                "base_url": self.base_url,
+                "models": [],
+                "requested_model_present": False,
+                "detail": str(exc),
+            }
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model: str,
+        timeout_seconds: int,
+        response_format: Optional[Union[str, Dict[str, Any]]] = None,
+    ) -> ProviderResponse:
+        self._validate_inputs(system_prompt, user_prompt, model, timeout_seconds)
+        if len(system_prompt) + len(user_prompt) > self.max_prompt_chars:
+            raise LLMProviderError(
+                f"Bounded prompt size exceeded ({len(system_prompt) + len(user_prompt)} > {self.max_prompt_chars} chars)"
+            )
+
+        schema_format = response_format if isinstance(response_format, (dict, str)) else "json"
+        payload = {
+            "model": model.strip(),
+            "stream": False,
+            "format": schema_format,
+            "think": False,
+            "options": {
+                "temperature": 0.0,
+                "num_ctx": self.num_ctx,
+                "num_predict": self.max_tokens,
+            },
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        last_exc: Optional[Exception] = None
+        url = f"{self.base_url}/api/chat"
+        for attempt in range(self.max_retries + 1):
+            t0 = time.perf_counter()
+            try:
+                with httpx.Client(timeout=float(timeout_seconds), trust_env=False) as client:
+                    resp = client.post(url, json=payload)
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                if resp.status_code >= 500 or resp.status_code == 429:
+                    raise LLMProviderError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
+                if resp.status_code != 200:
+                    raise _NonRetryableProviderError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
+
+                body = resp.json()
+                msg = body.get("message") if isinstance(body, dict) else None
+                raw_content = msg.get("content") if isinstance(msg, dict) else None
+                if not isinstance(raw_content, str) or not raw_content.strip():
+                    raise LLMProviderError("Ollama returned empty or invalid message.content")
+                clean_content = self._strip_markdown_fences(raw_content)
+
+                return ProviderResponse(
+                    content=clean_content,
+                    provider="ollama",
+                    model=model.strip(),
+                    request_id=f"ollama-{uuid.uuid4().hex[:16]}",
+                    metadata={
+                        "deterministic": False,
+                        "real_local_inference": True,
+                        "base_url": self.base_url,
+                        "latency_ms": latency_ms,
+                        "attempt": attempt + 1,
+                        "eval_count": body.get("eval_count"),
+                        "prompt_eval_count": body.get("prompt_eval_count"),
+                    },
+                )
+            except httpx.TimeoutException as exc:
+                last_exc = LLMProviderTimeoutError(f"Ollama request timed out after {timeout_seconds}s: {exc}")
+            except httpx.RequestError as exc:
+                last_exc = LLMProviderError(f"Ollama connection error at {self.base_url}: {exc}")
+            except _NonRetryableProviderError:
+                raise
+            except LLMProviderError as exc:
+                last_exc = exc
+            except json.JSONDecodeError as exc:
+                last_exc = LLMProviderError(f"Ollama returned non-JSON HTTP envelope: {exc}")
+
+        assert last_exc is not None
+        raise last_exc
+
+
 def get_llm_provider(config: Dict[str, Any]) -> LLMProvider:
     """Factory to instantiate the appropriate provider based on config."""
-    provider_name = config.get("provider")
-    
+    provider_name = str(config.get("provider", "")).strip().lower()
+
     if provider_name == "mock":
-        # Check if we should inject a specific simulated response
         mock_response = config.get("mock_response", '{"claims":[]}')
         return MockLLMProvider(response=mock_response)
-    
-    raise LLMProviderConfigurationError(f"Unsupported provider requested: {provider_name}")
+
+    if provider_name == "ollama":
+        ollama_cfg = config.get("ollama") if isinstance(config.get("ollama"), dict) else {}
+        return OllamaLLMProvider(
+            base_url=str(ollama_cfg.get("base_url") or config.get("ollama_base_url") or "http://127.0.0.1:11434"),
+            num_ctx=int(ollama_cfg.get("num_ctx", config.get("num_ctx", 8192))),
+            max_tokens=int(ollama_cfg.get("max_tokens", config.get("max_tokens", 2048))),
+            max_retries=int(ollama_cfg.get("max_retries", config.get("max_retries", 1))),
+            max_prompt_chars=int(ollama_cfg.get("max_prompt_chars", config.get("max_prompt_chars", 48000))),
+        )
+
+    raise LLMProviderConfigurationError(f"Unsupported provider requested: {config.get('provider')}")
