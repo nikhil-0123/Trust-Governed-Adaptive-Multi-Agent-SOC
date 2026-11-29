@@ -9,6 +9,7 @@ from .health import HealthMonitor
 
 class TelemetryRuntime:
     def __init__(self):
+        config.claim_state_directory()
         self.start_time = time.time()
         self.logger = setup_logger(config.app_name, config.log_level, config.data_dir)
         self.identity: Optional[AgentIdentity] = None

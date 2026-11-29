@@ -1,7 +1,12 @@
 import logging
 from typing import List, Dict, Any, Optional
 from .models import DetectionResult
-from .rules import LinuxSSHBruteForceRule, LinuxSuspiciousSudoRule
+from .rules import (
+    LinuxSSHBruteForceRule,
+    LinuxSuspiciousNetworkRule,
+    LinuxSuspiciousProcessRule,
+    LinuxSuspiciousSudoRule,
+)
 
 class DetectionEngine:
     """
@@ -12,7 +17,9 @@ class DetectionEngine:
         self.logger = logger or logging.getLogger("DetectionEngine")
         self.rules = [
             LinuxSSHBruteForceRule(),
-            LinuxSuspiciousSudoRule()
+            LinuxSuspiciousSudoRule(),
+            LinuxSuspiciousProcessRule(),
+            LinuxSuspiciousNetworkRule(),
         ]
 
     def process_event(self, normalized_event: Dict[str, Any]) -> List[DetectionResult]:

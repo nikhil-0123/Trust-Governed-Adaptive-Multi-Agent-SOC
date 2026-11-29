@@ -83,6 +83,123 @@ class LinuxSSHBruteForceRule:
         self.state.clear()
 
 
+SUSPICIOUS_CMD_PATTERNS = (
+    "/dev/tcp/",
+    "nc -e ",
+    "ncat -e ",
+    "bash -i ",
+    "| sh",
+    "| bash",
+    "/tmp/",
+    "/dev/shm/",
+)
+
+
+class LinuxSuspiciousProcessRule:
+    """
+    Detects suspicious Linux process execution patterns from sanitized /proc metadata,
+    deduplicating identical process/cmdline observations to prevent repeated alert storms.
+    """
+    def __init__(self):
+        self.name = "linux_suspicious_process_rule"
+        self.alerted_keys = set()
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        if normalized_event.get("event_type") != "linux_process_event":
+            return None
+        evidence = normalized_event.get("evidence") or {}
+        cmdline = str(evidence.get("cmdline") or "").lower()
+        proc_name = str(evidence.get("process_name") or "").lower()
+        exe = str(evidence.get("exe") or "").lower()
+        haystack = f"{proc_name} {cmdline} {exe}"
+
+        matched = [pat for pat in SUSPICIOUS_CMD_PATTERNS if pat in haystack]
+        if not matched:
+            return None
+
+        key = f"{proc_name}|{cmdline}|{evidence.get('pid')}"
+        if key in self.alerted_keys:
+            return None
+        self.alerted_keys.add(key)
+
+        return DetectionResult(
+            detected=True,
+            detection_type="suspicious_process_execution",
+            confidence=0.85,
+            severity="high",
+            detector_name=self.name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence={
+                "source": "proc",
+                "pid": evidence.get("pid"),
+                "process_name": evidence.get("process_name"),
+                "cmdline": evidence.get("cmdline"),
+                "matched_indicators": matched,
+            },
+        )
+
+    def reset_state(self):
+        self.alerted_keys.clear()
+
+
+SUSPICIOUS_SOCKET_PORTS = {4444, 5555, 1337, 31337, 6666, 9001}
+
+
+class LinuxSuspiciousNetworkRule:
+    """
+    Detects suspicious outbound/listening sockets on high-risk backdoor ports from /proc/net/tcp[6]
+    snapshots, deduplicating repeated socket states.
+    """
+    def __init__(self, suspicious_ports: Optional[set] = None):
+        self.name = "linux_suspicious_network_rule"
+        self.suspicious_ports = suspicious_ports or set(SUSPICIOUS_SOCKET_PORTS)
+        self.alerted_keys = set()
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        if normalized_event.get("event_type") != "linux_network_socket":
+            return None
+        evidence = normalized_event.get("evidence") or {}
+        state = str(evidence.get("state") or "")
+        local_port = evidence.get("local_port")
+        remote_port = evidence.get("remote_port")
+        remote_ip = str(evidence.get("remote_ip") or "")
+
+        is_suspicious_outbound = state in ("ESTABLISHED", "SYN_SENT") and remote_port in self.suspicious_ports and remote_ip not in ("", "0.0.0.0", "::", "127.0.0.1", "::1")
+        is_suspicious_listener = state == "LISTEN" and local_port in self.suspicious_ports
+        if not (is_suspicious_outbound or is_suspicious_listener):
+            return None
+
+        key = f"{evidence.get('protocol')}|{evidence.get('local_ip')}:{local_port}|{remote_ip}:{remote_port}|{state}"
+        if key in self.alerted_keys:
+            return None
+        self.alerted_keys.add(key)
+
+        return DetectionResult(
+            detected=True,
+            detection_type="suspicious_network_connection",
+            confidence=0.85,
+            severity="high",
+            detector_name=self.name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence={
+                "source": "net_proc",
+                "protocol": evidence.get("protocol"),
+                "local_ip": evidence.get("local_ip"),
+                "local_port": local_port,
+                "remote_ip": remote_ip,
+                "remote_port": remote_port,
+                "state": state,
+                "pid": evidence.get("pid"),
+                "process_name": evidence.get("process_name"),
+                "process_visibility": evidence.get("process_visibility"),
+                "visibility": "socket_snapshot",
+            },
+        )
+
+    def reset_state(self):
+        self.alerted_keys.clear()
+
+
 class LinuxSuspiciousSudoRule:
     """
     Detects repeated sudo authentication failures on Ubuntu.
@@ -140,3 +257,120 @@ class LinuxSuspiciousSudoRule:
 
     def reset_state(self):
         self.state.clear()
+
+
+SUSPICIOUS_CMD_PATTERNS = (
+    "/dev/tcp/",
+    "nc -e ",
+    "ncat -e ",
+    "bash -i ",
+    "| sh",
+    "| bash",
+    "/tmp/",
+    "/dev/shm/",
+)
+
+
+class LinuxSuspiciousProcessRule:
+    """
+    Detects suspicious Linux process execution patterns from sanitized /proc metadata,
+    deduplicating identical process/cmdline observations to prevent repeated alert storms.
+    """
+    def __init__(self):
+        self.name = "linux_suspicious_process_rule"
+        self.alerted_keys = set()
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        if normalized_event.get("event_type") != "linux_process_event":
+            return None
+        evidence = normalized_event.get("evidence") or {}
+        cmdline = str(evidence.get("cmdline") or "").lower()
+        proc_name = str(evidence.get("process_name") or "").lower()
+        exe = str(evidence.get("exe") or "").lower()
+        haystack = f"{proc_name} {cmdline} {exe}"
+
+        matched = [pat for pat in SUSPICIOUS_CMD_PATTERNS if pat in haystack]
+        if not matched:
+            return None
+
+        key = f"{proc_name}|{cmdline}|{evidence.get('pid')}"
+        if key in self.alerted_keys:
+            return None
+        self.alerted_keys.add(key)
+
+        return DetectionResult(
+            detected=True,
+            detection_type="suspicious_process_execution",
+            confidence=0.85,
+            severity="high",
+            detector_name=self.name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence={
+                "source": "proc",
+                "pid": evidence.get("pid"),
+                "process_name": evidence.get("process_name"),
+                "cmdline": evidence.get("cmdline"),
+                "matched_indicators": matched,
+            },
+        )
+
+    def reset_state(self):
+        self.alerted_keys.clear()
+
+
+SUSPICIOUS_SOCKET_PORTS = {4444, 5555, 1337, 31337, 6666, 9001}
+
+
+class LinuxSuspiciousNetworkRule:
+    """
+    Detects suspicious outbound/listening sockets on high-risk backdoor ports from /proc/net/tcp[6]
+    snapshots, deduplicating repeated socket states.
+    """
+    def __init__(self, suspicious_ports: Optional[set] = None):
+        self.name = "linux_suspicious_network_rule"
+        self.suspicious_ports = suspicious_ports or set(SUSPICIOUS_SOCKET_PORTS)
+        self.alerted_keys = set()
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        if normalized_event.get("event_type") != "linux_network_socket":
+            return None
+        evidence = normalized_event.get("evidence") or {}
+        state = str(evidence.get("state") or "")
+        local_port = evidence.get("local_port")
+        remote_port = evidence.get("remote_port")
+        remote_ip = str(evidence.get("remote_ip") or "")
+
+        is_suspicious_outbound = state in ("ESTABLISHED", "SYN_SENT") and remote_port in self.suspicious_ports and remote_ip not in ("", "0.0.0.0", "::", "127.0.0.1", "::1")
+        is_suspicious_listener = state == "LISTEN" and local_port in self.suspicious_ports
+        if not (is_suspicious_outbound or is_suspicious_listener):
+            return None
+
+        key = f"{evidence.get('protocol')}|{evidence.get('local_ip')}:{local_port}|{remote_ip}:{remote_port}|{state}"
+        if key in self.alerted_keys:
+            return None
+        self.alerted_keys.add(key)
+
+        return DetectionResult(
+            detected=True,
+            detection_type="suspicious_network_connection",
+            confidence=0.85,
+            severity="high",
+            detector_name=self.name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence={
+                "source": "net_proc",
+                "protocol": evidence.get("protocol"),
+                "local_ip": evidence.get("local_ip"),
+                "local_port": local_port,
+                "remote_ip": remote_ip,
+                "remote_port": remote_port,
+                "state": state,
+                "pid": evidence.get("pid"),
+                "process_name": evidence.get("process_name"),
+                "process_visibility": evidence.get("process_visibility"),
+                "visibility": "socket_snapshot",
+            },
+        )
+
+    def reset_state(self):
+        self.alerted_keys.clear()

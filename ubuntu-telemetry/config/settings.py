@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 def _load_env_file():
     candidates = [
@@ -24,33 +25,127 @@ def _load_env_file():
 
 _load_env_file()
 
+VALID_EXECUTION_MODES = {"PRODUCTION", "SIMULATION", "TEST", "EVALUATION", "DEMONSTRATION"}
+
 class Settings:
     def __init__(self):
         self.app_name = os.getenv("APP_NAME", "TGAM-SOC Ubuntu Telemetry")
         self.version = os.getenv("APP_VERSION", "0.1.0")
         self.environment = os.getenv("ENVIRONMENT", "development")
+        raw_mode = os.getenv("EXECUTION_MODE", os.getenv("TGAM_EXECUTION_MODE", "PRODUCTION"))
+        self.execution_mode = raw_mode.strip().upper()
+        if self.execution_mode not in VALID_EXECUTION_MODES:
+            raise ValueError(f"Invalid execution mode '{self.execution_mode}'. Allowed modes: {sorted(VALID_EXECUTION_MODES)}")
+        alias = os.getenv("TGAM_EXECUTION_MODE")
+        if alias and alias.strip().upper() != self.execution_mode:
+            raise ValueError("Conflicting EXECUTION_MODE and TGAM_EXECUTION_MODE")
         self.log_level = os.getenv("LOG_LEVEL", "INFO")
 
         # Collector Configuration
         self.auth_log_path = os.getenv("AUTH_LOG_PATH", "/var/log/auth.log")
+        self.auth_channel_name = os.getenv("UBUNTU_AUTH_CHANNEL_NAME", "auth.log")
         self.ubuntu_event_batch_size = int(os.getenv("UBUNTU_EVENT_BATCH_SIZE", "100"))
         self.ubuntu_event_poll_interval = int(os.getenv("UBUNTU_EVENT_POLL_INTERVAL_SECONDS", "5"))
+        self.enable_process_collection = os.getenv("ENABLE_PROCESS_COLLECTION", "true").lower() == "true"
+        self.enable_network_collection = os.getenv("ENABLE_NETWORK_COLLECTION", "true").lower() == "true"
+        self.proc_dir = os.getenv("UBUNTU_PROC_DIR", "/proc")
+        raw_net_tcp_paths = os.getenv("UBUNTU_NET_TCP_PATHS", "")
+        self.net_tcp_paths = [p.strip() for p in raw_net_tcp_paths.split(",") if p.strip()] or None
 
-        # State and Data directories
-        default_data_dir = os.path.join(os.path.expanduser("~"), ".tgam_soc", "ubuntu_telemetry")
-        self.data_dir = os.getenv("DATA_DIR", default_data_dir)
+        # State and Data directories (isolated per execution mode without touching filesystem at init)
+        default_base = Path.home() / ".tgam_soc" / "ubuntu_telemetry"
+        raw_data_dir = os.environ.get("DATA_DIR")
+        base = Path(raw_data_dir if raw_data_dir else str(default_base)).expanduser().resolve()
+        if raw_data_dir is not None and not raw_data_dir.strip():
+            raise ValueError("DATA_DIR requires a named state directory")
+        other_modes = sorted(VALID_EXECUTION_MODES - {"PRODUCTION"})
+        default_roots = {default_base.with_name("ubuntu_telemetry_" + mode.lower()).resolve() for mode in other_modes}
+        if any(part in default_roots or ".tgam-mode-" in part.name.lower() for part in (base, *base.parents)):
+            raise ValueError("DATA_DIR overlaps a reserved execution-mode directory")
+        root = base
+        if self.execution_mode != "PRODUCTION":
+            suffix = "_" if base == default_base.resolve() else ".tgam-mode-"
+            root = base.with_name(base.name + suffix + self.execution_mode.lower())
+        self.data_dir = str(root)
+        self._configured_root = root
 
-        default_checkpoint_dir = os.path.join(self.data_dir, "state")
-        self.checkpoint_dir = os.getenv("UBUNTU_CHECKPOINT_DIR", default_checkpoint_dir)
+        self._checkpoint_dir = os.getenv("UBUNTU_CHECKPOINT_DIR")
+        self._detection_output_dir = os.getenv("DETECTION_OUTPUT_DIR")
+        self._outbox_db_path = os.getenv("OUTBOX_DB_PATH")
 
-        # Detection Output
-        default_detection_output_dir = os.path.join(self.data_dir, "detections")
-        self.detection_output_dir = os.getenv("DETECTION_OUTPUT_DIR", default_detection_output_dir)
+        # Validate explicit overrides stay inside execution-mode directory without overlaps
+        children = [Path(p).resolve() for p in (self.checkpoint_dir, self.detection_output_dir, self.outbox_db_path)]
+        reserved = [root / name for name in ("agent_identity.json", "logs")]
+        for path in [*children, *reserved]:
+            if root not in path.parents:
+                raise ValueError("Effective state path escapes the execution-mode directory")
+            if any(mr in (path, *path.parents) and mr != root for mr in default_roots):
+                raise ValueError("Effective state path overlaps a reserved execution mode")
+        all_paths = [*children, *reserved]
+        for idx, path in enumerate(all_paths):
+            if any(path == other or path in other.parents or other in path.parents for other in all_paths[:idx]):
+                raise ValueError("Effective state paths overlap")
 
         # Central SOC Transport
         self.soc_api_url = os.getenv("SOC_API_URL", "http://127.0.0.1:8000/api/v1/detection-events")
-        self.soc_api_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
-        self.outbox_db_path = os.getenv("OUTBOX_DB_PATH", os.path.join(self.data_dir, "outbox.db"))
+        self.soc_transition_api_url = os.getenv("SOC_TRANSITION_API_URL", "http://127.0.0.1:8000/api/v1/events/transition")
+        self.soc_api_token = (
+            os.getenv("SOC_ENDPOINT_API_TOKEN", "").strip()
+            or os.getenv("SOC_API_TOKEN", "dev-token-123")
+        )
+        self.soc_agent_api_token = os.getenv("SOC_AGENT_API_TOKEN", "").strip()
+        self.outbox_max_pending_records = int(os.getenv("OUTBOX_MAX_PENDING_RECORDS", "10000"))
         self.medium_confidence_threshold = float(os.getenv("MEDIUM_CONFIDENCE_THRESHOLD", "0.8"))
+
+    @property
+    def checkpoint_dir(self) -> str:
+        return self._checkpoint_dir or os.path.join(self.data_dir, "state")
+
+    @checkpoint_dir.setter
+    def checkpoint_dir(self, value: str):
+        self._checkpoint_dir = value
+
+    @property
+    def detection_output_dir(self) -> str:
+        return self._detection_output_dir or os.path.join(self.data_dir, "detections")
+
+    @detection_output_dir.setter
+    def detection_output_dir(self, value: str):
+        self._detection_output_dir = value
+
+    @property
+    def outbox_db_path(self) -> str:
+        return self._outbox_db_path or os.path.join(self.data_dir, "outbox.db")
+
+    @outbox_db_path.setter
+    def outbox_db_path(self, value: str):
+        self._outbox_db_path = value
+
+    def require_mode(self, requested: str | None = None) -> str:
+        if requested is not None and requested.strip().upper() != self.execution_mode:
+            raise ValueError("Requested execution mode differs from configured state")
+        return self.execution_mode
+
+    def claim_state_directory(self) -> None:
+        root = Path(self.data_dir)
+        marker = root / (".tgam-owner-" + self.execution_mode.lower())
+        for parent in (root, *root.parents):
+            for owner in parent.glob(".tgam-owner-*"):
+                if owner != marker:
+                    raise ValueError("State directory overlaps an existing mode owner")
+        root.mkdir(parents=True, exist_ok=True)
+        if not marker.is_dir():
+            if self.execution_mode != "PRODUCTION" and root == self._configured_root and any(root.iterdir()):
+                raise ValueError("Refusing unowned nonempty non-production state")
+            marker.mkdir(exist_ok=True)
+
+    def ensure_directories(self):
+        """Provisions required application directories cleanly."""
+        self.claim_state_directory()
+        os.makedirs(self.checkpoint_dir, exist_ok=True)
+        os.makedirs(self.detection_output_dir, exist_ok=True)
+        outbox_dir = os.path.dirname(os.path.abspath(self.outbox_db_path))
+        if outbox_dir:
+            os.makedirs(outbox_dir, exist_ok=True)
 
 config = Settings()

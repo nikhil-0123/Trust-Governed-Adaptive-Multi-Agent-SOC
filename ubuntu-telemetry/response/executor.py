@@ -29,13 +29,22 @@ class LinuxResponseExecutor:
       - DISABLE_ACCOUNT
     """
 
-    def __init__(self, soc_base_url: str = "", logger: Optional[logging.Logger] = None):
+    def __init__(self, soc_base_url: str = "", logger: Optional[logging.Logger] = None, simulation_mode: bool = False):
         self.soc_base_url = soc_base_url
         self.logger = logger or logging.getLogger("LinuxResponseExecutor")
+        self.simulation_mode = (
+            simulation_mode
+            or os.getenv("SIMULATION_MODE") == "1"
+            or os.getenv("TGAM_SIMULATION_MODE") == "1"
+            or (os.getenv("EXECUTION_MODE") or os.getenv("TGAM_EXECUTION_MODE") or "PRODUCTION").strip().upper()
+            != "PRODUCTION"
+        )
 
     def execute(self, command_type: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
-        """Dispatches mitigation command to specific handler."""
+        """Dispatches mitigation command while forcing endpoint simulation outside PRODUCTION."""
         norm_type = command_type.upper()
+        if self.simulation_mode or parameters.get("is_simulated"):
+            parameters = {**parameters, "simulate": True}
         self.logger.info(f"Executing Linux mitigation: {norm_type} with parameters: {parameters}")
 
         if norm_type in ("BLOCK_SOURCE", "BLOCK_SOURCE_IP"):
@@ -67,7 +76,7 @@ class LinuxResponseExecutor:
 
         ip_str = str(ip_obj)
         comment = f"TGAM-SOC-Block-{ip_str}"
-        simulate = parameters.get("simulate", False)
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
 
         cmd = ["iptables", "-A", "INPUT", "-s", ip_str, "-m", "comment", "--comment", comment, "-j", "DROP"]
 
@@ -112,7 +121,7 @@ class LinuxResponseExecutor:
 
         ip_str = str(ipaddress.ip_address(raw_ip.strip()))
         comment = f"TGAM-SOC-Block-{ip_str}"
-        simulate = parameters.get("simulate", False)
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
 
         cmd = ["iptables", "-D", "INPUT", "-s", ip_str, "-m", "comment", "--comment", comment, "-j", "DROP"]
 
@@ -142,7 +151,7 @@ class LinuxResponseExecutor:
         """
         raw_pid = parameters.get("process_id") if parameters.get("process_id") is not None else parameters.get("pid")
         process_name = parameters.get("process_name")
-        simulate = parameters.get("simulate", False)
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
 
         if raw_pid is None and not process_name:
             raise ValueError("Either 'process_id' or 'process_name' is required for KILL_PROCESS")
@@ -219,7 +228,7 @@ class LinuxResponseExecutor:
         """
         Isolates Linux host from the network while preserving SOC connectivity and loopback.
         """
-        simulate = parameters.get("simulate", False)
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
         preserve_soc = parameters.get("preserve_soc_communication", True)
 
         soc_ip = parameters.get("soc_ip")
@@ -267,7 +276,7 @@ class LinuxResponseExecutor:
         """
         Reverts host isolation by clearing isolation rules.
         """
-        simulate = parameters.get("simulate", False)
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
         cmds = [
             ["iptables", "-D", "OUTPUT", "-j", "DROP"]
         ]
@@ -286,7 +295,7 @@ class LinuxResponseExecutor:
 
         return {
             "action": "RESTORE_HOST",
-            "restored": True,
+            "restored": all(detail["code"] == 0 for detail in details),
             "details": details
         }
 
@@ -305,7 +314,7 @@ class LinuxResponseExecutor:
         if username.lower() in PROTECTED_LINUX_ACCOUNTS:
             raise PermissionError(f"Account '{username}' is protected and cannot be disabled.")
 
-        simulate = parameters.get("simulate", False)
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
         cmd = ["usermod", "-L", username]
 
         if simulate:

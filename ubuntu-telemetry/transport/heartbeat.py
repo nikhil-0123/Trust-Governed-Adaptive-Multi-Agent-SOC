@@ -6,8 +6,9 @@ import logging
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Callable
 
+from config.settings import config
 from response.executor import LinuxResponseExecutor
 
 DEFAULT_LINUX_CAPABILITIES = [
@@ -28,7 +29,9 @@ class HeartbeatWorker(threading.Thread):
         api_token: str,
         logger: logging.Logger,
         capabilities: Optional[List[str]] = None,
-        heartbeat_interval: float = 15.0
+        heartbeat_interval: float = 15.0,
+        channel_health_provider: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+        simulation_mode: Optional[bool] = None,
     ):
         super().__init__(name="HeartbeatWorker", daemon=True)
         self.agent_id = agent_id
@@ -41,10 +44,16 @@ class HeartbeatWorker(threading.Thread):
         self.logger = logger
         self.capabilities = capabilities or list(DEFAULT_LINUX_CAPABILITIES)
         self.heartbeat_interval = heartbeat_interval
+        self.channel_health_provider = channel_health_provider
         self._stop_event = threading.Event()
         self._start_time = time.time()
         self._first_heartbeat_sent = False
-        self.executor = LinuxResponseExecutor(soc_base_url=self.base_url, logger=self.logger)
+        enforce_sim = (config.execution_mode != "PRODUCTION") if simulation_mode is None else simulation_mode
+        self.executor = LinuxResponseExecutor(
+            soc_base_url=self.base_url,
+            logger=self.logger,
+            simulation_mode=enforce_sim,
+        )
 
     def run(self):
         self.logger.info(f"HeartbeatWorker started for agent {self.agent_id} targeting {self.base_url} (interval={self.heartbeat_interval}s).")
@@ -122,10 +131,18 @@ class HeartbeatWorker(threading.Thread):
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 }
             elif cmd_type == "GET_HEALTH":
+                channels_health = []
+                if self.channel_health_provider:
+                    try:
+                        channels_health = self.channel_health_provider()
+                    except Exception as e:
+                        self.logger.warning(f"Could not retrieve channel health for GET_HEALTH: {e}")
+                all_healthy = all(c.get("status") == "HEALTHY" for c in channels_health) if channels_health else True
                 result = {
-                    "status": "HEALTHY",
+                    "status": "HEALTHY" if all_healthy else "DEGRADED",
                     "hostname": socket.gethostname(),
                     "os": self.os_type,
+                    "channels": channels_health,
                     "uptime_seconds": round(time.time() - self._start_time, 2),
                     "local_ip": self._get_local_ip()
                 }
@@ -144,17 +161,23 @@ class HeartbeatWorker(threading.Thread):
                 if isinstance(raw_params, str):
                     try:
                         raw_params = json.loads(raw_params)
-                    except Exception:
-                        raw_params = {}
+                    except ValueError as exc:
+                        raise ValueError("Malformed command parameters") from exc
+                if not isinstance(raw_params, dict):
+                    raise ValueError("Command parameters must be an object")
                 result = self.executor.execute(cmd_type, raw_params)
-                if (result.get("applied") is False or
-                    result.get("terminated") is False or
-                    result.get("disabled") is False or
-                    "error" in result):
+                if result.get("simulated") is True:
+                    status = "SIMULATED"
+                elif "error" in result or not any(
+                    result.get(key) is True for key in ("applied", "removed", "terminated", "restored", "disabled")
+                ):
                     status = "FAILED"
             else:
-                status = "FAILED"
+                status = "REJECTED"
                 result = {"error": f"Unknown command type: {cmd_type}"}
+        except (ValueError, PermissionError) as err:
+            status = "REJECTED"
+            result = {"error": str(err)}
         except Exception as err:
             status = "FAILED"
             result = {"error": str(err)}

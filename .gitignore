@@ -57,7 +57,6 @@ htmlcov/
 .tox/
 /scratch/
 /tests/
-/ubuntu-telemetry/tests/
 *.xml
 
 # Offline ML Datasets & Model Artifacts

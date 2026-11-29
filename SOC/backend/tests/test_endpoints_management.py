@@ -150,3 +150,20 @@ def test_legacy_simulation_receipt_is_persisted_truthfully(setup_test_db):
             EndpointCommandResult(status="EXECUTED", result={"simulated": True}), db=conn)
         assert response["status"] == "SIMULATED"
         assert conn.execute("SELECT status FROM endpoint_commands WHERE command_id='cmd'").fetchone()[0] == "SIMULATED"
+
+
+def test_disruptive_manual_command_dispatch_is_rejected():
+    client.post("/api/v1/endpoints/heartbeat", json={
+        "agent_id": "ubuntu-manual-gate",
+        "hostname": "ubuntu-emp-pc",
+        "os": "linux",
+        "capabilities": ["AuthLog_SSH"]
+    }, headers=headers)
+
+    for cmd_type in ("BLOCK_SOURCE", "KILL_PROCESS", "ISOLATE_HOST", "DISABLE_ACCOUNT"):
+        res = client.post(
+            "/api/v1/endpoints/ubuntu-manual-gate/commands",
+            json={"command_type": cmd_type, "parameters": {"ip": "198.51.100.10"}},
+            headers=headers,
+        )
+        assert res.status_code == 403

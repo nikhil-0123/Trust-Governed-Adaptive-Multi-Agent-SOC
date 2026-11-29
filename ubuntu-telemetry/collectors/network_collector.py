@@ -2,7 +2,11 @@ import os
 import socket
 import struct
 import logging
-from typing import List, Dict, Any, Optional
+from datetime import datetime, timezone
+from typing import List, Dict, Any, Optional, Set, Tuple
+
+from config.settings import config
+from core.checkpoint import CheckpointManager
 
 TCP_STATES = {
     "01": "ESTABLISHED",
@@ -20,8 +24,8 @@ TCP_STATES = {
 
 class NetworkCollector:
     """
-    Collects network socket metadata and listening ports on Linux/Ubuntu.
-    Parses /proc/net/tcp safely with zero network overhead.
+    Collects socket snapshot metadata and listening/outbound state from /proc/net/tcp[6].
+    Degrades explicitly when process fd ownership is permission-restricted. Never claims packet capture.
     """
     def __init__(self, logger: Optional[logging.Logger] = None):
         self.logger = logger or logging.getLogger("NetworkCollector")
@@ -34,11 +38,9 @@ class NetworkCollector:
             port = int(port_hex, 16)
             ip_bytes = bytes.fromhex(ip_hex)
             if len(ip_bytes) == 4:
-                # /proc/net/tcp IPv4 stored in little-endian
                 ip = socket.inet_ntop(socket.AF_INET, ip_bytes[::-1])
                 return ip, port
             elif len(ip_bytes) == 16:
-                # /proc/net/tcp6 IPv6 stored as 4 little-endian 32-bit words
                 words = struct.unpack("<4I", ip_bytes)
                 ip = socket.inet_ntop(socket.AF_INET6, struct.pack(">4I", *words))
                 return ip, port
@@ -46,11 +48,56 @@ class NetworkCollector:
         except Exception:
             return "0.0.0.0", 0
 
-    def collect_sockets(self, tcp_paths: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _map_socket_inodes_to_processes(proc_dir: str = "/proc") -> Tuple[Dict[int, Tuple[int, str]], bool]:
+        """Maps socket:<inode> links under /proc/<pid>/fd to (pid, name), flagging permission restrictions."""
+        mapping: Dict[int, Tuple[int, str]] = {}
+        permission_denied_seen = False
+        if not os.path.exists(proc_dir):
+            return mapping, False
+        try:
+            for entry in os.listdir(proc_dir):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                fd_dir = os.path.join(proc_dir, entry, "fd")
+                proc_name = "unknown"
+                try:
+                    with open(os.path.join(proc_dir, entry, "comm"), "r", encoding="utf-8", errors="replace") as cf:
+                        proc_name = cf.read().strip() or "unknown"
+                except Exception:
+                    pass
+                try:
+                    for fd in os.listdir(fd_dir):
+                        try:
+                            target = os.readlink(os.path.join(fd_dir, fd))
+                            if target.startswith("socket:[") and target.endswith("]"):
+                                inode_str = target[8:-1]
+                                if inode_str.isdigit():
+                                    mapping[int(inode_str)] = (pid, proc_name)
+                        except PermissionError:
+                            permission_denied_seen = True
+                        except Exception:
+                            pass
+                except PermissionError:
+                    permission_denied_seen = True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return mapping, permission_denied_seen
+
+    def collect_sockets(
+        self,
+        tcp_paths: Optional[List[str]] = None,
+        proc_dir: str = "/proc",
+    ) -> List[Dict[str, Any]]:
         """Parses active and listening sockets from /proc/net/tcp and /proc/net/tcp6."""
         if tcp_paths is None:
             tcp_paths = ["/proc/net/tcp", "/proc/net/tcp6"]
 
+        inode_map, perm_denied = self._map_socket_inodes_to_processes(proc_dir)
+        observed_at = datetime.now(timezone.utc).isoformat()
         sockets = []
         for path in tcp_paths:
             if not os.path.exists(path):
@@ -59,13 +106,24 @@ class NetworkCollector:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     lines = f.readlines()
-                for line in lines[1:]:  # Skip header
+                for line in lines[1:]:
                     parts = line.strip().split()
                     if len(parts) >= 4:
                         local_ip, local_port = self._hex_to_ip_port(parts[1])
                         remote_ip, remote_port = self._hex_to_ip_port(parts[2])
                         state_code = parts[3].upper()
                         state_name = TCP_STATES.get(state_code, "UNKNOWN")
+                        uid = int(parts[7]) if len(parts) > 7 and parts[7].isdigit() else None
+                        inode = int(parts[9]) if len(parts) > 9 and parts[9].isdigit() else None
+
+                        pid, proc_name = (None, None)
+                        if inode is not None and inode in inode_map:
+                            pid, proc_name = inode_map[inode]
+                            proc_vis = "resolved"
+                        elif perm_denied:
+                            proc_vis = "unavailable_permission_denied"
+                        else:
+                            proc_vis = "unmatched"
 
                         sockets.append({
                             "protocol": proto,
@@ -73,9 +131,106 @@ class NetworkCollector:
                             "local_port": local_port,
                             "remote_ip": remote_ip,
                             "remote_port": remote_port,
-                            "state": state_name
+                            "state": state_name,
+                            "uid": uid,
+                            "inode": inode,
+                            "pid": pid,
+                            "process_name": proc_name,
+                            "process_visibility": proc_vis,
+                            "visibility": "socket_snapshot",
+                            "timestamp": observed_at,
                         })
             except Exception as e:
                 self.logger.warning(f"Error inspecting {path}: {e}")
 
         return sockets
+
+
+class NetworkMonitorCollector:
+    """
+    Stateful socket snapshot collector deduplicating unchanged persistent sockets across polls.
+    """
+    def __init__(
+        self,
+        tcp_paths: Optional[List[str]] = None,
+        proc_dir: str = "/proc",
+        logger: Optional[logging.Logger] = None,
+        channel: str = "net_proc",
+    ):
+        self.logger = logger or logging.getLogger("NetworkMonitorCollector")
+        self.tcp_paths = tcp_paths
+        self.proc_dir = proc_dir
+        self.channel = channel
+        self.reader = NetworkCollector(self.logger)
+        self.checkpoint_manager = CheckpointManager(config.checkpoint_dir, channel, self.logger)
+        self.current_record_id = 0
+        self.current_epoch = 1
+        self.seen_keys: List[str] = []
+        self._seen_set: Set[str] = set()
+        self.is_initialized = False
+        self.last_successful_collection: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.consecutive_failures = 0
+
+    def initialize(self):
+        state = self.checkpoint_manager.load_checkpoint()
+        self.current_record_id = int(state.get("last_record_id", 0))
+        self.current_epoch = int(state.get("epoch", 1))
+        self.seen_keys = list(state.get("seen_keys") or [])
+        self._seen_set = set(self.seen_keys)
+        self.is_initialized = True
+
+    @staticmethod
+    def _fingerprint(sock: Dict[str, Any]) -> str:
+        return (
+            f"{sock.get('protocol')}|{sock.get('local_ip')}:{sock.get('local_port')}|"
+            f"{sock.get('remote_ip')}:{sock.get('remote_port')}|{sock.get('state')}|{sock.get('inode')}"
+        )
+
+    def collect_once(self) -> List[Dict[str, Any]]:
+        try:
+            snapshot = self.reader.collect_sockets(tcp_paths=self.tcp_paths, proc_dir=self.proc_dir)
+            new_events: List[Dict[str, Any]] = []
+            for sock in snapshot:
+                fp = self._fingerprint(sock)
+                if fp in self._seen_set:
+                    continue
+                self.current_record_id += 1
+                self._seen_set.add(fp)
+                self.seen_keys.append(fp)
+                ev = dict(sock)
+                ev["record_id"] = self.current_record_id
+                ev["channel"] = self.channel
+                ev["epoch"] = self.current_epoch
+                new_events.append(ev)
+            self.last_successful_collection = datetime.now(timezone.utc).isoformat()
+            self.consecutive_failures = 0
+            self.last_error = None
+            return new_events
+        except Exception as exc:
+            self.consecutive_failures += 1
+            self.last_error = str(exc)
+            return []
+
+    def update_checkpoint(self, record_id: int, offset: int = 0):
+        if record_id > 0:
+            self.current_record_id = record_id
+            self.checkpoint_manager.save_checkpoint(
+                offset=offset,
+                inode=0,
+                record_id=self.current_record_id,
+                epoch=self.current_epoch,
+                seen_keys=self.seen_keys[-5000:],
+            )
+
+    def get_health_status(self) -> Dict[str, Any]:
+        status = "HEALTHY" if self.is_initialized and self.consecutive_failures == 0 else ("DEGRADED" if self.is_initialized else "UNAVAILABLE")
+        return {
+            "channel": self.channel,
+            "status": status,
+            "current_checkpoint": self.current_record_id,
+            "current_epoch": self.current_epoch,
+            "consecutive_failures": self.consecutive_failures,
+            "last_successful_collection": self.last_successful_collection,
+            "last_error": self.last_error,
+        }

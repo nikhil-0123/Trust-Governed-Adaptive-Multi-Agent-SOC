@@ -7,10 +7,14 @@ class HealthMonitor:
         self.version = version
         self.start_time = start_time
 
-    def get_status(self) -> dict:
+    def get_status(self, channels_health=None) -> dict:
         uptime = time.time() - self.start_time
+        status = "healthy"
+        if channels_health:
+            if not all(c.get("status") == "HEALTHY" for c in channels_health):
+                status = "degraded"
         return {
-            "status": "healthy",
+            "status": status,
             "agent_id": self.agent_identity.agent_id,
             "hostname": self.agent_identity.get_hostname(),
             "os": self.agent_identity.get_os(),

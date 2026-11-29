@@ -930,6 +930,8 @@ def delete_endpoint(
     return {"acknowledged": True, "agent_id": agent_id, "deleted": True}
 
 
+READ_ONLY_DIAGNOSTIC_COMMANDS = {"PING", "GET_HEALTH", "GET_STATUS"}
+
 @app.post("/api/v1/endpoints/{agent_id}/commands", response_model=EndpointCommand, status_code=status.HTTP_201_CREATED)
 def dispatch_command(
     agent_id: str,
@@ -937,6 +939,13 @@ def dispatch_command(
     token: str = Depends(verify_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
+    norm_cmd = cmd_in.command_type.strip().upper()
+    if norm_cmd not in READ_ONLY_DIAGNOSTIC_COMMANDS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Disruptive manual command dispatch is disabled; use the governed analyst-approved response workflow",
+        )
+
     ep = db.execute("SELECT 1 FROM endpoints WHERE agent_id = ?", (agent_id,)).fetchone()
     if not ep:
         raise HTTPException(status_code=404, detail="Endpoint agent not found")
@@ -948,13 +957,13 @@ def dispatch_command(
     db.execute("""
         INSERT INTO endpoint_commands (command_id, agent_id, command_type, parameters, status, result, created_at, updated_at)
         VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?)
-    """, (cmd_id, agent_id, cmd_in.command_type.upper(), params_json, now_str, now_str))
+    """, (cmd_id, agent_id, norm_cmd, params_json, now_str, now_str))
     db.commit()
 
     return EndpointCommand(
         command_id=cmd_id,
         agent_id=agent_id,
-        command_type=cmd_in.command_type.upper(),
+        command_type=norm_cmd,
         parameters=cmd_in.parameters,
         status="PENDING",
         result=None,
