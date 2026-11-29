@@ -117,7 +117,7 @@ class EndpointCommand(BaseModel):
     updated_at: str
 
 class EndpointCommandResult(BaseModel):
-    status: str = "EXECUTED"  # EXECUTED or FAILED
+    status: str  # Terminal endpoint acknowledgment
     result: Dict[str, Any] = Field(default_factory=dict)
 
 class EndpointInfo(BaseModel):

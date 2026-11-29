@@ -688,6 +688,8 @@ class TestPipelineIntegration(unittest.TestCase):
         eval_temp_dir = tempfile.TemporaryDirectory()
         try:
             import config.settings as s_module
+            orig_mode = s_module.config.execution_mode
+            s_module.config.execution_mode = "EVALUATION"
             orig_data = s_module.config.data_dir
             orig_out = s_module.config.detection_output_dir
             orig_outbox = s_module.config.outbox_db_path
@@ -728,6 +730,7 @@ class TestPipelineIntegration(unittest.TestCase):
             finally:
                 eval_pipeline.shutdown()
         finally:
+            s_module.config.execution_mode = orig_mode
             s_module.config.data_dir = orig_data
             s_module.config.detection_output_dir = orig_out
             s_module.config.outbox_db_path = orig_outbox

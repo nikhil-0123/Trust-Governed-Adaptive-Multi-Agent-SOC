@@ -2865,3 +2865,21 @@ class TestOutboxWP2(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_matching_201_preserves_soc_duplicate_flag():
+    from unittest.mock import MagicMock, patch
+    from transport.delivery import evaluate_delivery_outcome
+    from transport.client import TransportClient
+
+    client = TransportClient("http://localhost", "test", logging.getLogger("ack"))
+    for duplicate in (False, True):
+        body = json.dumps({"accepted": True, "detection_event_id": "same", "duplicate": duplicate})
+        response = MagicMock(status=201)
+        response.read.return_value = body.encode()
+        with patch("urllib.request.urlopen") as opened:
+            opened.return_value.__enter__.return_value = response
+            ack = client.send_event({"detection_event_id": "same"})
+        assert ack.success and ack.duplicate is duplicate
+        disposition = evaluate_delivery_outcome("same", 201, body, 0)
+        assert disposition["action"] == "DELIVER"
+        assert disposition["is_duplicate"] is duplicate

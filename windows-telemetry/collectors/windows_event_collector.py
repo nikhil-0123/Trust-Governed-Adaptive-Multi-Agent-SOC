@@ -57,12 +57,8 @@ class WindowsEventCollector:
         self.logger = logger
         self.log_name = (log_name or config.windows_security_log_name).strip()
         self.agent_id = (agent_id or "AGT-WIN-01").strip()
-        self.execution_mode = (
-            execution_mode
-            or getattr(config, "execution_mode", None)
-            or os.getenv("TGAM_EXECUTION_MODE")
-            or os.getenv("EXECUTION_MODE", "PRODUCTION")
-        ).strip().upper()
+        self.execution_mode = config.require_mode(execution_mode)
+        config.claim_state_directory()
         self.is_simulation = self.execution_mode in ("SIMULATION", "TEST", "EVALUATION")
 
         # Channel-specific batch size and timeout resolution (Phase 2.2)
@@ -1223,7 +1219,7 @@ class WindowsEventCollector:
                 self.clear_durable_remainder()
 
         # 2. Strict Execution Mode Separation (Task 2)
-        if self.execution_mode == "PRODUCTION":
+        if self.execution_mode in ("PRODUCTION", "DEMONSTRATION"):
             # In PRODUCTION mode: NEVER collect from simulated_events directory. Query live wevtutil ONLY!
             events = []
         else:
@@ -1233,7 +1229,7 @@ class WindowsEventCollector:
 
         # 3. Query wevtutil: in PRODUCTION mode, or in TEST mode when subprocess.run or _probe_newest_record_id is mocked
         should_query_wevtutil = (
-            self.execution_mode == "PRODUCTION" or
+            self.execution_mode in ("PRODUCTION", "DEMONSTRATION") or
             (self.execution_mode == "TEST" and (
                 hasattr(subprocess.run, "assert_called") or
                 hasattr(self._probe_newest_record_id, "assert_called")

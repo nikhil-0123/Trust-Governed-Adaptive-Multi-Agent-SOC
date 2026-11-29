@@ -140,3 +140,13 @@ def test_endpoint_timeout_status():
     eps = [e for e in res.json() if e["agent_id"] == "stale-agent"]
     assert len(eps) == 1
     assert eps[0]["status"] == "OFFLINE"
+
+def test_legacy_simulation_receipt_is_persisted_truthfully(setup_test_db):
+    from app.main import submit_command_result
+    from app.models import EndpointCommandResult
+    with sqlite3.connect(setup_test_db) as conn:
+        conn.execute("INSERT INTO endpoint_commands (command_id,agent_id,command_type,status,created_at,updated_at) VALUES ('cmd','pc2','PING','SENT','now','now')")
+        response = submit_command_result("pc2", "cmd",
+            EndpointCommandResult(status="EXECUTED", result={"simulated": True}), db=conn)
+        assert response["status"] == "SIMULATED"
+        assert conn.execute("SELECT status FROM endpoint_commands WHERE command_id='cmd'").fetchone()[0] == "SIMULATED"

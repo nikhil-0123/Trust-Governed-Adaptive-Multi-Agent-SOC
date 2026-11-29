@@ -1,3 +1,4 @@
+import pytest
 import unittest
 from unittest.mock import patch
 import os
@@ -27,6 +28,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(settings.channel_retry_backoff_base_seconds, 2.0)
         self.assertEqual(settings.channel_retry_backoff_max_seconds, 60.0)
 
+    @patch.dict(os.environ, {"EXECUTION_MODE": "PRODUCTION"})
     def test_settings_initialization_has_no_filesystem_side_effects(self):
         with tempfile.TemporaryDirectory() as base_tmp:
             dummy_target = os.path.join(base_tmp, "non_existent_telemetry_dir")
@@ -113,3 +115,69 @@ class TestConfig(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_state_modes_and_collision_rejection(tmp_path, monkeypatch):
+    from core.agent_identity import AgentIdentity
+    from pathlib import Path
+
+    base = tmp_path / "employee"
+    monkeypatch.setenv("DATA_DIR", str(base))
+    roots, identities = set(), set()
+    for mode in ("PRODUCTION", "TEST", "EVALUATION", "SIMULATION", "DEMONSTRATION"):
+        monkeypatch.setenv("EXECUTION_MODE", mode)
+        settings = Settings()
+        settings.ensure_directories()
+        roots.add(settings.data_dir)
+        identity = AgentIdentity(settings.data_dir).agent_id
+        identities.add(identity)
+        assert AgentIdentity(Settings().data_dir).agent_id == identity
+        assert all(Path(settings.data_dir) in Path(path).parents for path in
+                   (settings.checkpoint_dir, settings.outbox_db_path, settings.detection_output_dir))
+    assert str(base) in roots and len(roots) == len(identities) == 5
+    for key in ("OUTBOX_DB_PATH", "WINDOWS_CHECKPOINT_DIR", "DETECTION_OUTPUT_DIR"):
+        with patch.dict(os.environ, {key: str(base / "shared")}):
+            with pytest.raises(ValueError, match="escapes"):
+                Settings()
+    with patch.dict(os.environ, {"DATA_DIR": str(base.with_name("employee.tgam-mode-test"))}):
+        with pytest.raises(ValueError, match="reserved"):
+            Settings()
+    with pytest.raises(ValueError, match="differs"):
+        settings.require_mode("PRODUCTION")
+
+
+def test_existing_unowned_demo_state_fails_closed(tmp_path, monkeypatch):
+    from pathlib import Path
+    monkeypatch.setenv("EXECUTION_MODE", "DEMONSTRATION")
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "employee"))
+    settings = Settings()
+    root = Path(settings.data_dir)
+    root.mkdir()
+    identity = root / "agent_identity.json"
+    identity.write_text("legacy")
+    with pytest.raises(ValueError, match="unowned"):
+        settings.ensure_directories()
+    assert identity.read_text() == "legacy"
+
+def test_mode_alias_and_derived_path_collisions_fail_closed(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "employee"))
+    monkeypatch.setenv("EXECUTION_MODE", "DEMONSTRATION")
+    with patch.dict(os.environ, {"TGAM_EXECUTION_MODE": "PRODUCTION"}):
+        with pytest.raises(ValueError, match="Conflicting"):
+            Settings()
+    root = Settings().data_dir
+    with patch.dict(os.environ, {"OUTBOX_DB_PATH": os.path.join(root, "state", "outbox.db")}):
+        with pytest.raises(ValueError, match="overlap"):
+            Settings()
+    assert not os.path.exists(root)
+
+def test_per_agent_event_and_transition_credential_without_soc_shared_secret(monkeypatch):
+    from transport.client import TransitionTransportClient
+    import logging
+    monkeypatch.delenv("SOC_API_TOKEN", raising=False)
+    monkeypatch.setenv("SOC_ENDPOINT_API_TOKEN", "fixture-agent-only")
+    monkeypatch.setenv("SOC_AGENT_API_TOKEN", "fixture-agent-only")
+    settings = Settings()
+    assert settings.soc_api_token == "fixture-agent-only"
+    client = TransitionTransportClient(settings.soc_transition_api_url, settings.soc_agent_api_token,
+                                       logging.getLogger("pc2"), agent_id="fixture")
+    assert client.token == settings.soc_api_token

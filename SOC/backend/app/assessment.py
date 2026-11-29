@@ -51,9 +51,17 @@ class AssessmentEngine:
                 
         # 3. Fetch MITRE for Risk
         cursor = conn.execute("""
-            SELECT DISTINCT technique_id 
-            FROM threat_context
-            WHERE incident_id = ?
+            SELECT DISTINCT tc.technique_id
+            FROM threat_context tc
+            WHERE tc.incident_id = ? AND (
+                NOT EXISTS (SELECT 1 FROM threat_context_evidence WHERE context_id = tc.context_id)
+                OR EXISTS (
+                    SELECT 1 FROM threat_context_evidence tce
+                    JOIN incident_evidence ie ON ie.detection_event_id = tce.detection_event_id
+                    WHERE tce.context_id = tc.context_id AND ie.incident_id = tc.incident_id
+                      AND COALESCE(ie.classification, 'PRIMARY_DETECTION') = 'PRIMARY_DETECTION'
+                )
+            )
         """, (incident_id,))
         mitre_rows = cursor.fetchall()
         mapped_techniques = [r["technique_id"] for r in mitre_rows]

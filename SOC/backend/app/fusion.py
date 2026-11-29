@@ -279,16 +279,16 @@ class EvidenceFusionEngine:
 
     def _attach_evidence(self, incident_id: str, event: DetectionEvent, event_time: datetime, entities: List[Tuple[str, str]], is_reevaluation: bool = False):
         classification = "HISTORICAL_RE_EVALUATION" if is_reevaluation else "PRIMARY_DETECTION"
-        # Idempotency check: if already attached, do nothing (or update classification if re-evaluation)
         cursor = self.conn.execute("SELECT 1 FROM incident_evidence WHERE incident_id = ? AND detection_event_id = ?", (incident_id, event.detection_event_id))
         if cursor.fetchone():
-            if is_reevaluation:
-                try:
-                    self.conn.execute("UPDATE incident_evidence SET classification = ? WHERE incident_id = ? AND detection_event_id = ?", (classification, incident_id, event.detection_event_id))
-                except sqlite3.OperationalError:
-                    pass
             return
-            
+        if is_reevaluation:
+            self.conn.execute("INSERT INTO incident_evidence (incident_id, detection_event_id, classification) VALUES (?, ?, ?)",
+                              (incident_id, event.detection_event_id, classification))
+            self.conn.execute("UPDATE events SET classification = ? WHERE detection_event_id = ?",
+                              (classification, event.detection_event_id))
+            return incident_id
+
         cursor = self.conn.execute("SELECT first_seen, last_seen, max_severity FROM incidents WHERE incident_id = ?", (incident_id,))
         row = cursor.fetchone()
         if not row:

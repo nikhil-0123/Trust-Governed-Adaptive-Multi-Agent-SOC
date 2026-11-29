@@ -58,7 +58,8 @@ class HeartbeatWorker(threading.Thread):
             soc_base_url=self.base_url,
             logger=self.logger,
             agent_id=self.agent_id,
-            hostname=socket.gethostname()
+            hostname=socket.gethostname(),
+            simulation_mode=config.execution_mode != "PRODUCTION"
         )
 
     @staticmethod
@@ -183,17 +184,22 @@ class HeartbeatWorker(threading.Thread):
                 if isinstance(raw_params, str):
                     try:
                         raw_params = json.loads(raw_params)
-                    except Exception:
-                        raw_params = {}
+                    except ValueError as exc:
+                        raise ValueError("Malformed command parameters") from exc
+                if not isinstance(raw_params, dict):
+                    raise ValueError("Command parameters must be an object")
                 result = self.executor.execute(cmd_type, raw_params)
-                if (result.get("applied") is False or
-                    result.get("terminated") is False or
-                    result.get("disabled") is False or
-                    "error" in result):
+                if result.get("simulated") is True:
+                    status = "SIMULATED"
+                elif "error" in result or not any(result.get(key) is True for key in
+                        ("applied", "removed", "terminated", "restored", "disabled")):
                     status = "FAILED"
             else:
-                status = "FAILED"
+                status = "REJECTED"
                 result = {"error": f"Unknown command type: {cmd_type}"}
+        except (ValueError, PermissionError) as err:
+            status = "REJECTED"
+            result = {"error": str(err)}
         except Exception as err:
             status = "FAILED"
             result = {"error": str(err)}

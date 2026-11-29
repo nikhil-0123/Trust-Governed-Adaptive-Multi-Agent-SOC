@@ -37,7 +37,7 @@ export function OverviewPage({
   const openCount = incidents.filter(i => (i.status || '').toUpperCase() === 'OPEN').length;
   const assessedCount = incidents.filter(i => Boolean(i.latest_assessment_id)).length;
   const analyzedCount = incidents.filter(i => Boolean(i.latest_analysis_id)).length;
-  const autoMitigatedCount = incidents.filter(i => (i.approval_status || '').toUpperCase() === 'AUTO_APPROVED').length;
+  const autoApprovedCount = incidents.filter(i => (i.approval_status || '').toUpperCase() === 'AUTO_APPROVED').length;
   const pendingHumanCount = incidents.filter(i => (i.approval_status || '').toUpperCase() === 'PENDING').length;
 
   const recentIncidents = [...incidents].slice(0, 6);
@@ -78,8 +78,8 @@ export function OverviewPage({
           color="emerald"
         />
         <MetricCard
-          title="Autonomous Mitigations"
-          value={autoMitigatedCount}
+          title="Auto-approved decisions"
+          value={autoApprovedCount}
           subtitle={`${pendingHumanCount} awaiting human review`}
           icon={Zap}
           color="cyan"

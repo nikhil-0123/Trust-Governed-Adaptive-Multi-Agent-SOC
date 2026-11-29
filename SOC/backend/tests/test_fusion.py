@@ -83,6 +83,31 @@ class TestFusionEngine(unittest.TestCase):
             self.assertIn(("hostname", "host1"), entities)
             self.assertIn(("source_ip", "10.0.0.1"), entities)
 
+    def test_historical_revision_preserves_current_assessment(self):
+        from app.assessment import AssessmentEngine
+        from app.mitre import MitreEngine
+        self._insert_event("primary", "2026-10-03T10:00:00Z", "host1", "LOW", "10.0.0.1",
+                           source_event_id="common", detector_version="1.0.0")
+        self._insert_event("revision", "2026-10-03T10:00:00Z", "host1", "CRITICAL", "10.0.0.1",
+                           source_event_id="common", detector_version="1.1.0")
+        with get_db_connection() as conn:
+            fusion = EvidenceFusionEngine(conn)
+            fusion.process_event("primary")
+            incident = conn.execute("SELECT incident_id FROM incidents").fetchone()[0]
+            assess = AssessmentEngine()
+            def scores():
+                assess.process_incident(conn, incident)
+                return tuple(conn.execute("SELECT trust_score,risk_score FROM assessments JOIN incidents ON assessment_id=latest_assessment_id").fetchone())
+            before = scores()
+            fusion.process_event("primary")
+            fusion.process_event("revision")
+            conn.execute("UPDATE events SET data=json_set(data,'$.detection_type','brute_force') WHERE detection_event_id='revision'")
+            MitreEngine().process_event(conn, "revision")
+            self.assertEqual(before, scores())
+            self.assertEqual(conn.execute("SELECT max_severity FROM incidents").fetchone()[0], "LOW")
+            self.assertEqual(dict(conn.execute("SELECT detection_event_id,classification FROM incident_evidence")),
+                             {"primary": "PRIMARY_DETECTION", "revision": "HISTORICAL_RE_EVALUATION"})
+
     def test_phase5_incident_anchors_and_reevaluation(self):
         """
         WP-1E Phase 5: Verify that when two detection events originate from the same source_event_id
@@ -119,7 +144,9 @@ class TestFusionEngine(unittest.TestCase):
             incidents = cursor.fetchall()
             self.assertEqual(len(incidents), 1)
             self.assertEqual(incidents[0]["incident_id"], incident_id)
-            self.assertEqual(incidents[0]["max_severity"], "CRITICAL")
+            self.assertEqual(incidents[0]["max_severity"], "LOW")
+            historical = conn.execute("SELECT data FROM events WHERE detection_event_id='e2'").fetchone()
+            self.assertEqual(json.loads(historical[0])["severity"].upper(), "CRITICAL")
 
             # Both detection events should be attached as evidence to the same incident
             cursor = conn.execute("SELECT detection_event_id, classification FROM incident_evidence WHERE incident_id = ?", (incident_id,))

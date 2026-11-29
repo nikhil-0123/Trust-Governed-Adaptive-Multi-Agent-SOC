@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import math
 import re
 
@@ -31,11 +32,14 @@ class Settings:
         self.app_name = os.getenv("APP_NAME", "TGAM-SOC Windows Telemetry")
         self.version = os.getenv("APP_VERSION", "0.1.0")
         self.environment = os.getenv("ENVIRONMENT", "development")
-        raw_mode = os.getenv("EXECUTION_MODE") or os.getenv("TGAM_EXECUTION_MODE") or "PRODUCTION"
+        raw_mode = os.getenv("EXECUTION_MODE", os.getenv("TGAM_EXECUTION_MODE", "PRODUCTION"))
         self.execution_mode = raw_mode.strip().upper()
-        valid_modes = {"PRODUCTION", "SIMULATION", "TEST", "EVALUATION"}
+        valid_modes = {"PRODUCTION", "SIMULATION", "TEST", "EVALUATION", "DEMONSTRATION"}
         if self.execution_mode not in valid_modes:
             raise ValueError(f"Invalid execution mode '{self.execution_mode}'. Allowed modes: {sorted(valid_modes)}")
+        alias = os.getenv("TGAM_EXECUTION_MODE")
+        if alias and alias.strip().upper() != self.execution_mode:
+            raise ValueError("Conflicting EXECUTION_MODE and TGAM_EXECUTION_MODE")
         self.log_level = os.getenv("LOG_LEVEL", "INFO")
 
         # Step 2: Collector Configuration
@@ -102,18 +106,49 @@ class Settings:
             raise ValueError(f"CHANNEL_RETRY_BACKOFF_MAX_SECONDS must be finite, between 1.0 and 300.0, and >= base ({val_backoff_base}), got {val_backoff_max}")
         self.channel_retry_backoff_max_seconds = val_backoff_max
 
-        # Default data directory to local user profile if not explicitly set (isolated per execution mode)
-        default_data_dir = os.path.join(
-            os.path.expanduser("~"),
-            ".tgam_soc",
-            "telemetry" if self.execution_mode == "PRODUCTION" else f"telemetry_{self.execution_mode.lower()}"
-        )
-        self.data_dir = os.getenv("DATA_DIR", default_data_dir)
-
-        # Internal backing attributes for dynamically resolved directory paths
+        default_base = Path.home() / ".tgam_soc" / "telemetry"
+        base = Path(os.environ.get("DATA_DIR", str(default_base))).expanduser().resolve()
+        if not base.name or not os.environ.get("DATA_DIR", "default").strip():
+            raise ValueError("DATA_DIR requires a named state directory")
+        other_modes = sorted(valid_modes - {"PRODUCTION"})
+        default_roots = {default_base.with_name("telemetry_" + mode.lower()).resolve()
+                         for mode in other_modes}
+        ancestry = (base, *base.parents)
+        if any(part in default_roots or ".tgam-mode-" in part.name.lower() for part in ancestry):
+            raise ValueError("DATA_DIR overlaps a reserved execution-mode directory")
+        root = base
+        if self.execution_mode != "PRODUCTION":
+            suffix = "_" if base == default_base.resolve() else ".tgam-mode-"
+            root = base.with_name(base.name + suffix + self.execution_mode.lower())
+        if root.resolve() != root:
+            raise ValueError("Execution-mode directory redirects to another location")
+        self.data_dir = str(root)
         self._checkpoint_dir = os.getenv("WINDOWS_CHECKPOINT_DIR")
         self._detection_output_dir = os.getenv("DETECTION_OUTPUT_DIR")
         self._outbox_db_path = os.getenv("OUTBOX_DB_PATH")
+        # Validate environment overrides before the logger or identity store opens a file.
+        children = [Path(path).resolve() for path in (self.checkpoint_dir,
+                    self.detection_output_dir, self.outbox_db_path)]
+        reserved = [root / name for name in ("agent_identity.json", "transitions", "journals",
+                    "simulated_events", "logs")]
+        for path in [*children, *reserved]:
+            if root not in path.resolve().parents:
+                raise ValueError("Effective state path escapes the execution-mode directory")
+            if any(mode_root in (path, *path.parents) and mode_root != root
+                   for mode_root in default_roots):
+                raise ValueError("Effective state path overlaps a reserved execution mode")
+            if any(".tgam-mode-" in part.lower() or part.lower().startswith(".tgam-owner-")
+                   for part in path.relative_to(root).parts):
+                raise ValueError("State path uses a reserved mode namespace")
+        for file in (root / "agent_identity.json", Path(self.outbox_db_path)):
+            if file.exists() and file.stat().st_nlink > 1:
+                raise ValueError("State file is shared through a hard link")
+        paths = [*children, *reserved]
+        for i, path in enumerate(paths):
+            if any(path == other or path in other.parents or other in path.parents
+                   for other in paths[:i]):
+                raise ValueError("Effective state paths overlap")
+        self._configured_root = root
 
         # Step 4: Detection Engine Configuration (Phase 1 & Phase 2)
         raw_det_ver = os.getenv("WINDOWS_DETECTOR_VERSION")
@@ -140,7 +175,10 @@ class Settings:
         # Step 6: Central SOC Transport
         self.soc_api_url = os.getenv("SOC_API_URL", "http://127.0.0.1:8000/api/v1/detection-events")
         self.soc_transition_api_url = os.getenv("SOC_TRANSITION_API_URL", "http://127.0.0.1:8000/api/v1/events/transition")
-        self.soc_api_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
+        # The endpoint-specific bearer authenticates ordinary events and heartbeats on PC2.
+        # Keep SOC_API_TOKEN available to older installations and the shared-token rejection guard.
+        self.soc_api_token = (os.getenv("SOC_ENDPOINT_API_TOKEN", "").strip()
+                              or os.getenv("SOC_API_TOKEN", "dev-token-123"))
         self.soc_agent_api_token = os.getenv("SOC_AGENT_API_TOKEN", "").strip()
         self.medium_confidence_threshold = float(os.getenv("MEDIUM_CONFIDENCE_THRESHOLD", "0.8"))
 
@@ -225,9 +263,30 @@ class Settings:
     def outbox_db_path(self, value: str):
         self._outbox_db_path = value
 
+    def require_mode(self, requested: str | None = None) -> str:
+        if requested is not None and requested.strip().upper() != self.execution_mode:
+            raise ValueError("Requested execution mode differs from configured state")
+        return self.execution_mode
+
+    def claim_state_directory(self) -> None:
+        root = Path(self.data_dir)
+        if root.resolve() != root.absolute():
+            raise ValueError("State directory redirects to another location")
+        marker = root / (".tgam-owner-" + self.execution_mode.lower())
+        for parent in (root, *root.parents):
+            for owner in parent.glob(".tgam-owner-*"):
+                if owner != marker:
+                    raise ValueError("State directory overlaps an existing mode owner")
+        root.mkdir(parents=True, exist_ok=True)
+        if not marker.is_dir():
+            if (self.execution_mode != "PRODUCTION" and root == self._configured_root
+                    and any(root.iterdir()) and not marker.is_dir()):
+                raise ValueError("Refusing unowned nonempty non-production state")
+            marker.mkdir(exist_ok=True)
+
     def ensure_directories(self):
         """Explicitly provisions required application directories without side effects during initialization."""
-        os.makedirs(self.data_dir, exist_ok=True)
+        self.claim_state_directory()
         os.makedirs(self.checkpoint_dir, exist_ok=True)
         os.makedirs(self.detection_output_dir, exist_ok=True)
         outbox_dir = os.path.dirname(os.path.abspath(self.outbox_db_path))

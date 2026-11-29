@@ -34,6 +34,7 @@ class TestWindowsResponseExecutor(unittest.TestCase):
 
     @patch("subprocess.run")
     def test_block_source_execution(self, mock_run):
+        self.executor.simulation_mode = False  # Exercise the production result with subprocess mocked.
         mock_res = MagicMock()
         mock_res.returncode = 0
         mock_res.stdout = "Ok.\r\n"
@@ -84,6 +85,7 @@ class TestWindowsResponseExecutor(unittest.TestCase):
 
     @patch("subprocess.run")
     def test_kill_process_execution(self, mock_run):
+        self.executor.simulation_mode = False  # Exercise the production result with subprocess mocked.
         mock_res = MagicMock()
         mock_res.returncode = 0
         mock_res.stdout = "SUCCESS: The process with PID 8888 has been terminated."
@@ -213,9 +215,22 @@ class TestWindowsResponseExecutor(unittest.TestCase):
         req = mock_urlopen.call_args[0][0]
         self.assertIn("/commands/cmd-block-1/result", req.full_url)
         payload = json.loads(req.data.decode("utf-8"))
-        self.assertEqual(payload["status"], "EXECUTED")
+        self.assertEqual(payload["status"], "SIMULATED")
         self.assertTrue(payload["result"]["simulated"])
         self.assertEqual(payload["result"]["target_ip"], "198.51.100.99")
 
 if __name__ == "__main__":
     unittest.main()
+
+def test_demo_heartbeat_forces_simulation_and_rejects_unknown(monkeypatch):
+    from config.settings import config
+    monkeypatch.setattr(config, "execution_mode", "DEMONSTRATION")
+    worker = HeartbeatWorker("demo", "windows", "http://localhost", "fixture", logging.getLogger("demo"))
+    with patch("subprocess.run") as operating_system, patch.object(worker, "_report_command_result") as ack:
+        worker._handle_command({"command_id": "demo", "command_type": "BLOCK_SOURCE",
+                                "parameters": {"ip": "192.0.2.1", "simulate": False}})
+        assert ack.call_args.args[1] == "SIMULATED"
+        assert ack.call_args.args[2]["simulated"] is True
+        worker._handle_command({"command_id": "demo", "command_type": "UNKNOWN"})
+        assert ack.call_args.args[1] == "REJECTED"
+        operating_system.assert_not_called()

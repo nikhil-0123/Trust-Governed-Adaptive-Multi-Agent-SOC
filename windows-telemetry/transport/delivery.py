@@ -58,7 +58,7 @@ def evaluate_delivery_outcome(
         if valid_ack:
             return {
                 "action": "DELIVER",
-                "is_duplicate": False,
+                "is_duplicate": data.get("duplicate") is True,
                 "quarantine_reason": None,
                 "retry_delay": 0.0,
                 "error": ""

@@ -43,14 +43,15 @@ class WindowsDetectionPipeline:
     """
     def __init__(self, logger: logging.Logger, execution_mode: Optional[str] = None, detector_version: Optional[str] = None):
         self.logger = logger
-        self.execution_mode = (execution_mode or os.getenv("EXECUTION_MODE") or getattr(config, "execution_mode", "PRODUCTION")).upper().strip()
+        self.execution_mode = config.require_mode(execution_mode)
+        config.claim_state_directory()
         self.identity = AgentIdentity(config.data_dir)
         self.normalizer = WindowsEventNormalizer(self.identity, logger)
         det_ver = detector_version or os.getenv("WINDOWS_DETECTOR_VERSION") or getattr(config, "detector_version", "1.1.0")
         self.engine = DetectionEngine(logger, detector_version=det_ver)
 
         # Explicit Production Compatibility Policy (Task 1)
-        if self.execution_mode == "PRODUCTION" and self.engine.detector_version != "1.1.0":
+        if self.execution_mode in ("PRODUCTION", "DEMONSTRATION") and self.engine.detector_version != "1.1.0":
             raise ValueError(
                 f"Production pipeline requires detector version 1.1.0; "
                 f"historical version {self.engine.detector_version} is incompatible with Phase 2.1 payload schema."

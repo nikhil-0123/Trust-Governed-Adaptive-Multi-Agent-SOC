@@ -45,14 +45,15 @@ class WindowsResponseExecutor:
             simulation_mode
             or os.getenv("SIMULATION_MODE") == "1"
             or os.getenv("TGAM_SIMULATION_MODE") == "1"
-            or os.getenv("EXECUTION_MODE") in ("SIMULATION", "EVALUATION")
+            or (os.getenv("EXECUTION_MODE") or os.getenv("TGAM_EXECUTION_MODE") or "PRODUCTION").strip().upper()
+            != "PRODUCTION"
         )
 
     def execute(self, command_type: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         """Dispatches mitigation command to specific handler."""
         norm_type = command_type.upper()
         if self.simulation_mode or parameters.get("is_simulated"):
-            parameters["simulate"] = True
+            parameters = {**parameters, "simulate": True}
         self.logger.info(f"Executing mitigation: {norm_type} with parameters: {parameters}")
 
         if norm_type in ("BLOCK_SOURCE", "BLOCK_SOURCE_IP"):
@@ -308,7 +309,7 @@ class WindowsResponseExecutor:
 
         return {
             "action": "RESTORE_HOST",
-            "restored": True,
+            "restored": all(detail["code"] == 0 for detail in details),
             "details": details
         }
 

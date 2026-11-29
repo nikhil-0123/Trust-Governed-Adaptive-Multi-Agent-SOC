@@ -972,19 +972,24 @@ def submit_command_result(
     db: sqlite3.Connection = Depends(get_db)
 ):
     now_str = datetime.now(timezone.utc).isoformat()
+    outcome = res.status.upper()
+    if outcome not in {"EXECUTED", "FAILED", "SIMULATED", "REJECTED"}:
+        raise HTTPException(status_code=422, detail="A terminal endpoint outcome is required")
+    if outcome == "EXECUTED" and res.result.get("simulated") is True:
+        outcome = "SIMULATED"
     result_json = json.dumps(res.result or {})
 
     cursor = db.execute("""
         UPDATE endpoint_commands
         SET status = ?, result = ?, updated_at = ?
         WHERE command_id = ? AND agent_id = ?
-    """, (res.status.upper(), result_json, now_str, command_id, agent_id))
+    """, (outcome, result_json, now_str, command_id, agent_id))
 
     if cursor.rowcount == 0:
         raise HTTPException(status_code=404, detail="Command not found for this agent")
 
     db.commit()
-    return {"acknowledged": True, "command_id": command_id, "status": res.status.upper()}
+    return {"acknowledged": True, "command_id": command_id, "status": outcome}
 
 
 @app.get("/api/v1/endpoints/{agent_id}/commands", response_model=List[EndpointCommand])

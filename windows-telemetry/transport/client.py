@@ -60,7 +60,7 @@ class TransportClient:
                             and is_valid_event_id
                             and resp_data.get("detection_event_id") == event_id
                         ):
-                            return SendResult(True, False, "", status_code=201, response_body=resp_body, headers=resp_headers)
+                            return SendResult(True, resp_data.get("duplicate") is True, "", status_code=201, response_body=resp_body, headers=resp_headers)
                         sanitized_body = sanitize_error_message(resp_body)
                         return SendResult(False, False, f"Contract violation on HTTP 201: {sanitized_body}", status_code=201, response_body=resp_body, headers=resp_headers)
                     except Exception as je:

@@ -1,3 +1,4 @@
+from config.settings import config
 import os
 import sys
 import unittest
@@ -63,6 +64,7 @@ class TestPhase23CProductionDefects(unittest.TestCase):
 
     def test_01_simulated_events_do_not_degrade_healthy_channel(self):
         """Defect 1: Processing simulated events or having no simulated events must not degrade healthy channels, and live channel state must not interfere with test suites."""
+        config.execution_mode = "SIMULATION"
         collector = WindowsEventCollector(
             logger=self.logger,
             log_name="Security",
@@ -308,6 +310,7 @@ class TestPhase23CProductionDefects(unittest.TestCase):
 
     def test_10_production_pipeline_detector_version_enforcement(self):
         """Task 1: Production pipeline rejects detector version 1.0.0; test/simulation permits it."""
+        config.execution_mode = "PRODUCTION"
         # 1. Production mode with 1.0.0 must raise ValueError
         with patch.dict(os.environ, {"WINDOWS_DETECTOR_VERSION": "1.0.0"}):
             with self.assertRaises(ValueError) as ctx:
@@ -319,6 +322,12 @@ class TestPhase23CProductionDefects(unittest.TestCase):
             prod_pipe = WindowsDetectionPipeline(logger=self.logger, execution_mode="PRODUCTION")
             self.assertEqual(prod_pipe.engine.detector_version, "1.1.0")
 
+        config.execution_mode = "TEST"
+        config.data_dir = os.path.join(self.test_dir + "-second", "sandbox")
+        self.addCleanup(shutil.rmtree, self.test_dir + "-second", True)
+        config.checkpoint_dir = os.path.join(config.data_dir, "state")
+        config.detection_output_dir = os.path.join(config.data_dir, "detections")
+        config.outbox_db_path = os.path.join(config.data_dir, "outbox.db")
         # 3. Test mode with 1.0.0 succeeds (fixture compatibility)
         with patch.dict(os.environ, {"WINDOWS_DETECTOR_VERSION": "1.0.0"}):
             test_pipe = WindowsDetectionPipeline(logger=self.logger, execution_mode="TEST")
@@ -352,6 +361,7 @@ class TestPhase23CProductionDefects(unittest.TestCase):
     def test_12_production_mode_ignores_simulated_events(self):
         """Task 2: Production mode collector strictly ignores simulated_events directory."""
         import subprocess
+        config.execution_mode = "PRODUCTION"
         collector = WindowsEventCollector(logger=self.logger, log_name="Security", execution_mode="PRODUCTION")
         self.assertFalse(collector.is_simulation)
 

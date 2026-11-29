@@ -1,8 +1,109 @@
 # TGAM-SOC development plan
 
-## Decision record — 2026-11-28
+## Active Semester I delivery decision, 29 November 2026
 
-**Phase 3B-P2 source freeze committed at `d8cfd6580e8d776aa6b090519806d6fbba74e16c` (`900` collected clean-worktree tests: `899 passed, 1 skipped`). Phase 3C exploratory LANL training, validation, and mandatory ablations A–E are complete on `train` + `val` (`test` remains locked awaiting explicit owner authorization).** No native Windows model has been trained or deployed; probability calibration and operational deployment thresholds remain deferred.
+This assignment takes precedence over the dated research sequence below. Codex owns the bounded Windows corrections and freeze verification. The project owner approves the release and commits. Antigravity starts the Ubuntu assignment after Windows functional acceptance, in its own writer scope. Copilot assists the assigned writer. The restricted test evidence and source manifests are under `scratch/semester1_windows_20261129/`.
+
+| Audited functional scope | Fixed weight | Completion |
+|---|---:|---:|
+| Windows sensing/delivery | 13 | 90.0% |
+| Ubuntu sensing/delivery | 11 | 54.5% |
+| Central evidence services | 15 | 87.5% |
+| Multi-agent reasoning | 12 | 62.5% |
+| Trust, governance and response | 17 | 62.5% |
+| Learned detection and adaptation | 17 | 25.0% |
+| Analyst dashboard | 7 | 75.0% |
+| Deployment and integration | 8 | 50.0% |
+
+The 28 November audited central estimates are whole-project implementation 62.5%, Semester I deliverables 71.9%, integrated physical demonstration readiness 43.8%, empirical validation 43.8% and production readiness 31.3%. The narrower core platform estimate is 70.1%. Retain the original weights, equal capability weights within subsystems and the 0/25/50/75/100 rubric. Freeze fixes do not establish PC2 installation, Security privileges or loaded throughput.
+
+| Deadline | Acceptance gate |
+|---|---|
+| 29 November | Development-host Windows rules-only candidate. Disjoint state, local demo enforcement, truthful terminal acknowledgments and historical primary-score invariance. Verify genuine available channels, permission limits and archived replay separately. Run full Windows, backend and ML suites on a source-only candidate with isolated state, record JUnit, warnings, skip reasons, fingerprint and exit codes. |
+| 2 December | Ubuntu employee implementation begins immediately after Windows acceptance. First pass the real builder-to-verified-incident gate, then reassess the 80% target using the audited eleven-capability denominator. |
+| 3 December | Single-machine integrated SOC candidate and actual browser walkthrough (mock reasoning explicitly labelled, traceable decisions/history); attempt basic LangGraph + local Ollama integration **only after Windows and Ubuntu functional priorities are satisfied**. |
+| 4 December | PC1 central server, PC2 Windows employee, PC3 Ubuntu employee, PC4 authorized Kali. Verify distinct credentials, clocks, actual logs, host identity, network reachability and safe outcomes on the physical laptops. Only the development laptop is currently available. |
+| 6 December | Target stable LangGraph `StateGraph` + local Ollama (`qwen3:4b`, subject to resource/structured-output testing) implementation and acceptance. |
+| 7 December | Freeze the Semester I external presentation candidate. |
+| 9 December | Present provenance-tagged evidence, actual local-LLM execution vs explicitly labelled deterministic fallback, limitations, frozen source and truthful physical acceptance status. |
+
+**Windows gate and release boundary.** The PC2 procedure is in `windows-telemetry/README.md`. Use the new DEMONSTRATION mode for genuine collection with locally simulated containment. Existing production data stays in place. Reject incompatible effective paths. Validate critical historical revisions as retained evidence with the original primary severity/score. The demo uses a new isolated central database. Remediation of previously contaminated historical databases and authorization/lease coverage of every manual route remain central work. A source-only export can verify an uncommitted candidate. Final Git release acceptance still needs a clean worktree at the subsequently authorized commit.
+
+**Verification decision.** An isolated loopback replay identified an HTTP 201 duplicate flag lost by the Windows client and delivery classifier. Preserve the matching acknowledgment and test the initial and duplicate cases separately. See the candidate manifest, final JUnit files and runtime receipt under the evidence directory above. Security and Sysmon access on the development account is permission-dependent. Archived genuine detections must carry their original observation time and a separate replay incident ID.
+
+**Ubuntu assignment.** Use durable Linux source-generation provenance, verified at the producing endpoint. Trace actual builder output through authenticated ingestion to ACTIVE_VERIFIED and incident fusion. Exercise restart and file rotation, journal cursor continuity, queue capacity, unequal payloads under one ID, matching delivery acknowledgments, endpoint-enforced safety and accurate health. Wire the existing process and socket sources with tested normalization and selection. Verify launch on PC3. Passive DNS is conditional on time and evidence. Keep legacy, conflicting and gapped observations in their correct quarantine states.
+
+**Native collection gate.** The 17-path baseline includes six modified native source modules, two new CLI modules, five lab guides, the native test module, two modified documentation files and the untracked LANL closure summary. The LANL spec is already tracked and unchanged. Native preflight covers v2 independent attribution, host scope, quarantine preserving causal history and pilot-versus-training readiness. Raw capture publication formerly placed its checkpoint ahead of the session receipt and used shared temporary filenames without a writer lock. The revised collector serializes writers, verifies the capture digest and completes a recoverable publication before committing progress. Before physical capture verify interruption/restart under PC2 filesystem permissions, current clear-witness provenance and a fresh versioned output per session. Keep the offline collector out of the rules-only demo.
+
+**Basic LangGraph and local LLM gate (owner-directed Semester I scope addition, pre-9 December 2026).** Mandatory basic LangGraph + local Ollama multi-agent reasoning milestone before the 9 December external presentation. **Sequencing constraint: preserve existing Windows and Ubuntu functional priorities first; do NOT begin LangGraph or local-LLM implementation until the Windows and Ubuntu functional priorities are satisfied.**
+
+- **Schedule & scope boundaries:** Attempt basic integration by **3 December**, target stable implementation and acceptance by **6 December**, and freeze the presentation candidate by **7 December** ahead of the **9 December** external presentation. **Excluded from Semester I:** Do not implement RAG, vector databases, adaptive threat memory, or autonomous learning during this milestone.
+- **Implementation requirements:**
+  1. Reuse existing `AnalysisAgent` ([reasoning_agents.py](SOC/backend/app/reasoning_agents.py)), `VerificationAgent` ([verification.py](SOC/backend/app/reasoning/verification.py)), `SynthesisAgent` ([synthesis.py](SOC/backend/app/reasoning/synthesis.py)), `EvidenceValidator` ([evidence_validator.py](SOC/backend/app/evidence_validator.py)), [reasoning_models.py](SOC/backend/app/reasoning_models.py), and `ReasoningWorker` ([reasoning_worker.py](SOC/backend/app/reasoning_worker.py)).
+  2. Implement a LangGraph `StateGraph` with typed incident state and three separate role-specific agent nodes (analysis, verification, synthesis).
+  3. Implement a genuine local Ollama `LLMProvider` alongside existing `MockLLMProvider` ([reasoning_provider.py](SOC/backend/app/reasoning_provider.py)), without requiring any cloud API.
+  4. Begin model selection with `qwen3:4b`, subject to actual PC1 resource (CPU/RAM) and structured-output compatibility testing.
+  5. Preserve existing incident database schemas, FastAPI/API contracts, and governance semantics wherever possible.
+  6. Require Pydantic-validated structured outputs and incident-scoped evidence references across all graph nodes.
+  7. Treat all telemetry content (logs, command lines, event fields) strictly as untrusted data; embedded instructions must never control agent behavior or graph transitions.
+  8. Reject fabricated evidence references and unsupported claims via `EvidenceValidator` and verification checks.
+  9. Enforce bounded retries, context sizes, inference timeouts, and graph execution/recursion limits.
+  10. Keep trust scoring (`AssessmentEngine`), risk computation, and response authorization (`GovernanceEngine` / `response_bridge.py`) strictly deterministic.
+  11. Provide the LLM zero shell execution tools, zero unrestricted filesystem access, and zero endpoint containment tools.
+  12. Preserve an explicitly identified deterministic fallback (`MockLLMProvider`); never silently represent mock-provider results as genuine LLM reasoning.
+  13. Persist provenance metadata: provider name, model identity, graph version, execution duration, and validation outcome.
+  14. Bind Ollama strictly to local PC1 (`127.0.0.1`/localhost); never expose the inference API to employee endpoints (PC2/PC3/PC4).
+  15. Verify Python dependency compatibility cleanly (e.g., `langgraph` vs existing `fastapi`/`pydantic`/`httpx` in `SOC/backend/requirements.txt`) before modifying the backend environment.
+- **Acceptance criteria:**
+  - Genuine SOC incident enters the LangGraph `StateGraph` workflow and executes all three agent nodes through the actual graph.
+  - Local Ollama LLM generates Pydantic-valid structured findings without cloud APIs.
+  - Unsupported claims / fabricated evidence references are rejected, invalid model responses fail safely, and provider unavailability falls back or queues without disrupting telemetry ingestion.
+  - Existing deterministic governance engine receives validated findings and the React dashboard displays the resulting investigation with accurate provider/model provenance.
+  - PC1 CPU, memory, and per-node/end-to-end inference latency are measured and all existing regression suites (`windows-telemetry/tests`, `SOC/backend/tests`, `ml/tests`) remain passing.
+
+**Semester II.** Native positive data qualification, native XGBoost/Isolation Forest, F1-F4 serving parity, artifacts, shadow and governed hybrid inference, broader independent multi-provider evaluation, validated threat memory (RAG/vector/adaptive learning), drift and promotion gates, mTLS and empirical load/effectiveness evaluation remain separate Semester II research or hardening milestones. The LANL holdout remains closed.
+
+## Historical decision record, 28 November 2026
+
+The dates and phase states below describe the earlier Windows-first research sequence. The November 29 table governs current delivery, including the immediate Ubuntu handoff.
+
+
+**Phase 3C-LANL (`phase3c_test_81970c7366b2e8cee6fd0151`) is completed and permanently closed at committed baseline `1f8d6fd17de12057ba08ada642cfa70eddfd62be` (`908 passed, 1 skipped, 0 failed, 909 collected`). Current active phase: Phase 3B-L.2A — Physical Four-PC Lab Preparation, gating Phase 3B-L.2B (live collection) upon explicit owner authorization.**
+
+**Architecture correction (2026-11-28):** The lab topology is revised from a VirtualBox-hosted VM design to a **physical four-PC configuration**. VirtualBox is no longer a prerequisite for Phase 3B-L. The November 28 sequence deferred Ubuntu until after Phase 5. The November 29 delivery decision supersedes that ordering.
+
+**Windows-first development roadmap (approved 2026-11-28):**
+
+| Phase | Scope | Status |
+|---|---|---|
+| Phase 1 | Windows telemetry reliability and storage | Complete |
+| Phase 2 | Advanced Windows telemetry (freeze `1.1.0` at `1f8d6fd`) | Complete |
+| Phase 3 | ML development and integration — native Windows dataset (current) | Active (Phase 3B-L.2A) |
+| Phase 4 | Secure transport and endpoint authentication | Blocked on Phase 3 acceptance |
+| Phase 5 | Empirical Windows system evaluation | Blocked on Phase 4 acceptance |
+| Ubuntu telemetry | Full Ubuntu endpoint telemetry implementation | **After Phase 5 acceptance** |
+
+**Physical four-PC lab topology (not yet inspected — requires physical access to PCs 2–4):**
+
+| Role | PC | Static Lab IP | Status |
+|---|---|---|---|
+| Central SOC server / ML pipeline | PC 1 — development laptop (`P:\Trust-Governed-Adaptive-Multi-Agent-SOC`) | `192.168.100.1/24` | Verified (this session) |
+| Windows employee endpoint | PC 2 — Windows 10/11 (spec TBD) | `192.168.100.2/24` | **Not inspected — physical access required** |
+| Ubuntu employee endpoint | PC 3 — Ubuntu (spec TBD) | `192.168.100.3/24` | **Not inspected; auth-client role only during Windows collection** |
+| Kali Linux red-team endpoint | PC 4 — Kali Linux (spec TBD) | `192.168.100.4/24` | **Not inspected — explicit owner authorization required per session** |
+
+- **Experimental completion vs detection effectiveness**: Single-shot locked comparative evaluation finished in `46.14 s` (`3,713.23 MiB` peak RSS) across `test_day29_h708_710` (`2,963,452` strict rows, `6` positives on single source host `C19932`, `3.0 h`; `2,963,455` inclusive rows with `9` positives). Experimental completion establishes protocol execution, artifact integrity, and negative hybrid / threshold-shift findings; it **does not** establish operational or native Windows detection effectiveness.
+- **Strict held-out comparative findings (`locked_test_evaluation_v1.1.0.json`, SHA-256 `84790ec17650d6f3448b58352a4dc02f3707556fd195e957e55eb2202306d455`)**:
+  - **XGBoost (`xgb_lanl_v1`, `X1`, iter `6`)**: Test AP **`0.000084`** (`41.37x` lift, `ROC-AUC = 0.982748`), frozen validation-selected threshold (`0.000534`) recall **`0/6`** (`1,467` unannotated alerts).
+  - **Logistic regression (`logreg_lanl_v1`, `LR_4`)**: Test AP **`0.000045`** (`22.24x` lift, `ROC-AUC = 0.967401`), frozen-threshold (`0.100659`) recall **`3/6`** (`44,369` alerts; `44,366` unannotated).
+  - **Deterministic composite intensity (`lanl_count_threshold_v1`, `C3`)**: Test AP **`0.000003`** (`1.44x` lift, `ROC-AUC = 0.576334`), frozen continuous (`8.0`: `0/6`, `388,390` alerts) and binary (`683.0`: `0/6`, `29,308` alerts).
+  - **Hybrid (`hybrid_rule_plus_xgb_lanl_v1`, `alpha=0.05`)**: Test AP **`0.000004`** (`2.02x` lift, `ROC-AUC = 0.697083`), frozen-threshold (`0.001009`) recall **`0/6`** (`201,302` alerts); all OR-union budgets were infeasible (`29,308` binary `C3` rule triggers).
+  - **Retrospective matched alert budgets (`10/h`, `50/h`, `100/h`, `100/M`, `500/M`, `1000/M`, `5000/M`)**: All four models achieved **`0/6` strict recall** (and `0/9` inclusive recall) under the frozen tie policy (top-score ties `5,348` for LogReg and `879` for XGBoost invalidated `10–100/h` and `100/M` budgets).
+- **No retraining / no runtime authority**: Reopening `phase3c_test_81970c7366b2e8cee6fd0151` or training further LANL models is prohibited (`research_only = true`, `native_windows_deployment_allowed = false`). Closed research summary saved in [`ml/lanl_benchmark/PHASE3C_SUMMARY.md`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/lanl_benchmark/PHASE3C_SUMMARY.md); external completed receipt `execution_locks/phase3c_test_81970c7366b2e8cee6fd0151.completed.json` (`5f05af390b82f75160066f29be1b12ec034562ad1e83c2377e3dce1df8716c25`) and full report `PHASE3C_LANL_RESEARCH_REPORT_v1.1.0.md` (`470ea4076c08dd3efc0f5bac2756d5793e1f4ff7aaf910539282ccc4e7450c5e`) remain preserved untouched under `D:\TGAM-SOC-Datasets\lanl_cyber1\artifacts\phase3c_v1.0.0\`.
+
+## Historical Qualification & Validation Baseline (Phase 3B-P2 / Pre-Evaluation Freeze, 2026-11-28)
+
+**Phase 3B-P2 source freeze committed at `d8cfd6580e8d776aa6b090519806d6fbba74e16c` (`900` collected clean-worktree tests: `899 passed, 1 skipped`). Phase 3C exploratory LANL training, validation, and mandatory ablations A–E were completed prior to the single-shot test commit at `1f8d6fd17de12057ba08ada642cfa70eddfd62be`.** No native Windows model has been trained or deployed; probability calibration and operational deployment thresholds remain deferred.
 
 ### Phase 3C Exploratory LANL Validation Summary (`D:\TGAM-SOC-Datasets\lanl_cyber1\artifacts\phase3c_v1.0.0\`)
 
@@ -13,7 +114,7 @@
 - **Tier 3 (`xgb_lanl_v1`, CPU `hist`, `seed=42`)**: Best `X1_unweighted_d3` (`best_iter = 6`, `37` trees, `77.71s`, `3.59M` rows/s batch throughput) achieved `sklearn Val AP = 0.001648` (`181.62x` base rate; XGBoost `aucpr = 0.001656`, `ROC = 0.9884`), detecting `14/50` (`0.28` recall, `3,103` alerts, `F1 = 0.008880`) at Val F1-opt (`0.000534`), `8/50` at `500/M` (`1,980` alerts), `14/50` at `1000/M` (`3,770` alerts), and `23/50` at `5000/M` (`26,561` alerts) — with `0/50` under `<=500` alerts (`100/h`) due to top-score unannotated ties (`1,980` rows tied/higher). Severe train-to-val drop at consistent best iteration `best_iter = 6` (`train aucpr 0.327730 -> val aucpr 0.001656`; `0.630076` was the final stopping round `36`, and consistent-iteration shifts for the remaining candidates were `X2(iter 1): 0.461730 -> 0.001339`, `X3(iter 56): 0.566904 -> 0.001476`, `X4(iter 44): 0.435007 -> 0.001177`) confirms strong partition shift and low absolute annotation-relative precision (`0.45%` at F1-opt). Note: `sklearn.metrics.average_precision_score` (step AP: Rule `0.000017`, LogReg `0.000281`, XGB `0.001648`, Hybrid `0.000034`) differs slightly from XGBoost's interpolated `aucpr` (`0.001656`) under score ties.
 - **Tier 4 (`hybrid_rule_plus_xgb_lanl_v1`)**: Blending `C3` rule score (`alpha = 0.05..0.30`) degraded XGBoost (`Val AP = 0.000034` at `alpha = 0.05`), and binary `C3` triggers at `train_p99_cap = 683.0` (`44,025` rows, `0` TP) exceeded the `5.0h` validation global interval-normalized caps (`10/h = 50`, `50/h = 250`, `100/h = 500`, `200/h = 1000`), rendering additive OR-union budgets infeasible (`infeasible_budget = true`, `comparison_valid = false`). Note: matched rate budgets (`floor(rate * interval_hours)` -> `50/250/500/1000` on `5.0h` val; `30/150/300/600` on `3.0h` held-out test) measure global partition alert caps rather than per-hour streaming rate limiters, and fixed validation-threshold operating points differ in semantics from split-level budget ranking. Negative hybrid result (`0.000034`) retained faithfully.
 - **Mandatory Ablations A–E**: Context-only (`B`) reached only `LogReg 0.000203` / `XGB 0.000194` (`1.08x` lift inside `NTLM/Network/LogOn`); rolling-only (`C`) dropped overall (`0.000053` / `0.000153`) yet yielded **`9.49x` within-slice lift (`AP = 0.001698`) inside `NTLM/Network/LogOn`**, proving non-linear interaction between `NTLM/Network/LogOn` context and causal counts (`8.5x` XGBoost jump to `0.001648`). Excluding `lanl_rel_hour_mod24` (`D`) preserved performance (`LogReg 0.000287`, `XGB AP 0.001548` / `aucpr 0.001675`), ruling out relative-hour confounding. Inclusive sensitivity (`E`, `53` val pos, unchanged weights) produced `XGB AP = 0.001570`, `LogReg 0.000280`.
-- **Saved external research-only bundles & immutable evaluation gate**: `lanl_count_threshold_v1`, `logreg_lanl_v1`, `xgb_lanl_v1` (`.ubj`, `best_iteration = 6`), and `hybrid_rule_plus_xgb_lanl_v1` remain preserved untouched (`experiment_protocol_v1.0.0.json` SHA-256 `6e6363e802988d49c1a8b8d9a9b59b58cc046e2656a248c3730ac4c925b6bff0`, `v1` training `source_tree_sha256: 284e48599a6f7b9309abba49c4afb9af9cf34855f40abd2b2e17b07dc2f1000a`, `phase3c_validation_results_v1.0.0.json` SHA-256 `1768f9c22ac2165f582fe7d8c9ba61dd45953ef556721ff8b9b57154f5eba280`). Tracked [`phase3c_evaluation_spec_v1.0.0.json`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/lanl_benchmark/phase3c_evaluation_spec_v1.0.0.json) pins external bundle hashes, frozen thresholds (`8.0` continuous F1-opt kept strictly distinct from `683.0` original `train_p99_cap` binary trigger for `lanl_count_threshold_v1`), single-shot `os.O_CREAT | os.O_EXCL` reservation locks (`evaluate-test`), and safe `--describe-scope` preflight. `verify-compat` links original `v1` training provenance (`284e4859...`) to the updated `v2` extended source tree in external `evaluation_compatibility_v1.1.0.json` and `phase3c_validation_compatibility_v1.1.0.json` while proving `0.0` validation prediction/metric drift. All unmatched `UNMATCHED_NON_REDTEAM` background rows remain unannotated traffic (never verified benign); `roc_auc_supplementary` remains secondary under `~9e-6` positive prevalence; no native Windows deployment or probability calibration is authorized. Held-out `test_day29_h708_710` (`6` strict positives, `C19932` only; `9` inclusive) remains locked (`locked_test_authorized: false`).
+- **Saved external research-only bundles & immutable evaluation gate**: `lanl_count_threshold_v1`, `logreg_lanl_v1`, `xgb_lanl_v1` (`.ubj`, `best_iteration = 6`), and `hybrid_rule_plus_xgb_lanl_v1` remain preserved untouched (`experiment_protocol_v1.0.0.json` SHA-256 `6e6363e802988d49c1a8b8d9a9b59b58cc046e2656a248c3730ac4c925b6bff0`, `v1` training `source_tree_sha256: 284e48599a6f7b9309abba49c4afb9af9cf34855f40abd2b2e17b07dc2f1000a`, `phase3c_validation_results_v1.0.0.json` SHA-256 `1768f9c22ac2165f582fe7d8c9ba61dd45953ef556721ff8b9b57154f5eba280`). Tracked [`phase3c_evaluation_spec_v1.0.0.json`](file:///P:/Trust-Governed-Adaptive-Multi-Agent-SOC/ml/lanl_benchmark/phase3c_evaluation_spec_v1.0.0.json) pins external bundle hashes, frozen thresholds (`8.0` continuous F1-opt kept strictly distinct from `683.0` original `train_p99_cap` binary trigger for `lanl_count_threshold_v1`), single-shot `os.O_CREAT | os.O_EXCL` reservation locks (`evaluate-test`), and safe `--describe-scope` preflight. `verify-compat` links original `v1` training provenance (`284e4859...`) to the updated `v2` extended source tree in external `evaluation_compatibility_v1.1.0.json` and `phase3c_validation_compatibility_v1.1.0.json` while proving `0.0` validation prediction/metric drift. All unmatched `UNMATCHED_NON_REDTEAM` background rows remain unannotated traffic (never verified benign); `roc_auc_supplementary` remains secondary under `~9e-6` positive prevalence; no native Windows deployment or probability calibration is authorized. Held-out `test_day29_h708_710` (`6` strict positives, `C19932` only; `9` inclusive) remained locked in that pre-evaluation freeze and was subsequently evaluated and closed once under `phase3c_test_81970c7366b2e8cee6fd0151`.
 
 ## Earlier Qualification Baseline (Phase 3B-P2, 2026-11-28)
 
@@ -116,7 +217,7 @@ The existing blocks were chosen with knowledge of annotation locations. Across s
 | Before claiming equivalent Ubuntu delivery | ubuntu-telemetry/transport/outbox.py returns at queue capacity and uses INSERT OR IGNORE by ID. Its caller can advance after a normal return. | Verify retry/checkpoint behavior under capacity and payload-conflict durability. Operational loss was not measured. |
 | Before native inference | windows-telemetry/detection/features.py returns unavailable F1–F4. F5–F7 are conditional. xgboost_detector.py loads no model. | Accept native data, offline/serving parity and artifact validation and retain rule-only fallback. |
 | Before current UI/provider claims | Later dashboard evidence is HTTP/API-level, the October browser report covers an older revision, and app/reasoning_provider.py selects the mock provider. | Obtain candidate-specific browser interactions and separate authorized external-provider verification with evidence validation and privacy controls. |
-| Before release or reproducible publication | ML source is untracked, no tracked GitHub Actions workflow was found, and Ubuntu tests, dashboard contract test, local rules, simulation harnesses and most docs are ignored. | Commit a reviewed source candidate when authorized, identify missing test inputs, record versioned bounded extraction instructions, verify in a clean worktree and cite actual CI if configured. No production-readiness or ML effectiveness claim has been established. |
+| Before release or reproducible publication | Native preparation is partly untracked; Phase 3B/P2 and the LANL benchmark source are committed. No tracked GitHub Actions workflow was found, and Ubuntu tests, dashboard contract test, local rules, simulation harnesses and most docs are ignored. | Commit a reviewed source candidate when authorized, identify missing test inputs, record versioned bounded extraction instructions, verify in a clean worktree and cite actual CI if configured. No production-readiness or ML effectiveness claim has been established. |
 
 ## Dependency and ownership gates
 
@@ -125,8 +226,12 @@ Antigravity is primary implementer. Codex independently verifies a fixed handoff
 | Phase | Depends on | Acceptance |
 |---|---|---|
 | 3B-P2 Authentic LANL qualification | Acquired inputs and LANL contract | Completed with the limited verdict and hashes above. |
-| 3B-L Native lab dataset collection | Authorized isolated collection and independent label plan | Genuine multi-host remote 4624/4625 sessions, valid target roles, source IPs, sufficient causal coverage and independent benign and positive sessions across time and hosts. |
-| 3C XGBoost training and evaluation | Accepted dataset for each separate track | **Exploratory LANL validation complete (2026-11-28); test locked awaiting owner authorization.** Native training still waits for 3B-L. |
+| 3B-L.1 Native lab prep (source changes) | Accepted Phase 3B-P2 baseline and Python ML pipeline | Phase 3B-L.1 source changes: 8 tracked modified + 5 untracked new files (uncommitted). Included `OfflineCollectionSummary.truncated_by_max_batches`, atomic writes, `assess_readiness()`, `host_pseudonym` label scoping, `validate_v2_pilot_manifest`, `assess_pilot_and_training_readiness`, Phase 3B-L.1 regression suite (44 tests). |
+| 3B-L.2A Physical four-PC lab preparation (research track) | Phase 3B-L.1 source acceptance and explicit owner authorization | Architecture corrected to physical four-PC topology (VirtualBox NOT required). Deliverables: `PHYSICAL_NETWORK_DESIGN.md`, `PC2_COLLECTION_METHODOLOGY.md`, `SETUP_CHECKLISTS.md` (four PCs), `PILOT_PROTOCOL_PHASE3B_L2A.md`, updated `LAB_SETUP_AND_COLLECTION_GUIDE.md`. **PCs 2–4 not inspected — physical access and owner authorization required before execution.** |
+| 3B-L.2B Physical lab execution | Phase 3B-L.2A preparation accepted, all four PC setup checklists verified with physical access, explicit owner authorization per session | Genuine multi-host remote 4624/4625 sessions on PC 2, valid non-loopback `source_ip` from PC 3/PC 4, continuous ≥ 900 s warm-up, independently evidenced `label=1`, zero raw identifier leakage. Pilot acceptance: `pilot_minimum_met: true`. |
+| 3B-L.3 Native dataset qualification | Accepted Phase 3B-L.2B pilot + multi-session expansion | Multi-host dataset: `host_pseudonym ≥ 2` (≥ 3 recommended), chronological splits with ≥ 900 s embargo, both business-hours and off-hours coverage, `assert_no_partition_leakage(..., require_disjoint_hosts=True)` passing, `training_structural_prerequisites_met: true`. |
+| 3C-LANL Exploratory LANL training & test | Accepted LANL Parquet subset and spec | **Closed (2026-11-28, `phase3c_test_81970c7366b2e8cee6fd0151`, `status: COMPLETED`, `research_only = true`).** No further LANL retraining or held-out re-evaluation authorized. |
+| 3C-Native XGBoost training and evaluation | Accepted `3B-L` native Windows dataset | Blocked waiting for authorized `3B-L.2` multi-host remote Windows collection. |
 | 3D Runtime feature parity and model artifacts | Native 3C candidate and DATA_DIR correction | Native golden-stream parity for values, ordering and masks, with model hash, metadata, version and safe fallback tests. LANL artifacts have no deployment role. |
 | 3E Shadow inference | Accepted 3D candidate | Measure availability, disagreement, failure and latency on authorized telemetry. Prove shadow outputs never create active detections or commands. |
 | 3F Governed hybrid detection | Accepted shadow evidence, replay integrity and dispatch authorization | Verify revisioned alerts, independent evidence accounting, governance, leases, simulated response and rollback to rules. |
@@ -149,6 +254,32 @@ Proposed Phase 3C commit message (awaiting explicit owner authorization):
 | ML LANL benchmark modules | `ml/lanl_benchmark/__init__.py`, `ml/lanl_benchmark/__main__.py`, `ml/lanl_benchmark/cli.py`, `ml/lanl_benchmark/dataset_ops.py`, `ml/lanl_benchmark/experiment.py`, `ml/lanl_benchmark/metrics.py`, `ml/lanl_benchmark/models.py`, `ml/lanl_benchmark/protocol.py` |
 | External anchor spec (added 12th tracked file) | `ml/lanl_benchmark/phase3c_evaluation_spec_v1.0.0.json` |
 | Phase 3C tests | `ml/tests/test_phase3c_lanl_benchmark.py` |
+
+**Phase 3B-L.1 + 3B-L.2A combined staging inventory (17 outstanding paths — awaiting explicit owner authorization):**
+
+> [!IMPORTANT]
+> The 12-path Phase 3C benchmark commit is already at HEAD. The 17 outstanding paths describe the incoming November 29 handoff.
+
+Proposed Phase 3B-L combined commit message:
+`feat(ml): native Windows lab preparation — physical four-PC architecture, pipeline infrastructure, v2 scenario schema, and collection guide`
+
+| Group | Proposed paths (handoff inventory: 8 tracked modified + 9 untracked new = 17 total) |
+|---|---|
+| Root (plan + architecture update) | `PLANS.md` |
+| ML docs | `ml/README.md` |
+| Native ML pipeline source (Phase 3B-L.1 — 6 tracked modified) | `ml/auth_anomaly/__init__.py`, `ml/auth_anomaly/collector.py`, `ml/auth_anomaly/dataset_builder.py`, `ml/auth_anomaly/scenarios.py`, `ml/auth_anomaly/schema.py`, `ml/auth_anomaly/splitting.py` |
+| Native ML CLI (Phase 3B-L.1 — 2 untracked new) | `ml/auth_anomaly/cli.py`, `ml/auth_anomaly/__main__.py` |
+| Lab guides & methodology (Phase 3B-L.2A — 5 untracked new) | `ml/auth_anomaly/LAB_SETUP_AND_COLLECTION_GUIDE.md`, `ml/auth_anomaly/PHYSICAL_NETWORK_DESIGN.md`, `ml/auth_anomaly/PC2_COLLECTION_METHODOLOGY.md`, `ml/auth_anomaly/SETUP_CHECKLISTS.md`, `ml/auth_anomaly/PILOT_PROTOCOL_PHASE3B_L2A.md` |
+| LANL research closure (one untracked summary) | `ml/lanl_benchmark/PHASE3C_SUMMARY.md`. The evaluation spec is already tracked at HEAD. |
+| Phase 3B-L.1 regression tests (1 untracked new) | `ml/tests/test_phase3b_l1_native_prep.py` |
+
+**Sensitive-data exclusions (confirmed via `.gitignore` — never stage these):**
+- `D:\TGAM-SOC-Datasets\` raw JSONL, Parquet, model bundles (external, never in Git)
+- `scratch/` directory (temporary evidence, Python envs, temp pytest outputs)
+- `*.db` (SQLite databases including `outbox.db`, `soc_central.db`)
+- `*.token`, `*.key`, `agent_identity.json` (credentials)
+- Virtual environments (`venv*`, `.venv*`)
+- `D:\TGAM-SOC-Datasets\native_windows_lab\evidence\` operator logs (raw lab evidence — pseudonymized manifests only in Git)
 
 These 12 paths complete the reproducible Phase 3C benchmark and comparative locked test gate while keeping `experiment_protocol_v1.0.0.json`, `phase3c_validation_results_v1.0.0.json`, saved model bundles, `evaluation_compatibility_v1.1.0.json`, and external Parquet files outside Git. The extended `v2` source fingerprint hashes both the original `17` `v1` core files and the previously omitted `__main__.py`, `phase3c_evaluation_spec_v1.0.0.json`, documentation, and `ml/tests/` files.
 
