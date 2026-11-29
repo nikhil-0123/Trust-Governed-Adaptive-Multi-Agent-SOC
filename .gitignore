@@ -48,7 +48,9 @@ agent_identity.json
 .agents/
 docs/*
 !docs/contracts/
+!docs/FOUR_PC_DEMONSTRATION_RUNBOOK.md
 test_*.js
+!SOC/dashboard/test_client_contract.js
 
 # Testing & Coverage artifacts
 .pytest_cache/

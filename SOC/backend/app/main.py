@@ -19,16 +19,98 @@ from app.epoch_governance import (
 
 app = FastAPI(title="TGAM-SOC Central Ingestion")
 
-cors_origins_env = os.getenv(
-    "SOC_CORS_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173,http://localhost:3000,http://127.0.0.1:3000"
+DEFAULT_DEMO_CORS_ORIGINS = (
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
 )
-cors_origins = [o.strip() for o in cors_origins_env.split(",") if o.strip()]
+KNOWN_DEV_DEFAULT_TOKENS = {"dev-token-123"}
+
+
+def get_allowed_cors_origins() -> List[str]:
+    """Build explicit CORS origin allowlist without wildcards or open regex matching."""
+    base_raw = os.getenv("SOC_CORS_ORIGINS", ",".join(DEFAULT_DEMO_CORS_ORIGINS))
+    extra_raw = os.getenv("SOC_EXTRA_CORS_ORIGINS", "")
+    candidates = [*base_raw.split(","), *extra_raw.split(",")]
+    allowed: List[str] = []
+    seen = set()
+    for item in candidates:
+        origin = item.strip().rstrip("/")
+        if not origin or origin == "*":
+            continue
+        if not (origin.startswith("http://") or origin.startswith("https://")):
+            continue
+        if origin not in seen:
+            seen.add(origin)
+            allowed.append(origin)
+    return allowed or list(DEFAULT_DEMO_CORS_ORIGINS)
+
+
+def is_demonstration_mode() -> bool:
+    """Return True when the backend runs under explicit DEMONSTRATION hardening."""
+    raw_mode = os.getenv("EXECUTION_MODE") or os.getenv("SOC_EXECUTION_MODE") or ""
+    return raw_mode.strip().upper() == "DEMONSTRATION"
+
+
+def validate_demonstration_security_config() -> Dict[str, Any]:
+    """
+    Validate non-default credentials, scoped per-agent tokens, and isolated DB state
+    before accepting demonstration requests or starting background workers.
+    """
+    api_tok = (os.getenv("SOC_API_TOKEN") or "").strip()
+    if not api_tok or api_tok in KNOWN_DEV_DEFAULT_TOKENS:
+        raise ValueError(
+            "DEMONSTRATION mode requires a non-default SOC_API_TOKEN; default dev credentials are prohibited"
+        )
+
+    admin_tok = (os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN") or "").strip()
+    if not admin_tok or admin_tok in KNOWN_DEV_DEFAULT_TOKENS:
+        raise ValueError(
+            "DEMONSTRATION mode requires a non-default SOC_ADMIN_API_TOKEN"
+        )
+    if admin_tok == api_tok:
+        raise ValueError("DEMONSTRATION mode requires distinct SOC_ADMIN_API_TOKEN and SOC_API_TOKEN")
+
+    agent_tokens_raw = (os.getenv("SOC_AGENT_API_TOKENS") or "").strip()
+    if not agent_tokens_raw:
+        raise ValueError("DEMONSTRATION mode requires SOC_AGENT_API_TOKENS mapping per-agent credentials")
+    try:
+        agent_map = json.loads(agent_tokens_raw)
+    except Exception as exc:
+        raise ValueError(f"SOC_AGENT_API_TOKENS must be valid JSON: {exc}") from exc
+    if not isinstance(agent_map, dict) or not agent_map:
+        raise ValueError("SOC_AGENT_API_TOKENS must be a non-empty JSON object mapping agent_id to token")
+    for aid, atok in agent_map.items():
+        clean_aid = str(aid or "").strip()
+        clean_tok = str(atok or "").strip() if isinstance(atok, str) else ""
+        if not clean_aid or not clean_tok:
+            raise ValueError("Each entry in SOC_AGENT_API_TOKENS must map non-empty agent_id to non-empty token")
+        if clean_tok in KNOWN_DEV_DEFAULT_TOKENS or clean_tok in (api_tok, admin_tok):
+            raise ValueError(
+                f"Agent credential for '{clean_aid}' must be distinct from SOC_API_TOKEN, SOC_ADMIN_API_TOKEN, and dev defaults"
+            )
+
+    db_override = (os.getenv("SOC_DB_PATH") or "").strip()
+    if not db_override:
+        raise ValueError("DEMONSTRATION mode requires explicit isolated SOC_DB_PATH")
+    default_prod_db = os.path.abspath(
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "soc_central.db")
+    )
+    if os.path.abspath(os.path.expanduser(db_override)) == default_prod_db:
+        raise ValueError("DEMONSTRATION mode cannot reuse default production soc_central.db")
+
+    return {
+        "api_token": api_tok,
+        "admin_token": admin_tok,
+        "agent_tokens": {str(k).strip(): v.strip() for k, v in agent_map.items()},
+        "soc_db_path": db_override,
+    }
+
+
+cors_origins = get_allowed_cors_origins()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins if cors_origins_env != "*" else ["*"],
-    allow_origin_regex=r"^https?://.*",
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -56,6 +138,8 @@ governance_worker = None
 
 @app.on_event("startup")
 def startup_event():
+    if is_demonstration_mode():
+        validate_demonstration_security_config()
     database.init_db()
     if os.getenv("DISABLE_STARTUP_WORKERS") == "1":
         return
@@ -130,23 +214,37 @@ def extract_bearer_token(authorization: Optional[str]) -> str:
         )
     return token
 
-def verify_token(authorization: Optional[str] = Header(None)) -> str:
-    """
-    Endpoint authentication dependency.
-    Requires a configured, non-empty SOC_API_TOKEN.
-    Validates Authorization Bearer token against endpoint credentials.
-    Does NOT require administrator credentials to be configured.
-    Fails closed for missing or invalid endpoint credentials.
-    """
+def _resolve_endpoint_token() -> str:
+    """Resolve SOC endpoint bearer token, failing closed on defaults in DEMONSTRATION mode."""
+    if is_demonstration_mode():
+        try:
+            cfg = validate_demonstration_security_config()
+            return cfg["api_token"]
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
     endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
-
     if not endpoint_token or not endpoint_token.strip():
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Endpoint credentials not configured; failing closed"
         )
+    return endpoint_token.strip()
+
+
+def verify_token(authorization: Optional[str] = Header(None)) -> str:
+    """
+    Endpoint authentication dependency.
+    Requires a configured, non-empty SOC_API_TOKEN (and non-default isolated config in DEMONSTRATION mode).
+    Validates Authorization Bearer token against endpoint credentials.
+    Does NOT require administrator credentials to be configured outside DEMONSTRATION mode.
+    Fails closed for missing, default-demo, or invalid endpoint credentials.
+    """
+    endpoint_token = _resolve_endpoint_token()
     token = extract_bearer_token(authorization)
-    if token == endpoint_token.strip():
+    if token == endpoint_token:
         return token
 
     # Also accept valid per-agent tokens for general endpoint operations
@@ -175,6 +273,15 @@ def derive_authenticated_agent(authorization: Optional[str]) -> Tuple[str, str]:
     - Raises 403 if caller presents the generic shared endpoint token (SOC_API_TOKEN), which cannot prove endpoint identity.
     - Raises 503 if SOC_AGENT_API_TOKENS is missing, empty, or malformed on the server.
     """
+    if is_demonstration_mode():
+        try:
+            validate_demonstration_security_config()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
+
     token = extract_bearer_token(authorization)
 
     # Check server-side per-agent credential registry (SOC_AGENT_API_TOKENS)
@@ -224,8 +331,19 @@ def verify_admin_token(authorization: Optional[str] = Header(None)) -> str:
     Fails closed if administrative credentials are missing, unconfigured, or identical to endpoint credentials.
     Explicitly rejects endpoint agent credentials from performing admin actions.
     """
-    admin_token = os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN")
-    endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
+    if is_demonstration_mode():
+        try:
+            cfg = validate_demonstration_security_config()
+            admin_token = cfg["admin_token"]
+            endpoint_token = cfg["api_token"]
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail=str(exc),
+            ) from exc
+    else:
+        admin_token = os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN")
+        endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
 
     if not admin_token or not admin_token.strip():
         raise HTTPException(
@@ -407,7 +525,14 @@ async def allocate_epoch_endpoint(
     authorization: Optional[str] = Header(None),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    admin_token = os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN")
+    if is_demonstration_mode():
+        try:
+            cfg = validate_demonstration_security_config()
+            admin_token = cfg["admin_token"]
+        except ValueError as exc:
+            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": str(exc)})
+    else:
+        admin_token = os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN")
     is_admin = False
     try:
         tok = extract_bearer_token(authorization)
