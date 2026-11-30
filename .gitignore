@@ -46,11 +46,17 @@ agent_identity.json
 
 # Project Exclusions (Internal rules, docs in knowledge repo)
 .agents/
+AGENTS.md
+PLANS.md
 docs/*
 !docs/contracts/
-!docs/FOUR_PC_DEMONSTRATION_RUNBOOK.md
+/ml/**/*.md
+/ml/*.md
+/scripts/pc1_network_preflight.py
+/SOC/backend/demonstration.env.example
+/SOC/backend/tests/test_langgraph_reasoning.py
+/SOC/backend/tests/test_demo_security_hardening.py
 test_*.js
-!SOC/dashboard/test_client_contract.js
 
 # Testing & Coverage artifacts
 .pytest_cache/
