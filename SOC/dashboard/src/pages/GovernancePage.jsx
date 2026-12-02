@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { 
-  Scale, ShieldCheck, ShieldAlert, History, Lock, 
-  CheckCircle2, XCircle, RefreshCw, Terminal, AlertTriangle, 
-  Zap, Check, X, Clock, Sliders, Send, Edit3
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  Scale, ShieldCheck, ShieldAlert, History, Lock,
+  CheckCircle2, XCircle, RefreshCw, Terminal, AlertTriangle,
+  Zap, Check, X, Clock, Sliders, FileCode
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, getApiConfig } from '../api/client';
 import { DecisionBadge, SeverityBadge, ApprovalStatusBadge, ActionBadge } from '../components/common/Badges';
 import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
@@ -22,10 +22,12 @@ export function GovernancePage({
   const [decision, setDecision] = useState(null);
   const [history, setHistory] = useState(null);
   const [governanceStatus, setGovernanceStatus] = useState(null);
+  const [conflicts, setConflicts] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
   const [overrideTestResult, setOverrideTestResult] = useState(null);
   const [activeJson, setActiveJson] = useState(null);
+  const abortRef = useRef(null);
 
   // Approval / Rejection states
   const [isApproving, setIsApproving] = useState(false);
@@ -50,32 +52,62 @@ export function GovernancePage({
   const activeIncident = incidents.find(i => i.incident_id === selectedIncidentId) || incidents[0] || null;
 
   const loadGovernanceData = useCallback(async (incidentId) => {
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const ignoreCancellation = (promise) => promise.catch((err) => {
+      if (err?.name === 'AbortError') return null;
+      throw err;
+    });
+
     setIsLoading(true);
     setError(null);
     setOverrideTestResult(null);
     setApprovalMessage(null);
     try {
-      const [assRes, decRes, histRes, govRes] = await Promise.all([
-        api.getIncidentAssessment(incidentId).catch(() => null),
-        api.getIncidentDecision(incidentId).catch(() => null),
-        api.getIncidentHistory(incidentId).catch(() => null),
-        api.getIncidentGovernance(incidentId).catch(() => null),
+      const [assRes, decRes, histRes, govRes, confRes] = await Promise.all([
+        ignoreCancellation(api.getIncidentAssessment(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getIncidentDecision(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getIncidentHistory(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getIncidentGovernance(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getConflicts({ incidentId, signal: controller.signal })),
       ]);
+      if (controller.signal.aborted || abortRef.current !== controller) return;
       setAssessment(assRes);
       setDecision(decRes);
       setHistory(histRes);
       setGovernanceStatus(govRes);
+      setConflicts(Array.isArray(confRes) ? confRes : (confRes?.conflicts || []));
     } catch (err) {
+      if (controller.signal.aborted || abortRef.current !== controller || err?.name === 'AbortError') return;
       setError(err.message || 'Failed to fetch governance data.');
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted && abortRef.current === controller) setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!activeIncident?.incident_id) return;
-    loadGovernanceData(activeIncident.incident_id);
+    const timer = setTimeout(() => {
+      loadGovernanceData(activeIncident.incident_id);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, [activeIncident?.incident_id, loadGovernanceData]);
+
+  useEffect(() => {
+    if (!isRejectionModalOpen && !customizeModalRec) return;
+    const handleKey = (e) => {
+      if (e.key === 'Escape') {
+        setIsRejectionModalOpen(false);
+        setCustomizeModalRec(null);
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [isRejectionModalOpen, customizeModalRec]);
 
   // Handle mitigation approval (Human-in-the-Loop)
   const handleApproveMitigation = async (specificAction = null, customParams = null) => {
@@ -83,10 +115,11 @@ export function GovernancePage({
     setIsApproving(true);
     setApprovalMessage(null);
     try {
+      const { analystName } = getApiConfig();
       const payload = {
         action: specificAction,
-        analyst_name: 'Lead SOC Analyst',
-        reason: customParams?.reason || (specificAction 
+        analyst_name: analystName || 'SOC Analyst',
+        reason: customParams?.reason || (specificAction
           ? `Analyst approved specific action: ${specificAction}`
           : 'Analyst authorized recommended containment action via TGAM-SOC console.')
       };
@@ -149,8 +182,9 @@ export function GovernancePage({
     if (!activeIncident) return;
     setIsRejecting(true);
     try {
+      const { analystName } = getApiConfig();
       await api.rejectGovernanceMitigation(activeIncident.incident_id, {
-        analyst_name: 'Lead SOC Analyst',
+        analyst_name: analystName || 'SOC Analyst',
         reason: rejectionReason
       });
       setIsRejectionModalOpen(false);
@@ -713,12 +747,66 @@ export function GovernancePage({
               <EmptyState title="No Provenance Data" description="Provenance history is unavailable." />
             )}
           </div>
+
+          {/* Payload Collision & Integrity Conflicts Audit */}
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-5 h-5 text-cyan-400" />
+                <div>
+                  <h3 className="text-sm font-semibold text-white">Event Payload Collision Audit</h3>
+                  <p className="text-xs text-slate-400">Canonical ID collision records (/api/v1/conflicts)</p>
+                </div>
+              </div>
+              <span className={`text-xs font-mono px-2.5 py-0.5 rounded border ${
+                conflicts.length > 0
+                  ? 'bg-rose-950/60 text-rose-300 border-rose-800'
+                  : 'bg-emerald-950/50 text-emerald-300 border-emerald-800/50'
+              }`}>
+                {conflicts.length} Conflict{conflicts.length === 1 ? '' : 's'}
+              </span>
+            </div>
+
+            {conflicts.length === 0 ? (
+              <p className="text-xs font-mono text-slate-400">
+                No canonical ID/payload hash collisions recorded in central audit store.
+              </p>
+            ) : (
+              <div className="space-y-2 text-xs font-mono">
+                {conflicts.map((conf, idx) => (
+                  <div key={conf.conflict_id || conf.event_id || idx} className="p-3 rounded-lg bg-slate-950 border border-rose-900/50 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <span className="text-rose-300 font-bold block truncate">
+                        Event: {conf.event_id || conf.detection_event_id || 'unknown'}
+                      </span>
+                      <span className="text-[11px] text-slate-400 block truncate">
+                        Hashes: {(conf.hash_min || '').slice(0, 12)} / {(conf.hash_max || '').slice(0, 12)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setActiveJson({ title: `Conflict: ${conf.event_id || idx}`, data: conf })}
+                      className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 flex items-center gap-1 shrink-0"
+                    >
+                      <FileCode className="w-3.5 h-3.5" />
+                      <span>JSON</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {/* Rejection Prompt Modal */}
       {isRejectionModalOpen && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reject Mitigation Recommendation"
+          className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+        >
           <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg p-5 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
@@ -767,7 +855,12 @@ export function GovernancePage({
 
       {/* Customize Mitigation Parameters Modal */}
       {customizeModalRec && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Customize Mitigation Parameters"
+          className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4"
+        >
           <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg shadow-2xl overflow-hidden">
             <div className="p-4 border-b border-slate-800 bg-slate-950 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
@@ -879,8 +972,8 @@ export function GovernancePage({
                 {/* Safe Simulation Mode Toggle */}
                 <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between">
                   <div>
-                    <span className="font-bold text-white block">Safe Simulation Mode</span>
-                    <span className="text-[10px] text-slate-400">Validate mitigation in telemetry audit log without modifying OS</span>
+                    <span className="font-bold text-white block">Safe Simulation Mode (Forced in Non-Production)</span>
+                    <span className="text-[10px] text-slate-400">Non-PRODUCTION backends &amp; agents automatically enforce simulate=true without OS mutation</span>
                   </div>
                   <label className="relative inline-flex items-center cursor-pointer">
                     <input

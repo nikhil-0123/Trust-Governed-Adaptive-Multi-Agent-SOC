@@ -1,5 +1,5 @@
 import asyncio
-from fastapi import FastAPI, Depends, HTTPException, Header, status, Request
+from fastapi import FastAPI, Depends, HTTPException, Header, status, Request, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, validator
@@ -129,12 +129,14 @@ from app.mitre_worker import MitreWorker
 from app.assessment_worker import AssessmentWorker
 from app.reasoning_worker import ReasoningWorker
 from app.governance_worker import GovernanceWorker
+from app.ml_shadow import ShadowMLWorker, compute_soc_drift_summary, record_analyst_feedback
 
 fusion_worker = None
 mitre_worker = None
 assessment_worker = None
 reasoning_worker = None
 governance_worker = None
+shadow_ml_worker = None
 
 @app.on_event("startup")
 def startup_event():
@@ -143,7 +145,7 @@ def startup_event():
     database.init_db()
     if os.getenv("DISABLE_STARTUP_WORKERS") == "1":
         return
-    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker
+    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker
     fusion_worker = FusionWorker()
     fusion_worker.start()
     mitre_worker = MitreWorker()
@@ -154,10 +156,12 @@ def startup_event():
     reasoning_worker.start()
     governance_worker = GovernanceWorker()
     governance_worker.start()
+    shadow_ml_worker = ShadowMLWorker()
+    shadow_ml_worker.start()
 
 @app.on_event("shutdown")
 def shutdown_event():
-    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker
+    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker
     if fusion_worker:
         fusion_worker.stop()
         fusion_worker.join(timeout=5.0)
@@ -173,6 +177,9 @@ def shutdown_event():
     if governance_worker:
         governance_worker.stop()
         governance_worker.join(timeout=5.0)
+    if shadow_ml_worker:
+        shadow_ml_worker.stop()
+        shadow_ml_worker.join(timeout=5.0)
 
 def get_db():
     conn = sqlite3.connect(database.DB_PATH, check_same_thread=False)
@@ -591,10 +598,11 @@ async def resolve_gap_endpoint(
 
 @app.get("/api/v1/conflicts")
 def get_all_conflicts_endpoint(
+    incident_id: Optional[str] = Query(None, min_length=1),
     token: str = Depends(verify_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    return get_conflicts_query(db)
+    return get_conflicts_query(db, incident_id=incident_id)
 
 @app.get("/api/v1/conflicts/{event_id}")
 def get_event_conflicts_endpoint(
@@ -1185,3 +1193,71 @@ def get_endpoint_commands(
                 pass
         commands.append(EndpointCommand(**d))
     return commands
+
+
+class AnalystFeedbackRequest(BaseModel):
+    detection_event_id: str = Field(..., min_length=1)
+    confirmed_label: int = Field(..., ge=0, le=1)
+    analyst_id: str = Field(..., min_length=1)
+    source_ref: str = Field(..., min_length=1)
+    incident_id: Optional[str] = None
+    notes: Optional[str] = None
+
+
+@app.get("/api/v1/ml/shadow-scores")
+def get_ml_shadow_scores(
+    os_name: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    limit: int = 100,
+    token: str = Depends(verify_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    query = "SELECT * FROM ml_shadow_scores WHERE 1=1"
+    params: List[Any] = []
+    if os_name:
+        query += " AND os = ?"
+        params.append(os_name.strip().lower())
+    if agent_id:
+        query += " AND agent_id = ?"
+        params.append(agent_id.strip())
+    query += " ORDER BY created_at DESC LIMIT ?"
+    params.append(max(1, min(int(limit), 1000)))
+    rows = [dict(r) for r in db.execute(query, params).fetchall()]
+    for r in rows:
+        for jcol in ("missing_features_json", "feature_contributions_json"):
+            if isinstance(r.get(jcol), str):
+                try:
+                    r[jcol] = json.loads(r[jcol])
+                except Exception:
+                    pass
+    return {"shadow_scores": rows, "count": len(rows)}
+
+
+@app.get("/api/v1/ml/drift-summary")
+def get_ml_drift_summary(
+    os_name: Optional[str] = None,
+    token: str = Depends(verify_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return compute_soc_drift_summary(db, os_name=os_name)
+
+
+@app.post("/api/v1/ml/feedback", status_code=status.HTTP_201_CREATED)
+def post_ml_analyst_feedback(
+    payload: AnalystFeedbackRequest,
+    admin_principal: str = Depends(verify_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    try:
+        return record_analyst_feedback(
+            db,
+            detection_event_id=payload.detection_event_id,
+            confirmed_label=payload.confirmed_label,
+            analyst_id=payload.analyst_id,
+            source_ref=payload.source_ref,
+            incident_id=payload.incident_id,
+            notes=payload.notes,
+            authorized_principal=admin_principal,
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))

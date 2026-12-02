@@ -1,5 +1,6 @@
 import logging
 import dataclasses
+import os
 from typing import Optional
 
 from config.settings import config
@@ -10,7 +11,7 @@ from collectors.network_collector import NetworkMonitorCollector
 from normalizer.ubuntu_event_normalizer import UbuntuEventNormalizer
 from detection.detector import DetectionEngine
 from output.builder import DetectionEventBuilder
-from output.writer import DetectionEventWriter
+from output.writer import DetectionEventWriter, NormalizedObservationExporter
 from transport.outbox import Outbox, OutboxFullError, OutboxPayloadConflictError, TransitionOutbox
 from transport.client import TransportClient, TransitionTransportClient
 from transport.delivery import DeliveryManager
@@ -31,6 +32,27 @@ class UbuntuDetectionPipeline:
         self.normalizer = UbuntuEventNormalizer(self.identity, self.logger)
         self.engine = DetectionEngine(self.logger)
         self.writer = DetectionEventWriter(config.detection_output_dir, self.logger)
+        norm_export_enabled = (
+            os.getenv(
+                "UBUNTU_NORMALIZED_EXPORT_ENABLED",
+                str(getattr(config, "ubuntu_normalized_export_enabled", False)),
+            )
+            .strip()
+            .lower()
+            == "true"
+        )
+        norm_export_dir = os.getenv(
+            "UBUNTU_NORMALIZED_EXPORT_DIR",
+            getattr(config, "normalized_export_dir", os.path.join(config.data_dir, "research_normalized")),
+        )
+        self.normalized_exporter = NormalizedObservationExporter(
+            norm_export_dir,
+            self.logger,
+            enabled=norm_export_enabled,
+            max_file_bytes=int(getattr(config, "normalized_export_max_bytes", 5 * 1024 * 1024)),
+            max_retained_files=int(getattr(config, "normalized_export_max_files", 5)),
+            max_total_bytes=int(getattr(config, "normalized_export_max_total_bytes", 20 * 1024 * 1024)),
+        )
         self.collector = AuthLogCollector(
             config.auth_log_path,
             self.logger,
@@ -54,6 +76,11 @@ class UbuntuDetectionPipeline:
             if getattr(config, "enable_network_collection", True)
             else None
         )
+
+        if self.process_collector is None:
+            self.normalized_exporter.record_collector_gap("proc_process", "collector_disabled", gap_kind="collector_disabled")
+        if self.network_collector is None:
+            self.normalized_exporter.record_collector_gap("proc_socket", "collector_disabled", gap_kind="collector_disabled")
 
         self.outbox = Outbox(
             config.outbox_db_path,
@@ -149,6 +176,8 @@ class UbuntuDetectionPipeline:
 
                 # 1. Normalize with authentic channel & epoch provenance
                 normalized_event = normalizer_fn(raw_event, source_name=source_name, epoch=event_epoch)
+                if getattr(self, "normalized_exporter", None) is not None:
+                    self.normalized_exporter.export_observation(normalized_event)
 
                 # 2. Local Detection
                 results = self.engine.process_event(normalized_event)
@@ -185,16 +214,31 @@ class UbuntuDetectionPipeline:
 
     def process_batch(self):
         """Processes one batch across auth.log and active /proc process and socket collectors."""
-        raw_events = self.collector.collect_once()
+        try:
+            raw_events = self.collector.collect_once()
+        except Exception as e:
+            if getattr(self, "normalized_exporter", None) is not None:
+                self.normalized_exporter.record_collector_gap("auth.log", f"collection_failure:{e}")
+            raise
         self._drain_pending_transitions()
         self._process_channel_records(raw_events, self.collector, self.normalizer.normalize)
 
         if self.process_collector is not None:
-            proc_events = self.process_collector.collect_once()
+            try:
+                proc_events = self.process_collector.collect_once()
+            except Exception as e:
+                if getattr(self, "normalized_exporter", None) is not None:
+                    self.normalized_exporter.record_collector_gap("proc_snapshot", f"collection_failure:{e}")
+                raise
             self._process_channel_records(proc_events, self.process_collector, self.normalizer.normalize_process_event)
 
         if self.network_collector is not None:
-            net_events = self.network_collector.collect_once()
+            try:
+                net_events = self.network_collector.collect_once()
+            except Exception as e:
+                if getattr(self, "normalized_exporter", None) is not None:
+                    self.normalized_exporter.record_collector_gap("net_proc", f"collection_failure:{e}")
+                raise
             self._process_channel_records(net_events, self.network_collector, self.normalizer.normalize_network_event)
 
     def shutdown(self):
@@ -204,5 +248,7 @@ class UbuntuDetectionPipeline:
             self.delivery_manager.process_outbox()
         except Exception:
             pass
+        if getattr(self, "normalized_exporter", None) is not None:
+            self.normalized_exporter.finalize_metadata()
         self.delivery_worker.stop()
         self.heartbeat_worker.stop()

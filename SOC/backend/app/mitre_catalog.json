@@ -10,6 +10,13 @@
       "tactic": "Credential Access"
     },
     {
+      "mapping_rule_id": "rule_auth_anomaly_windows_ml",
+      "detection_type": "windows_auth_anomaly",
+      "technique_id": "T1110",
+      "technique_name": "Brute Force",
+      "tactic": "Credential Access"
+    },
+    {
       "mapping_rule_id": "rule_bruteforce",
       "detection_type": "brute_force",
       "technique_id": "T1110",

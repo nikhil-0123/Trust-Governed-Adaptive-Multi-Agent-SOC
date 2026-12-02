@@ -9,7 +9,9 @@ import uuid
 import threading
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any, List
+from urllib.parse import parse_qs, urlsplit
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 import app.database as database
 from app.database import init_db, get_db_connection
@@ -29,7 +31,8 @@ from app.main import (
     process_channel_transition,
     resolve_epoch_gap,
     allocate_recovery_epoch,
-    get_conflicts_query
+    get_conflicts_query,
+    app,
 )
 from app.response_bridge import (
     check_incident_evidence_eligibility,
@@ -79,7 +82,8 @@ class DirectApiClient:
         else:
             body_bytes = b"{}"
 
-        parts = url.strip("/").split("/")
+        parsed_url = urlsplit(url)
+        parts = parsed_url.path.strip("/").split("/")
 
         # /api/v1/detection-events
         if url.startswith("/api/v1/detection-events"):
@@ -200,13 +204,15 @@ class DirectApiClient:
         except HTTPException as he:
             return MockResponse(he.status_code, {"detail": he.detail})
 
-        parts = url.strip("/").split("/")
+        parsed_url = urlsplit(url)
+        parts = parsed_url.path.strip("/").split("/")
 
         # /api/v1/conflicts
         if len(parts) == 3 and parts[0] == "api" and parts[1] == "v1" and parts[2] == "conflicts":
             conn = self._get_conn()
             try:
-                res = get_conflicts_query(conn)
+                incident_id = parse_qs(parsed_url.query).get("incident_id", [None])[0]
+                res = get_conflicts_query(conn, incident_id=incident_id)
                 return MockResponse(200, res)
             finally:
                 conn.close()
@@ -366,6 +372,62 @@ class TestEpochGovernance(unittest.TestCase):
         conflicts_filtered = self.client.get("/api/v1/conflicts/det-test-001", headers=self.headers)
         self.assertEqual(conflicts_filtered.status_code, 200)
         self.assertEqual(len(conflicts_filtered.json()), 1)
+
+    def test_conflict_listing_is_scoped_to_incident(self):
+        event_ids = ("det-incident-a", "det-incident-b")
+        with get_db_connection() as conn:
+            now = datetime.now(timezone.utc).isoformat()
+            for suffix, event_id in zip(("a", "b"), event_ids):
+                incident_id = f"incident-{suffix}"
+                conn.execute(
+                    """
+                    INSERT INTO events (detection_event_id, data, agent_id, channel, channel_epoch)
+                    VALUES (?, '{}', 'AGT-WIN-01', 'Security', 1)
+                    """,
+                    (event_id,),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO incidents
+                    (incident_id, created_at, updated_at, first_seen, last_seen, max_severity, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (incident_id, now, now, now, now, "high", "OPEN"),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO incident_evidence (incident_id, detection_event_id)
+                    VALUES (?, ?)
+                    """,
+                    (incident_id, event_id),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO event_conflicts
+                    (conflict_id, event_id, payload_a, payload_a_hash, payload_b, payload_b_hash, detected_at)
+                    VALUES (?, ?, '{}', 'hash-a', '{}', 'hash-b', ?)
+                    """,
+                    (f"conflict-{suffix}", event_id, now),
+                )
+            conn.commit()
+
+        api_client = TestClient(app)
+        incident_a = api_client.get(
+            "/api/v1/conflicts?incident_id=incident-a", headers=self.headers
+        )
+        incident_b = api_client.get(
+            "/api/v1/conflicts?incident_id=incident-b", headers=self.headers
+        )
+        unscoped = api_client.get("/api/v1/conflicts", headers=self.headers)
+        unauthorized = api_client.get(
+            "/api/v1/conflicts?incident_id=incident-a",
+            headers={"Authorization": "******"},
+        )
+
+        self.assertEqual([row["event_id"] for row in incident_a.json()], [event_ids[0]])
+        self.assertEqual([row["event_id"] for row in incident_b.json()], [event_ids[1]])
+        self.assertEqual({row["event_id"] for row in unscoped.json()}, set(event_ids))
+        self.assertEqual(unauthorized.status_code, 401)
 
     # TEST 3: Concurrent ingestion (threads for identical vs conflicting)
     def test_concurrent_ingestion_safety(self):

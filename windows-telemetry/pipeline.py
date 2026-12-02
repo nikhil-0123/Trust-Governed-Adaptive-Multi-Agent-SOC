@@ -7,7 +7,7 @@ from config.settings import config
 from normalizer.windows_event_normalizer import WindowsEventNormalizer
 from detection.detector import DetectionEngine
 from output.builder import DetectionEventBuilder
-from output.writer import DetectionEventWriter
+from output.writer import DetectionEventWriter, NormalizedObservationExporter
 from core.agent_identity import AgentIdentity
 from collectors.windows_event_collector import (
     WindowsEventCollector,
@@ -59,6 +59,30 @@ class WindowsDetectionPipeline:
 
         writer_filename = "detections_eval.jsonl" if self.execution_mode == "EVALUATION" else "detections.jsonl"
         self.writer = DetectionEventWriter(config.detection_output_dir, logger, filename=writer_filename)
+        self.shadow_writer = DetectionEventWriter(
+            config.detection_output_dir, logger, filename="detections_shadow.jsonl"
+        )
+        norm_export_enabled = (
+            os.getenv(
+                "WINDOWS_NORMALIZED_EXPORT_ENABLED",
+                str(getattr(config, "windows_normalized_export_enabled", False)),
+            )
+            .strip()
+            .lower()
+            == "true"
+        )
+        norm_export_dir = os.getenv(
+            "WINDOWS_NORMALIZED_EXPORT_DIR",
+            getattr(config, "normalized_export_dir", os.path.join(config.data_dir, "research_normalized")),
+        )
+        self.normalized_exporter = NormalizedObservationExporter(
+            norm_export_dir,
+            logger,
+            enabled=norm_export_enabled,
+            max_file_bytes=int(getattr(config, "normalized_export_max_bytes", 5 * 1024 * 1024)),
+            max_retained_files=int(getattr(config, "normalized_export_max_files", 5)),
+            max_total_bytes=int(getattr(config, "normalized_export_max_total_bytes", 20 * 1024 * 1024)),
+        )
         
         # Primary Security Collector (retains self.collector for backward compatibility)
         self.collector = WindowsEventCollector(
@@ -212,6 +236,8 @@ class WindowsDetectionPipeline:
 
     def initialize(self):
         config.ensure_directories()
+        if not self.system_collector and getattr(self, "normalized_exporter", None) is not None:
+            self.normalized_exporter.record_collector_gap("System", "collector_disabled", gap_kind="collector_disabled")
         if self.system_collector:
             try:
                 self.system_collector.initialize()
@@ -219,8 +245,12 @@ class WindowsDetectionPipeline:
             except Exception as e:
                 self.logger.warning(f"System collector initialization bypassed: {e}")
                 self.system_collector.is_initialized = False
+                if getattr(self, "normalized_exporter", None) is not None:
+                    self.normalized_exporter.record_collector_gap("System", f"init_bypassed:{e}")
 
         self.collector.initialize()
+        if not self.sysmon_collector and getattr(self, "normalized_exporter", None) is not None:
+            self.normalized_exporter.record_collector_gap("Sysmon", "collector_disabled", gap_kind="collector_disabled")
         if self.sysmon_collector:
             try:
                 self.sysmon_collector.initialize()
@@ -228,6 +258,8 @@ class WindowsDetectionPipeline:
             except Exception as e:
                 self.logger.warning(f"Sysmon collector initialization bypassed: {e}")
                 self.sysmon_collector.is_initialized = False
+                if getattr(self, "normalized_exporter", None) is not None:
+                    self.normalized_exporter.record_collector_gap("Sysmon", f"init_bypassed:{e}")
 
         self.refresh_capabilities()
         self.delivery_worker.start()
@@ -258,6 +290,8 @@ class WindowsDetectionPipeline:
 
     def _record_channel_failure(self, channel_name: str, error: str):
         """Records a channel failure and places the channel in bounded exponential retry backoff."""
+        if getattr(self, "normalized_exporter", None) is not None:
+            self.normalized_exporter.record_collector_gap(channel_name, f"collection_failure:{error}")
         sched = self.schedules.get(channel_name)
         if sched:
             sched.consecutive_failures += 1
@@ -342,9 +376,20 @@ class WindowsDetectionPipeline:
                 normalized_event = self.normalizer.normalize(
                     raw_event, log_name=channel_log_name, epoch=event_epoch
                 )
+                if getattr(self, "normalized_exporter", None) is not None:
+                    self.normalized_exporter.export_observation(normalized_event)
 
                 # 2. Detect
                 results = self.engine.process_event(normalized_event)
+                for shadow_rec in self.engine.drain_shadow_records():
+                    # Shadow inference is logged locally only; never enters detections.jsonl or Outbox.
+                    try:
+                        self.shadow_writer.write_record(shadow_rec)
+                    except Exception as e:
+                        self.logger.warning(
+                            f"Optional shadow output failed on {channel_name} record {record_id}; "
+                            f"continuing authoritative processing: {e}"
+                        )
 
                 # 3. Build & Write
                 for result in results:
@@ -492,3 +537,5 @@ class WindowsDetectionPipeline:
             self.system_collector.shutdown()
         if self.sysmon_collector and hasattr(self.sysmon_collector, "shutdown"):
             self.sysmon_collector.shutdown()
+        if getattr(self, "normalized_exporter", None) is not None:
+            self.normalized_exporter.finalize_metadata()

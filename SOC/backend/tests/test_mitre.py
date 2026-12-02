@@ -155,6 +155,21 @@ class TestMitreEngineDB(unittest.TestCase):
             row = cursor.fetchone()
             self.assertEqual(row["technique_id"], "T1110")
 
+    def test_windows_auth_anomaly_maps_to_t1110(self):
+        with get_db_connection() as conn:
+            self._insert_event_and_incident(conn, "e1", "windows_auth_anomaly")
+            res = self.engine.process_event(conn, "e1")
+            self.assertEqual(res, "MAPPED")
+            conn.commit()
+
+            cursor = conn.execute("SELECT * FROM threat_context WHERE incident_id = 'inc-1'")
+            row = cursor.fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["technique_id"], "T1110")
+            self.assertEqual(row["technique_name"], "Brute Force")
+            self.assertEqual(row["tactic"], "Credential Access")
+            self.assertEqual(row["mapping_method"], "deterministic_rule")
+
     def test_unmapped_detection(self):
         with get_db_connection() as conn:
             self._insert_event_and_incident(conn, "e1", "unknown_type")

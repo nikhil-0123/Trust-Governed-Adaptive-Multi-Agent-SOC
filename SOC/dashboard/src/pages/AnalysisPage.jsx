@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   BrainCircuit,
   Sparkles,
@@ -41,26 +41,38 @@ export function AnalysisPage({
   const [searchQuery, setSearchQuery] = useState('');
   const [expandedClaimIds, setExpandedClaimIds] = useState(new Set());
   const [copiedId, setCopiedId] = useState(null);
+  const abortRef = useRef(null);
 
   const activeIncident = incidents.find(i => i.incident_id === selectedIncidentId) || incidents[0] || null;
 
   const loadAnalysis = useCallback(async (incidentId) => {
     if (!incidentId) return;
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setIsLoading(true);
     setError(null);
     try {
-      const res = await api.getIncidentAnalysis(incidentId);
-      setAnalysis(res);
+      const res = await api.getIncidentAnalysis(incidentId, { signal: controller.signal });
+      if (!controller.signal.aborted) setAnalysis(res);
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       setError(err.message || 'Failed to fetch multi-agent analysis.');
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) setIsLoading(false);
     }
   }, []);
 
   useEffect(() => {
     if (!activeIncident?.incident_id) return;
-    loadAnalysis(activeIncident.incident_id);
+    const timer = setTimeout(() => {
+      loadAnalysis(activeIncident.incident_id);
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, [activeIncident?.incident_id, loadAnalysis]);
 
   const toggleClaimExpand = (claimId) => {
@@ -79,28 +91,28 @@ export function AnalysisPage({
   };
 
   // Parse structured analysis output if formatted as JSON
+  const rawAnalysisOutput = analysis?.analysis_output;
   const parsedOutput = useMemo(() => {
-    if (!analysis?.analysis_output) return null;
+    if (!rawAnalysisOutput) return null;
     try {
-      return typeof analysis.analysis_output === 'string'
-        ? JSON.parse(analysis.analysis_output)
-        : analysis.analysis_output;
+      return typeof rawAnalysisOutput === 'string'
+        ? JSON.parse(rawAnalysisOutput)
+        : rawAnalysisOutput;
     } catch {
       return null;
     }
-  }, [analysis?.analysis_output]);
+  }, [rawAnalysisOutput]);
 
   // Derived collections
-  const verifiedClaims = parsedOutput?.verified_claims || [];
-  const rejectedClaims = parsedOutput?.rejected_claims || [];
-  const unsupportedClaims = parsedOutput?.unsupported_claims || [];
+  const verifiedClaims = useMemo(() => parsedOutput?.verified_claims || [], [parsedOutput]);
+  const rejectedClaims = useMemo(() => parsedOutput?.rejected_claims || [], [parsedOutput]);
+  const unsupportedClaims = useMemo(() => parsedOutput?.unsupported_claims || [], [parsedOutput]);
   const allCandidateClaims = useMemo(() => [
     ...verifiedClaims.map(c => ({ ...c, _status: 'VERIFIED' })),
     ...rejectedClaims.map(c => ({ ...c, _status: 'REJECTED' })),
     ...unsupportedClaims.map(c => ({ ...c, _status: 'UNSUPPORTED' }))
   ], [verifiedClaims, rejectedClaims, unsupportedClaims]);
 
-  const verificationResults = parsedOutput?.verification_results || [];
   const recommendations = parsedOutput?.recommendations || [];
   const uncertainty = parsedOutput?.uncertainty || null;
   const assessmentSnapshot = parsedOutput?.assessment_snapshot || null;
@@ -132,9 +144,9 @@ export function AnalysisPage({
   // Map claim ID to verification result for quick lookup
   const verResultMap = useMemo(() => {
     const map = new Map();
-    verificationResults.forEach(r => map.set(r.claim_id, r));
+    (parsedOutput?.verification_results || []).forEach(r => map.set(r.claim_id, r));
     return map;
-  }, [verificationResults]);
+  }, [parsedOutput]);
 
   if (!activeIncident) {
     return (

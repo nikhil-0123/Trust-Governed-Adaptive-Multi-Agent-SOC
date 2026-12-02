@@ -31,8 +31,10 @@ export function EndpointBoundaryNotice() {
     <div className="flex items-start gap-3 p-3.5 rounded-lg bg-slate-900/60 border border-slate-700/60 text-slate-300 text-xs mb-4">
       <Radio className="w-4 h-4 text-cyan-400 shrink-0 mt-0.5" />
       <div>
-        <span className="font-semibold text-cyan-300">Endpoint Telemetry Scope:</span>{' '}
-        Endpoint statuses and telemetry activity are derived from ingested detection evidence. Direct push-daemon telemetry querying and Ubuntu Server Telemetry are scheduled for future project phases.
+        <span className="font-semibold text-cyan-300">Endpoint Telemetry &amp; Safety Scope:</span>{' '}
+        Endpoint liveness uses live heartbeat registration (<span className="font-mono text-cyan-300">/api/v1/endpoints</span>) and supports read-only diagnostics
+        (<span className="font-mono text-slate-200">PING</span>, <span className="font-mono text-slate-200">GET_HEALTH</span>, <span className="font-mono text-slate-200">GET_STATUS</span>).
+        Direct manual containment dispatch is disabled (<span className="font-mono text-amber-300">HTTP 403</span>); mitigation actions run strictly through Trust &amp; Governance. Ubuntu Server Telemetry remains scheduled for a future phase.
       </div>
     </div>
   );

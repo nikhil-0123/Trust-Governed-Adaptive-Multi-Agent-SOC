@@ -72,9 +72,26 @@ class Settings:
         self._checkpoint_dir = os.getenv("UBUNTU_CHECKPOINT_DIR")
         self._detection_output_dir = os.getenv("DETECTION_OUTPUT_DIR")
         self._outbox_db_path = os.getenv("OUTBOX_DB_PATH")
+        self.ubuntu_normalized_export_enabled = (
+            os.getenv("UBUNTU_NORMALIZED_EXPORT_ENABLED", "false").strip().lower() == "true"
+        )
+        self._normalized_export_dir = os.getenv("UBUNTU_NORMALIZED_EXPORT_DIR")
+        self.normalized_export_max_bytes = max(
+            4096, int(os.getenv("UBUNTU_NORMALIZED_EXPORT_MAX_BYTES", str(5 * 1024 * 1024)))
+        )
+        self.normalized_export_max_files = max(
+            1, min(int(os.getenv("UBUNTU_NORMALIZED_EXPORT_MAX_FILES", "5")), 50)
+        )
+        self.normalized_export_max_total_bytes = max(
+            self.normalized_export_max_bytes,
+            int(os.getenv("UBUNTU_NORMALIZED_EXPORT_MAX_TOTAL_BYTES", str(20 * 1024 * 1024))),
+        )
 
         # Validate explicit overrides stay inside execution-mode directory without overlaps
-        children = [Path(p).resolve() for p in (self.checkpoint_dir, self.detection_output_dir, self.outbox_db_path)]
+        children = [
+            Path(p).resolve()
+            for p in (self.checkpoint_dir, self.detection_output_dir, self.outbox_db_path, self.normalized_export_dir)
+        ]
         reserved = [root / name for name in ("agent_identity.json", "logs")]
         for path in [*children, *reserved]:
             if root not in path.parents:
@@ -120,6 +137,14 @@ class Settings:
     @outbox_db_path.setter
     def outbox_db_path(self, value: str):
         self._outbox_db_path = value
+
+    @property
+    def normalized_export_dir(self) -> str:
+        return self._normalized_export_dir or os.path.join(self.data_dir, "research_normalized")
+
+    @normalized_export_dir.setter
+    def normalized_export_dir(self, value: str):
+        self._normalized_export_dir = value
 
     def require_mode(self, requested: str | None = None) -> str:
         if requested is not None and requested.strip().upper() != self.execution_mode:

@@ -755,16 +755,24 @@ def allocate_recovery_epoch(
 
 def get_conflicts_query(
     conn: sqlite3.Connection,
-    event_id: Optional[str] = None
+    event_id: Optional[str] = None,
+    incident_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Returns recorded payload conflicts, optionally filtered by event_id.
+    Returns recorded payload conflicts, optionally filtered by event_id or incident_id.
     """
+    query = "SELECT DISTINCT ec.* FROM event_conflicts ec"
+    conditions = []
+    params: List[str] = []
+    if incident_id:
+        query += " JOIN incident_evidence ie ON ie.detection_event_id = ec.event_id"
+        conditions.append("ie.incident_id = ?")
+        params.append(incident_id)
     if event_id:
-        cur = conn.execute(
-            "SELECT * FROM event_conflicts WHERE event_id = ? ORDER BY detected_at DESC",
-            (event_id,)
-        )
-    else:
-        cur = conn.execute("SELECT * FROM event_conflicts ORDER BY detected_at DESC")
+        conditions.append("ec.event_id = ?")
+        params.append(event_id)
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    query += " ORDER BY ec.detected_at DESC"
+    cur = conn.execute(query, params)
     return [dict(r) for r in cur.fetchall()]

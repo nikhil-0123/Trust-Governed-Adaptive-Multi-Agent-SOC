@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { 
   ShieldAlert, 
   ExternalLink, 
@@ -94,28 +94,66 @@ const ENTERPRISE_TACTICS = [
 export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
   const [matrixData, setMatrixData] = useState([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [selectedTechnique, setSelectedTechnique] = useState(null);
   const [filterQuery, setFilterQuery] = useState('');
+  const abortRef = useRef(null);
 
-  const loadMitreMatrix = useCallback(async () => {
-    setIsLoading(true);
+  const loadMitreMatrix = useCallback(async (isBackground = false) => {
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    if (!isBackground) setIsLoading(true);
+    else setIsRefreshing(true);
     setError(null);
     try {
-      const data = await api.getMitreMatrix();
-      setMatrixData(data || []);
+      const data = await api.getMitreMatrix({ signal: controller.signal });
+      if (!controller.signal.aborted) {
+        setMatrixData(data || []);
+      }
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       setError(err.message || 'Failed to fetch MITRE matrix data');
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    loadMitreMatrix();
-    const interval = setInterval(loadMitreMatrix, 15000);
-    return () => clearInterval(interval);
+    const initialTimer = setTimeout(() => {
+      loadMitreMatrix(false);
+    }, 0);
+    const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      loadMitreMatrix(true);
+    }, 15000);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        loadMitreMatrix(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (abortRef.current) abortRef.current.abort();
+    };
   }, [loadMitreMatrix]);
+
+  useEffect(() => {
+    if (!selectedTechnique) return;
+    const handleKey = (e) => {
+      if (e.key === 'Escape') setSelectedTechnique(null);
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [selectedTechnique]);
 
   // Lookup map: technique_id -> detection record
   const detectionMap = useMemo(() => {
@@ -128,16 +166,37 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
     return map;
   }, [matrixData]);
 
+  // Include any backend-reported techniques outside the static 18-technique core grid
+  const tacticColumns = useMemo(() => {
+    const knownIds = new Set(ENTERPRISE_TACTICS.flatMap(t => t.techniques.map(tech => tech.id)));
+    const extraTechniques = (matrixData || [])
+      .filter(item => item?.technique_id && !knownIds.has(item.technique_id))
+      .map(item => ({
+        id: item.technique_id,
+        name: item.technique_name || item.technique_id,
+        desc: `Tactic: ${item.tactic || 'Reported by backend threat context worker'}.`,
+      }));
+    if (extraTechniques.length === 0) return ENTERPRISE_TACTICS;
+    return [
+      ...ENTERPRISE_TACTICS,
+      {
+        id: 'other-mapped',
+        name: 'Other Mapped',
+        techniques: extraTechniques,
+      },
+    ];
+  }, [matrixData]);
+
   // Active metrics
   const activeTechniqueCount = Object.keys(detectionMap).length;
   const activeTacticsCount = useMemo(() => {
     const activeTactics = new Set();
-    ENTERPRISE_TACTICS.forEach(tactic => {
+    tacticColumns.forEach(tactic => {
       const hasActive = tactic.techniques.some(t => !!detectionMap[t.id]);
       if (hasActive) activeTactics.add(tactic.id);
     });
     return activeTactics.size;
-  }, [detectionMap]);
+  }, [tacticColumns, detectionMap]);
 
   return (
     <div className="space-y-6">
@@ -169,11 +228,13 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
               />
             </div>
             <button
-              onClick={loadMitreMatrix}
-              disabled={isLoading}
+              type="button"
+              onClick={() => loadMitreMatrix(false)}
+              disabled={isLoading || isRefreshing}
+              aria-label="Refresh MITRE matrix"
               className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 border border-slate-600 flex items-center gap-1.5 transition"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin text-rose-400' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${(isLoading || isRefreshing) ? 'animate-spin text-rose-400' : ''}`} />
               <span>Refresh</span>
             </button>
           </div>
@@ -193,7 +254,7 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
             <span className="text-[10px] font-mono text-slate-400 uppercase block">Tactics Infiltrated</span>
             <div className="flex items-baseline gap-1.5 mt-1">
               <span className="text-xl font-bold font-mono text-amber-400">{activeTacticsCount}</span>
-              <span className="text-[11px] text-slate-500 font-mono">of {ENTERPRISE_TACTICS.length} stages</span>
+              <span className="text-[11px] text-slate-500 font-mono">of {tacticColumns.length} stages</span>
             </div>
           </div>
 
@@ -229,7 +290,7 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
         /* Matrix Columns Grid */
         <div className="overflow-x-auto pb-4">
           <div className="inline-flex gap-3 min-w-full">
-            {ENTERPRISE_TACTICS.map((tactic) => {
+            {tacticColumns.map((tactic) => {
               const matchingTechniques = tactic.techniques.filter(t => {
                 if (!filterQuery) return true;
                 const q = filterQuery.toLowerCase();
@@ -327,7 +388,12 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
 
       {/* Selected Technique Investigation Drawer */}
       {selectedTechnique && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={`MITRE Technique ${selectedTechnique.id}`}
+          className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+        >
           <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl">
             <div className="p-4 border-b border-slate-800 flex items-center justify-between">
               <div>

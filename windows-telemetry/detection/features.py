@@ -618,19 +618,106 @@ class AuthenticationFeatureExtractor(ICollectionHealthListener):
             self._entity_last_active.pop(oldest_key, None)
             self._entity_truncated.pop(oldest_key, None)
 
-    def _calculate_features(self, event: CanonicalAuthEvent, is_dedup_compromised: bool) -> ExtractedFeatures:
+    def _window_precheck(
+        self,
+        event: CanonicalAuthEvent,
+        window_seconds: float,
+        is_dedup_compromised: bool,
+        require_verified_identity: bool = True,
+    ) -> Optional[str]:
         host = event.destination_host
         t = event.timestamp_epoch
 
-        # Features f1-f4: strictly unavailable while identity is ambiguous or domain unverified
-        if event.domain_status == "UNVERIFIED" and event.target_user:
-            f1_reason = "TARGET_DOMAIN_UNVERIFIED"
-        else:
-            f1_reason = "AMBIGUOUS_IDENTITY_ROLE" if event.identity_role == IdentityRole.AMBIGUOUS else "TARGET_USER_REQUIRED"
-        f1 = FeatureMeasurement(value=None, is_available=False, reason=f1_reason)
-        f2 = FeatureMeasurement(value=None, is_available=False, reason=f1_reason)
-        f3 = FeatureMeasurement(value=None, is_available=False, reason=f1_reason)
-        f4 = FeatureMeasurement(value=None, is_available=False, reason=f1_reason)
+        if require_verified_identity:
+            if event.domain_status == "UNVERIFIED" and event.target_user:
+                return "TARGET_DOMAIN_UNVERIFIED"
+            if event.identity_role == IdentityRole.AMBIGUOUS:
+                return "AMBIGUOUS_IDENTITY_ROLE"
+            if event.identity_role != IdentityRole.TARGET_USER or not event.target_account_id:
+                return "TARGET_USER_REQUIRED"
+
+        if event.source_ip_status != IPValidationStatus.VALID or not event.source_ip:
+            return "MISSING_OR_INVALID_SOURCE_IP"
+
+        if is_dedup_compromised:
+            return "DEDUPLICATION_COMPLETENESS_LOST"
+
+        cov_start = self._coverage_start.get(host)
+        if cov_start is None or (t - cov_start) < window_seconds:
+            return "INSUFFICIENT_HISTORICAL_COVERAGE"
+
+        for g_start, g_end in self._unrecoverable_gaps.get(host, []):
+            if not (t <= g_start or (t - window_seconds) >= g_end):
+                return "TELEMETRY_GAP_DETECTED"
+
+        entity_key = f"{host}|{event.source_ip}"
+        if self._entity_truncated.get(entity_key, False):
+            return "HISTORY_TRUNCATED_MEMORY_LIMIT"
+
+        return None
+
+    def _calculate_failed_logins_window(
+        self,
+        event: CanonicalAuthEvent,
+        window_seconds: float,
+        is_dedup_compromised: bool,
+    ) -> FeatureMeasurement:
+        reason = self._window_precheck(
+            event,
+            window_seconds=window_seconds,
+            is_dedup_compromised=is_dedup_compromised,
+            require_verified_identity=True,
+        )
+        if reason is not None:
+            return FeatureMeasurement(value=None, is_available=False, reason=reason)
+
+        entity_key = f"{event.destination_host}|{event.source_ip}"
+        q = self._entity_events.get(entity_key, deque())
+        t = event.timestamp_epoch
+        lower = t - window_seconds
+
+        # Preceding context [t - W, t): strictly excludes current event
+        failed_count = sum(
+            1
+            for r in q
+            if lower <= r.timestamp_epoch < t and r.event_type == "AUTHENTICATION_FAILURE"
+        )
+        return FeatureMeasurement(value=float(failed_count), is_available=True, reason=None)
+
+    def _calculate_unique_users_15m(
+        self,
+        event: CanonicalAuthEvent,
+        is_dedup_compromised: bool,
+    ) -> FeatureMeasurement:
+        reason = self._window_precheck(
+            event,
+            window_seconds=900.0,
+            is_dedup_compromised=is_dedup_compromised,
+            require_verified_identity=True,
+        )
+        if reason is not None:
+            return FeatureMeasurement(value=None, is_available=False, reason=reason)
+
+        entity_key = f"{event.destination_host}|{event.source_ip}"
+        q = self._entity_events.get(entity_key, deque())
+        t = event.timestamp_epoch
+        lower = t - 900.0
+
+        # Distinct verified target accounts targeted from this source_ip in [t - 900, t)
+        unique_accounts = {
+            r.target_account_id.lower()
+            for r in q
+            if lower <= r.timestamp_epoch < t
+            and r.target_account_id
+            and r.domain_namespace != "UNVERIFIED"
+        }
+        return FeatureMeasurement(value=float(len(unique_accounts)), is_available=True, reason=None)
+
+    def _calculate_features(self, event: CanonicalAuthEvent, is_dedup_compromised: bool) -> ExtractedFeatures:
+        f1 = self._calculate_failed_logins_window(event, 60.0, is_dedup_compromised)
+        f2 = self._calculate_failed_logins_window(event, 300.0, is_dedup_compromised)
+        f3 = self._calculate_failed_logins_window(event, 900.0, is_dedup_compromised)
+        f4 = self._calculate_unique_users_15m(event, is_dedup_compromised)
 
         # Feature f5: logon type entropy per source IP
         f5, quality = self._calculate_f5(event, is_dedup_compromised)
