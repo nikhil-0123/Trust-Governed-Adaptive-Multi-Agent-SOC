@@ -14,7 +14,14 @@ from .xgboost_detector import XGBoostDetector, ModelNotAvailableError
 import re
 
 class DetectionEngine:
-    def __init__(self, logger: logging.Logger, detector_version: Optional[str] = None):
+    def __init__(
+        self,
+        logger: logging.Logger,
+        detector_version: Optional[str] = None,
+        ml_mode: Optional[str] = None,
+        ml_model_path: Optional[str] = None,
+        ml_manifest_path: Optional[str] = None,
+    ):
         self.logger = logger
         if detector_version is not None:
             stripped = str(detector_version).strip()
@@ -44,7 +51,23 @@ class DetectionEngine:
             ReconnaissanceCommandsRule(detector_version=self.detector_version),
             DefenseEvasionRule(detector_version=self.detector_version)
         ]
-        self.ml_detector = XGBoostDetector(logger)
+        self.ml_detector = XGBoostDetector(
+            logger,
+            model_path=ml_model_path,
+            manifest_path=ml_manifest_path,
+            ml_mode=ml_mode,
+            detector_version=self.detector_version,
+        )
+        self.ml_mode = self.ml_detector.ml_mode
+        self._pending_shadow_records: List[Dict[str, Any]] = []
+
+    def ml_health_status(self) -> Dict[str, Any]:
+        return self.ml_detector.health_status()
+
+    def drain_shadow_records(self) -> List[Dict[str, Any]]:
+        records = list(self._pending_shadow_records)
+        self._pending_shadow_records.clear()
+        return records
 
 
     def process_event(self, normalized_event: Dict[str, Any]) -> List[DetectionResult]:
@@ -75,14 +98,31 @@ class DetectionEngine:
             except Exception as e:
                 self.logger.error(f"Rule {rule.name} failed during evaluation: {e}")
 
-        # 2. ML Detector
-        try:
-            ml_result = self.ml_detector.evaluate(normalized_event)
-            if ml_result:
-                results.append(ml_result)
-        except ModelNotAvailableError as e:
-            self.logger.warning(f"ML Detector skipped: {e}")
-        except Exception as e:
-            self.logger.error(f"ML Detector failed during evaluation: {e}")
+        # 2. ML Detector (disabled | shadow | hybrid)
+        if self.ml_mode == "shadow":
+            try:
+                shadow_score = self.ml_detector.score_event(normalized_event)
+                if shadow_score is not None:
+                    shadow_score["agent_id"] = normalized_event.get("agent_id")
+                    shadow_score["hostname"] = normalized_event.get("hostname")
+                    shadow_score["bruteforce_rule_triggered"] = any(
+                        r.detector_name == "windows_bruteforce_rule" for r in results
+                    )
+                    if len(self._pending_shadow_records) >= 10000:
+                        self._pending_shadow_records.pop(0)
+                    self._pending_shadow_records.append(shadow_score)
+            except ModelNotAvailableError as e:
+                self.logger.warning(f"ML Detector skipped: {e}")
+            except Exception as e:
+                self.logger.error(f"ML Detector failed during shadow evaluation: {e}")
+        elif self.ml_mode == "hybrid":
+            try:
+                ml_result = self.ml_detector.evaluate(normalized_event)
+                if ml_result:
+                    results.append(ml_result)
+            except ModelNotAvailableError as e:
+                self.logger.warning(f"ML Detector skipped: {e}")
+            except Exception as e:
+                self.logger.error(f"ML Detector failed during evaluation: {e}")
 
         return results

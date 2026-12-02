@@ -56,6 +56,86 @@ def compute_file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _is_nan_value(val: Any) -> bool:
+    return isinstance(val, float) and val != val
+
+
+def _opt_float_value(val: Any) -> Optional[float]:
+    if val is None or _is_nan_value(val):
+        return None
+    return float(val)
+
+
+def load_exported_rows(dataset_path: Path) -> List[AuthDatasetRow]:
+    """Load and validate exported JSONL or Parquet AuthDatasetRow artifacts."""
+    if dataset_path.suffix.lower() == ".jsonl":
+        raw_rows = [
+            json.loads(line)
+            for line in dataset_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    elif dataset_path.suffix.lower() == ".parquet":
+        import pandas as pd
+
+        df = pd.read_parquet(dataset_path)
+        raw_rows = df.to_dict(orient="records")
+        for rec in raw_rows:
+            if isinstance(rec.get("unavailable_reasons"), str):
+                rec["unavailable_reasons"] = json.loads(rec["unavailable_reasons"])
+    else:
+        raise ValueError(
+            f"Unsupported dataset extension '{dataset_path.suffix}'; expected .jsonl or .parquet"
+        )
+
+    rows: List[AuthDatasetRow] = []
+    for rec in raw_rows:
+        reasons = rec.get("unavailable_reasons") or {}
+        row = AuthDatasetRow(
+            event_id=str(rec["event_id"]),
+            raw_record_id=int(rec["raw_record_id"]),
+            timestamp_utc=str(rec["timestamp_utc"]),
+            timestamp_epoch=float(rec["timestamp_epoch"]),
+            host_pseudonym=str(rec["host_pseudonym"]),
+            source_ip_pseudonym=(
+                rec.get("source_ip_pseudonym")
+                if not _is_nan_value(rec.get("source_ip_pseudonym"))
+                else None
+            ),
+            account_pseudonym=(
+                rec.get("account_pseudonym")
+                if not _is_nan_value(rec.get("account_pseudonym"))
+                else None
+            ),
+            can_predict=bool(rec["can_predict"]),
+            telemetry_origin=str(rec["telemetry_origin"]),
+            scenario_id=str(rec["scenario_id"]),
+            label=int(rec["label"]),
+            label_source=str(rec["label_source"]),
+            baseline_rule_bruteforce_detected=bool(rec["baseline_rule_bruteforce_detected"]),
+            windows_event_id=int(rec["windows_event_id"]),
+            is_auth_failure=int(rec["is_auth_failure"]),
+            logon_type=_opt_float_value(rec.get("logon_type")),
+            f1_failed_logins_1m=_opt_float_value(rec.get("f1_failed_logins_1m")),
+            f2_failed_logins_5m=_opt_float_value(rec.get("f2_failed_logins_5m")),
+            f3_failed_logins_15m=_opt_float_value(rec.get("f3_failed_logins_15m")),
+            f4_unique_users_per_ip_15m=_opt_float_value(rec.get("f4_unique_users_per_ip_15m")),
+            f5_logon_type_entropy_15m=_opt_float_value(rec.get("f5_logon_type_entropy_15m")),
+            f6_hour_of_day=_opt_float_value(rec.get("f6_hour_of_day")),
+            f7_is_off_hours=_opt_float_value(rec.get("f7_is_off_hours")),
+            f1_available=int(rec["f1_available"]),
+            f2_available=int(rec["f2_available"]),
+            f3_available=int(rec["f3_available"]),
+            f4_available=int(rec["f4_available"]),
+            f5_available=int(rec["f5_available"]),
+            f6_available=int(rec["f6_available"]),
+            f7_available=int(rec["f7_available"]),
+            unavailable_reasons=dict(reasons),
+        )
+        validate_feature_row(row)
+        rows.append(row)
+    return rows
+
+
 @dataclass(frozen=True)
 class DatasetBuildConfig:
     dataset_name: str

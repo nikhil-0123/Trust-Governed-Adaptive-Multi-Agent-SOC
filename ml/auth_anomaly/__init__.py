@@ -58,6 +58,19 @@ from .dataset_builder import (
     analyze_dataset_statistics,
     build_auth_feature_dataset,
     compute_file_sha256,
+    load_exported_rows,
+)
+from .models import (
+    DEFAULT_DETECTOR_NAME,
+    DEFAULT_MODEL_VERSION,
+    ModelTrainingConfig,
+    TrainedModelResult,
+    apply_calibration,
+    compute_binary_classification_metrics,
+    evaluate_bruteforce_rule_baseline,
+    feature_dict_to_matrix,
+    rows_to_feature_matrix,
+    train_and_export_xgboost_model,
 )
 
 __all__ = [
@@ -101,4 +114,15 @@ __all__ = [
     "analyze_dataset_statistics",
     "build_auth_feature_dataset",
     "compute_file_sha256",
+    "load_exported_rows",
+    "DEFAULT_DETECTOR_NAME",
+    "DEFAULT_MODEL_VERSION",
+    "ModelTrainingConfig",
+    "TrainedModelResult",
+    "apply_calibration",
+    "compute_binary_classification_metrics",
+    "evaluate_bruteforce_rule_baseline",
+    "feature_dict_to_matrix",
+    "rows_to_feature_matrix",
+    "train_and_export_xgboost_model",
 ]

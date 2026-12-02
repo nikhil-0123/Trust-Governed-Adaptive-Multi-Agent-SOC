@@ -392,6 +392,82 @@ def init_db():
         except sqlite3.OperationalError:
             pass
 
+        # Phase 3D-6 & 3D-7: Isolated Central SOC ML Shadow Scoring, Drift & Feedback Tables
+        # Strictly separated from authoritative incidents, assessments, governance, and commands.
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_shadow_event_state (
+                detection_event_id TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                updated_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_shadow_scores (
+                shadow_id TEXT PRIMARY KEY,
+                detection_event_id TEXT NOT NULL,
+                source_event_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                hostname TEXT NOT NULL,
+                os TEXT NOT NULL,
+                feature_schema_version TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                model_version TEXT NOT NULL,
+                model_type TEXT NOT NULL,
+                model_score REAL,
+                predicted_anomaly INTEGER NOT NULL DEFAULT 0,
+                threshold_id TEXT NOT NULL,
+                threshold_value REAL,
+                qualification_state TEXT NOT NULL,
+                lifecycle_state TEXT NOT NULL,
+                scoring_latency_ms REAL,
+                missing_feature_count INTEGER NOT NULL DEFAULT 0,
+                missing_features_json TEXT NOT NULL,
+                feature_contributions_json TEXT NOT NULL,
+                rule_triggered INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                error_detail TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(detection_event_id, model_id, model_version)
+            )
+        ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_ml_shadow_os_time ON ml_shadow_scores(os, created_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_ml_shadow_agent ON ml_shadow_scores(agent_id, os)')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_analyst_feedback (
+                feedback_id TEXT PRIMARY KEY,
+                detection_event_id TEXT NOT NULL,
+                incident_id TEXT,
+                os TEXT NOT NULL,
+                confirmed_label INTEGER NOT NULL,
+                analyst_id TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                notes TEXT,
+                authorized_principal TEXT,
+                created_at TEXT NOT NULL
+            )
+        ''')
+        try:
+            conn.execute("ALTER TABLE ml_analyst_feedback ADD COLUMN authorized_principal TEXT")
+        except sqlite3.OperationalError:
+            pass
+        conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS trg_ml_feedback_update_blocker
+            BEFORE UPDATE ON ml_analyst_feedback
+            BEGIN
+                SELECT RAISE(ABORT, 'ml_analyst_feedback is append-only');
+            END;
+        ''')
+        conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS trg_ml_feedback_delete_blocker
+            BEFORE DELETE ON ml_analyst_feedback
+            BEGIN
+                SELECT RAISE(ABORT, 'ml_analyst_feedback is append-only');
+            END;
+        ''')
+
         conn.commit()
 
     finally:

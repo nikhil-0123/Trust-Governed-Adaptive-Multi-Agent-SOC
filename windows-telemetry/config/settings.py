@@ -126,9 +126,23 @@ class Settings:
         self._checkpoint_dir = os.getenv("WINDOWS_CHECKPOINT_DIR")
         self._detection_output_dir = os.getenv("DETECTION_OUTPUT_DIR")
         self._outbox_db_path = os.getenv("OUTBOX_DB_PATH")
+        self.windows_normalized_export_enabled = (
+            os.getenv("WINDOWS_NORMALIZED_EXPORT_ENABLED", "false").strip().lower() == "true"
+        )
+        self._normalized_export_dir = os.getenv("WINDOWS_NORMALIZED_EXPORT_DIR")
+        self.normalized_export_max_bytes = max(
+            4096, int(os.getenv("WINDOWS_NORMALIZED_EXPORT_MAX_BYTES", str(5 * 1024 * 1024)))
+        )
+        self.normalized_export_max_files = max(
+            1, min(int(os.getenv("WINDOWS_NORMALIZED_EXPORT_MAX_FILES", "5")), 50)
+        )
+        self.normalized_export_max_total_bytes = max(
+            self.normalized_export_max_bytes,
+            int(os.getenv("WINDOWS_NORMALIZED_EXPORT_MAX_TOTAL_BYTES", str(20 * 1024 * 1024))),
+        )
         # Validate environment overrides before the logger or identity store opens a file.
         children = [Path(path).resolve() for path in (self.checkpoint_dir,
-                    self.detection_output_dir, self.outbox_db_path)]
+                    self.detection_output_dir, self.outbox_db_path, self.normalized_export_dir)]
         reserved = [root / name for name in ("agent_identity.json", "transitions", "journals",
                     "simulated_events", "logs")]
         for path in [*children, *reserved]:
@@ -171,6 +185,31 @@ class Settings:
         if not math.isfinite(val_cleanup_sec) or val_cleanup_sec <= 0:
             raise ValueError(f"WINDOWS_DETECTION_CLEANUP_INTERVAL_SECONDS must be finite and > 0, got {val_cleanup_sec}")
         self.windows_detection_cleanup_interval_seconds = val_cleanup_sec
+
+        # Step 4b: Native Windows ML / XGBoost Configuration (Shadow by default)
+        raw_ml_mode = os.getenv("WINDOWS_ML_MODE", "shadow").strip().lower()
+        if raw_ml_mode not in ("disabled", "shadow", "hybrid"):
+            raise ValueError(
+                f"WINDOWS_ML_MODE must be 'disabled', 'shadow', or 'hybrid', got '{raw_ml_mode}'"
+            )
+        self.windows_ml_mode = raw_ml_mode
+        self.windows_xgboost_model_path = os.getenv("WINDOWS_XGBOOST_MODEL_PATH", "").strip() or None
+        self.windows_xgboost_manifest_path = os.getenv("WINDOWS_XGBOOST_MANIFEST_PATH", "").strip() or None
+        self.windows_business_hours_tz = os.getenv("WINDOWS_BUSINESS_HOURS_TZ", "Asia/Kolkata").strip() or "Asia/Kolkata"
+
+        raw_workdays = os.getenv("WINDOWS_BUSINESS_HOURS_WORKDAYS", "0,1,2,3,4").strip()
+        workday_parts = [p.strip() for p in raw_workdays.split(",") if p.strip()]
+        workdays_tuple = tuple(int(p) for p in workday_parts)
+        if not workdays_tuple or any(d not in range(7) for d in workdays_tuple):
+            raise ValueError(f"WINDOWS_BUSINESS_HOURS_WORKDAYS must contain comma-separated ints in 0..6, got '{raw_workdays}'")
+        self.windows_business_hours_workdays = workdays_tuple
+
+        bh_start = int(os.getenv("WINDOWS_BUSINESS_HOURS_START", "8"))
+        bh_end = int(os.getenv("WINDOWS_BUSINESS_HOURS_END", "18"))
+        if not (0 <= bh_start < bh_end <= 24):
+            raise ValueError(f"Invalid WINDOWS_BUSINESS_HOURS_START/END: {bh_start}..{bh_end}")
+        self.windows_business_hours_start = bh_start
+        self.windows_business_hours_end = bh_end
 
         # Step 6: Central SOC Transport
         self.soc_api_url = os.getenv("SOC_API_URL", "http://127.0.0.1:8000/api/v1/detection-events")
@@ -262,6 +301,14 @@ class Settings:
     @outbox_db_path.setter
     def outbox_db_path(self, value: str):
         self._outbox_db_path = value
+
+    @property
+    def normalized_export_dir(self) -> str:
+        return self._normalized_export_dir or os.path.join(self.data_dir, "research_normalized")
+
+    @normalized_export_dir.setter
+    def normalized_export_dir(self, value: str):
+        self._normalized_export_dir = value
 
     def require_mode(self, requested: str | None = None) -> str:
         if requested is not None and requested.strip().upper() != self.execution_mode:

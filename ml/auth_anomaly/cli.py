@@ -27,6 +27,13 @@ from .dataset_builder import (
     analyze_dataset_statistics,
     build_auth_feature_dataset,
     compute_file_sha256,
+    load_exported_rows,
+)
+from .models import (
+    DEFAULT_DETECTOR_NAME,
+    DEFAULT_MODEL_VERSION,
+    ModelTrainingConfig,
+    train_and_export_xgboost_model,
 )
 from .scenarios import (
     load_scenario_manifest,
@@ -54,68 +61,7 @@ def _load_salt(args: argparse.Namespace) -> str:
 
 
 def _load_exported_rows(dataset_path: Path) -> List[AuthDatasetRow]:
-    if dataset_path.suffix.lower() == ".jsonl":
-        raw_rows = [json.loads(line) for line in dataset_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    elif dataset_path.suffix.lower() == ".parquet":
-        import pandas as pd
-
-        df = pd.read_parquet(dataset_path)
-        raw_rows = df.to_dict(orient="records")
-        for rec in raw_rows:
-            if isinstance(rec.get("unavailable_reasons"), str):
-                rec["unavailable_reasons"] = json.loads(rec["unavailable_reasons"])
-    else:
-        raise ValueError(f"Unsupported dataset extension '{dataset_path.suffix}'; expected .jsonl or .parquet")
-
-    rows: List[AuthDatasetRow] = []
-    for rec in raw_rows:
-        reasons = rec.get("unavailable_reasons") or {}
-        row = AuthDatasetRow(
-            event_id=str(rec["event_id"]),
-            raw_record_id=int(rec["raw_record_id"]),
-            timestamp_utc=str(rec["timestamp_utc"]),
-            timestamp_epoch=float(rec["timestamp_epoch"]),
-            host_pseudonym=str(rec["host_pseudonym"]),
-            source_ip_pseudonym=rec.get("source_ip_pseudonym") if not _is_nan(rec.get("source_ip_pseudonym")) else None,
-            account_pseudonym=rec.get("account_pseudonym") if not _is_nan(rec.get("account_pseudonym")) else None,
-            can_predict=bool(rec["can_predict"]),
-            telemetry_origin=str(rec["telemetry_origin"]),
-            scenario_id=str(rec["scenario_id"]),
-            label=int(rec["label"]),
-            label_source=str(rec["label_source"]),
-            baseline_rule_bruteforce_detected=bool(rec["baseline_rule_bruteforce_detected"]),
-            windows_event_id=int(rec["windows_event_id"]),
-            is_auth_failure=int(rec["is_auth_failure"]),
-            logon_type=_opt_float(rec.get("logon_type")),
-            f1_failed_logins_1m=_opt_float(rec.get("f1_failed_logins_1m")),
-            f2_failed_logins_5m=_opt_float(rec.get("f2_failed_logins_5m")),
-            f3_failed_logins_15m=_opt_float(rec.get("f3_failed_logins_15m")),
-            f4_unique_users_per_ip_15m=_opt_float(rec.get("f4_unique_users_per_ip_15m")),
-            f5_logon_type_entropy_15m=_opt_float(rec.get("f5_logon_type_entropy_15m")),
-            f6_hour_of_day=_opt_float(rec.get("f6_hour_of_day")),
-            f7_is_off_hours=_opt_float(rec.get("f7_is_off_hours")),
-            f1_available=int(rec["f1_available"]),
-            f2_available=int(rec["f2_available"]),
-            f3_available=int(rec["f3_available"]),
-            f4_available=int(rec["f4_available"]),
-            f5_available=int(rec["f5_available"]),
-            f6_available=int(rec["f6_available"]),
-            f7_available=int(rec["f7_available"]),
-            unavailable_reasons=dict(reasons),
-        )
-        validate_feature_row(row)
-        rows.append(row)
-    return rows
-
-
-def _is_nan(val: Any) -> bool:
-    return isinstance(val, float) and val != val
-
-
-def _opt_float(val: Any) -> Optional[float]:
-    if val is None or _is_nan(val):
-        return None
-    return float(val)
+    return load_exported_rows(dataset_path)
 
 
 def cmd_readiness(args: argparse.Namespace) -> int:
@@ -291,6 +237,67 @@ def cmd_audit_pilot(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_train_xgb(args: argparse.Namespace) -> int:
+    dataset_path = Path(args.dataset)
+    manifest_path = Path(args.dataset_manifest) if args.dataset_manifest else None
+    output_dir = Path(args.output_dir)
+    validate_isolated_ml_paths(dataset_path.parent, output_dir)
+
+    if args.dry_run:
+        preview = {
+            "dry_run": True,
+            "dataset_path": str(dataset_path.resolve()),
+            "dataset_manifest_path": str(manifest_path.resolve()) if manifest_path else None,
+            "output_dir": str(output_dir.resolve()),
+            "model_name": args.model_name,
+            "model_version": args.model_version,
+            "model_format": args.model_format,
+            "calibration_method": args.calibration,
+            "embargo_seconds": float(args.embargo_seconds),
+        }
+        print(json.dumps(preview, indent=2, sort_keys=True))
+        return 0
+
+    bh = BusinessHoursConfig(
+        iana_timezone=args.timezone,
+        workdays=(0, 1, 2, 3, 4),
+        work_start_hour=args.work_start_hour,
+        work_end_hour=args.work_end_hour,
+    )
+    cfg = ModelTrainingConfig(
+        model_name=args.model_name,
+        model_version=args.model_version,
+        detector_version=args.detector_version,
+        model_format=args.model_format,
+        random_state=args.random_state,
+        n_estimators=args.n_estimators,
+        max_depth=args.max_depth,
+        learning_rate=args.learning_rate,
+        calibration_method=args.calibration,
+        target_max_fpr=args.target_max_fpr,
+        embargo_seconds=args.embargo_seconds,
+        allow_synthetic_fixtures=bool(args.allow_simulated_fixtures),
+    )
+    result = train_and_export_xgboost_model(
+        output_dir=output_dir,
+        config=cfg,
+        business_hours=bh,
+        dataset_path=dataset_path,
+        dataset_manifest_path=manifest_path,
+    )
+    summary = {
+        "model_path": str(result.model_path),
+        "manifest_path": str(result.manifest_path),
+        "model_artifact_digest": result.manifest["model_artifact_digest"],
+        "detector_revision": result.manifest["detector_revision"],
+        "deployment_eligibility": result.manifest["deployment_eligibility"],
+        "split_summary": result.split_summary,
+        "metrics": result.metrics,
+    }
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m ml.auth_anomaly",
@@ -344,6 +351,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--dataset", required=True)
     p_audit.add_argument("--manifest", default=None)
     p_audit.set_defaults(func=cmd_audit_pilot)
+
+    p_train = sub.add_parser("train-xgb", help="Train, evaluate, and export XGBoost auth anomaly model + manifest")
+    p_train.add_argument("--dataset", required=True)
+    p_train.add_argument("--dataset-manifest", default=None)
+    p_train.add_argument("--output-dir", default=str(DEFAULT_EXTERNAL_LAB_ROOT / "models"))
+    p_train.add_argument("--model-name", default=DEFAULT_DETECTOR_NAME)
+    p_train.add_argument("--model-version", default=DEFAULT_MODEL_VERSION)
+    p_train.add_argument("--detector-version", default="1.1.0")
+    p_train.add_argument("--model-format", choices=("ubj", "json"), default="ubj")
+    p_train.add_argument("--random-state", type=int, default=42)
+    p_train.add_argument("--n-estimators", type=int, default=200)
+    p_train.add_argument("--max-depth", type=int, default=4)
+    p_train.add_argument("--learning-rate", type=float, default=0.05)
+    p_train.add_argument("--calibration", choices=("none", "sigmoid"), default="none")
+    p_train.add_argument("--target-max-fpr", type=float, default=0.05)
+    p_train.add_argument("--embargo-seconds", type=float, default=900.0)
+    p_train.add_argument("--timezone", default="Asia/Kolkata")
+    p_train.add_argument("--work-start-hour", type=int, default=8)
+    p_train.add_argument("--work-end-hour", type=int, default=18)
+    p_train.add_argument("--allow-simulated-fixtures", action="store_true")
+    p_train.add_argument("--dry-run", action="store_true")
+    p_train.set_defaults(func=cmd_train_xgb)
 
     return parser
 

@@ -55,7 +55,9 @@ docs/*
 /scripts/pc1_network_preflight.py
 /SOC/backend/demonstration.env.example
 /SOC/backend/tests/test_langgraph_reasoning.py
+!/SOC/backend/tests/test_langgraph_reasoning.py
 /SOC/backend/tests/test_demo_security_hardening.py
+!/SOC/backend/tests/test_demo_security_hardening.py
 test_*.js
 
 # Testing & Coverage artifacts
