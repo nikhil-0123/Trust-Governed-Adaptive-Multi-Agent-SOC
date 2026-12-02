@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Server, CheckCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import { getApiConfig, setApiConfig, resetApiConfig, api } from '../../api/client';
 
@@ -6,15 +6,26 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }) {
   const current = getApiConfig();
   const [baseUrl, setBaseUrl] = useState(current.baseUrl);
   const [token, setToken] = useState(current.token);
+  const [adminToken, setAdminToken] = useState(current.adminToken || '');
+  const [analystName, setAnalystName] = useState(current.analystName || 'SOC Analyst');
   const [testStatus, setTestStatus] = useState(null); // 'testing' | 'success' | 'error'
   const [testMessage, setTestMessage] = useState('');
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
   const handleTest = async () => {
     setTestStatus('testing');
     setTestMessage('Pinging SOC backend...');
-    setApiConfig(baseUrl, token);
+    setApiConfig(baseUrl, token, { adminToken, analystName });
     try {
       const res = await api.testConnection();
       setTestStatus('success');
@@ -26,7 +37,7 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }) {
   };
 
   const handleSave = () => {
-    setApiConfig(baseUrl, token);
+    setApiConfig(baseUrl, token, { adminToken, analystName });
     if (onConfigSaved) onConfigSaved();
     onClose();
   };
@@ -36,20 +47,29 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }) {
     const defaults = getApiConfig();
     setBaseUrl(defaults.baseUrl);
     setToken(defaults.token);
+    setAdminToken(defaults.adminToken || '');
+    setAnalystName(defaults.analystName || 'SOC Analyst');
     setTestStatus(null);
     setTestMessage('');
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
-      <div className="relative w-full max-w-md rounded-xl bg-soc-surface border border-slate-700 shadow-2xl p-6">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="SOC Backend Configuration"
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in"
+    >
+      <div className="relative w-full max-w-md rounded-xl bg-soc-surface border border-slate-700 shadow-2xl p-6 max-h-[90vh] overflow-y-auto">
         <div className="flex items-center justify-between pb-4 border-b border-slate-800">
           <div className="flex items-center gap-2">
             <Server className="w-5 h-5 text-cyan-400" />
             <h3 className="text-base font-semibold text-white">SOC Backend Configuration</h3>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close SOC configuration"
             className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 transition"
           >
             <X className="w-5 h-5" />
@@ -87,6 +107,38 @@ export function SettingsModal({ isOpen, onClose, onConfigSaved }) {
               />
             </div>
             <p className="mt-1 text-xs text-slate-400">Backend API secret token for Authorization header.</p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">
+              Admin Token (Optional — Epoch Resolution)
+            </label>
+            <div className="relative">
+              <input
+                type="password"
+                value={adminToken}
+                onChange={(e) => setAdminToken(e.target.value)}
+                placeholder="Session-only admin token"
+                className="w-full px-3 py-2 text-sm bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <p className="mt-1 text-xs text-slate-400">Stored in session memory only for admin epoch-gap resolution.</p>
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">
+              Analyst Attribution Name
+            </label>
+            <div className="relative">
+              <input
+                type="text"
+                value={analystName}
+                onChange={(e) => setAnalystName(e.target.value)}
+                placeholder="SOC Analyst"
+                className="w-full px-3 py-2 text-sm bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+              />
+            </div>
+            <p className="mt-1 text-xs text-slate-400">Recorded on governance approval and rejection audit logs.</p>
           </div>
 
           {/* Test connection output */}

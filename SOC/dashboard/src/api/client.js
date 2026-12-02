@@ -3,21 +3,63 @@
 
 const DEFAULT_BASE_URL = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SOC_API_URL) || 'http://localhost:8000';
 const DEFAULT_TOKEN = (typeof import.meta !== 'undefined' && import.meta.env?.VITE_SOC_API_TOKEN) || 'dev-token-123';
+const DEFAULT_ANALYST_NAME = 'SOC Analyst';
+
+const memorySessionStore = {};
+
+function getStorage(kind) {
+  try {
+    const store = kind === 'session' ? globalThis.sessionStorage : globalThis.localStorage;
+    if (store && typeof store.getItem === 'function') return store;
+  } catch {
+    // Ignore storage access errors
+  }
+  return null;
+}
+
+function readKey(key, kind = 'local') {
+  const store = getStorage(kind);
+  if (store) return store.getItem(key);
+  return kind === 'session' ? (memorySessionStore[key] || null) : null;
+}
+
+function writeKey(key, value, kind = 'local') {
+  const store = getStorage(kind);
+  if (store) {
+    if (value) store.setItem(key, String(value).trim());
+    else store.removeItem(key);
+    return;
+  }
+  if (kind === 'session') {
+    if (value) memorySessionStore[key] = String(value).trim();
+    else delete memorySessionStore[key];
+  }
+}
 
 export const getApiConfig = () => {
-  const baseUrl = localStorage.getItem('tgam_soc_api_base') || DEFAULT_BASE_URL;
-  const token = localStorage.getItem('tgam_soc_api_token') || DEFAULT_TOKEN;
-  return { baseUrl: baseUrl.replace(/\/+$/, ''), token };
+  const baseUrl = readKey('tgam_soc_api_base', 'local') || DEFAULT_BASE_URL;
+  const token = readKey('tgam_soc_api_token', 'local') || DEFAULT_TOKEN;
+  const adminToken = readKey('tgam_soc_admin_token', 'session') || '';
+  const analystName = readKey('tgam_soc_analyst_name', 'local') || DEFAULT_ANALYST_NAME;
+  return { baseUrl: baseUrl.replace(/\/+$/, ''), token, adminToken, analystName };
 };
 
-export const setApiConfig = (baseUrl, token) => {
-  if (baseUrl) localStorage.setItem('tgam_soc_api_base', baseUrl.trim().replace(/\/+$/, ''));
-  if (token) localStorage.setItem('tgam_soc_api_token', token.trim());
+export const setApiConfig = (baseUrl, token, extra = {}) => {
+  if (baseUrl) writeKey('tgam_soc_api_base', String(baseUrl).replace(/\/+$/, ''), 'local');
+  if (token) writeKey('tgam_soc_api_token', token, 'local');
+  if (extra && Object.prototype.hasOwnProperty.call(extra, 'adminToken')) {
+    writeKey('tgam_soc_admin_token', extra.adminToken, 'session');
+  }
+  if (extra && Object.prototype.hasOwnProperty.call(extra, 'analystName')) {
+    writeKey('tgam_soc_analyst_name', extra.analystName, 'local');
+  }
 };
 
 export const resetApiConfig = () => {
-  localStorage.removeItem('tgam_soc_api_base');
-  localStorage.removeItem('tgam_soc_api_token');
+  writeKey('tgam_soc_api_base', null, 'local');
+  writeKey('tgam_soc_api_token', null, 'local');
+  writeKey('tgam_soc_admin_token', null, 'session');
+  writeKey('tgam_soc_analyst_name', null, 'local');
 };
 
 class ApiError extends Error {
@@ -30,13 +72,19 @@ class ApiError extends Error {
 }
 
 async function request(endpoint, options = {}) {
-  const { baseUrl, token } = getApiConfig();
+  const { baseUrl, token, adminToken } = getApiConfig();
   const url = `${baseUrl}${endpoint}`;
+  const activeToken = options.useAdminToken ? (adminToken || token) : token;
+  const externalSignal = options.signal;
+
+  if (externalSignal?.aborted) {
+    throw new DOMException('Request aborted', 'AbortError');
+  }
 
   const headers = {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
-    ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+    ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {}),
     ...options.headers,
   };
 
@@ -44,16 +92,23 @@ async function request(endpoint, options = {}) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => controller.abort(), options.timeout || 12000);
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), options.timeout || 12000);
+      const fetchOptions = { ...options };
+      delete fetchOptions.retries;
+      delete fetchOptions.timeout;
+      delete fetchOptions.useAdminToken;
 
       const response = await fetch(url, {
-        ...options,
+        ...fetchOptions,
         headers,
         signal: controller.signal,
       });
-      clearTimeout(timeoutId);
 
       if (response.status === 401) {
         throw new ApiError('Unauthorized: Invalid or missing API Bearer token.', 401);
@@ -79,10 +134,16 @@ async function request(endpoint, options = {}) {
       return await response.json();
     } catch (err) {
       if (err instanceof ApiError) throw err;
+      if (externalSignal?.aborted) throw err;
       lastError = err;
       if (attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 150));
         continue;
+      }
+    } finally {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
       }
     }
   }
@@ -98,54 +159,81 @@ async function request(endpoint, options = {}) {
 
 export const api = {
   // Test connectivity
-  async testConnection() {
-    return await request('/api/v1/incidents', { timeout: 5000 });
+  async testConnection(options = {}) {
+    return await request('/api/v1/incidents', { timeout: 5000, ...options });
+  },
+
+  // System / Reasoning Health
+  async getReasoningHealth(options = {}) {
+    return await request('/api/v1/reasoning/health', { timeout: 5000, ...options });
+  },
+
+  // Integrity Conflicts & Epoch Gap Resolution
+  async getConflicts(options = {}) {
+    const res = await request('/api/v1/conflicts', options);
+    return res || [];
+  },
+
+  async getConflict(eventId, options = {}) {
+    return await request(`/api/v1/conflicts/${encodeURIComponent(eventId)}`, options);
+  },
+
+  async resolveEpochGap(agentId, channel, targetEpoch, resolutionReason = 'Administrative gap resolution via SOC console', options = {}) {
+    return await request(`/api/v1/agents/${encodeURIComponent(agentId)}/channels/${encodeURIComponent(channel)}/resolve_gap`, {
+      method: 'POST',
+      useAdminToken: true,
+      body: JSON.stringify({
+        target_epoch: Number(targetEpoch),
+        resolution_reason: resolutionReason,
+      }),
+      ...options,
+    });
   },
 
   // Incident endpoints
-  async getIncidents() {
-    const res = await request('/api/v1/incidents');
+  async getIncidents(options = {}) {
+    const res = await request('/api/v1/incidents', options);
     return res || [];
   },
 
-  async getIncident(incidentId) {
-    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}`);
+  async getIncident(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}`, options);
   },
 
-  async getIncidentEvidence(incidentId) {
-    const res = await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/evidence`);
+  async getIncidentEvidence(incidentId, options = {}) {
+    const res = await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/evidence`, options);
     return res || [];
   },
 
-  async getIncidentEntities(incidentId) {
-    const res = await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/entities`);
+  async getIncidentEntities(incidentId, options = {}) {
+    const res = await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/entities`, options);
     return res || [];
   },
 
-  async getIncidentMitre(incidentId) {
-    const res = await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/mitre`);
+  async getIncidentMitre(incidentId, options = {}) {
+    const res = await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/mitre`, options);
     return res || [];
   },
 
-  async getIncidentAssessment(incidentId) {
-    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/assessment`);
+  async getIncidentAssessment(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/assessment`, options);
   },
 
-  async getIncidentAnalysis(incidentId) {
-    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/analysis`);
+  async getIncidentAnalysis(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/analysis`, options);
   },
 
-  async getIncidentDecision(incidentId) {
-    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/decision`);
+  async getIncidentDecision(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/decision`, options);
   },
 
-  async getIncidentHistory(incidentId) {
-    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/history`);
+  async getIncidentHistory(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/history`, options);
   },
 
   // Governed Response & Mitigation APIs
-  async getIncidentGovernance(incidentId) {
-    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/governance`);
+  async getIncidentGovernance(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/governance`, options);
   },
 
   async approveGovernanceMitigation(incidentId, payload = {}) {
@@ -172,32 +260,34 @@ export const api = {
   },
 
   // Telemetry Device Management & Remote Commands
-  async getEndpoints() {
-    const res = await request('/api/v1/endpoints');
+  async getEndpoints(options = {}) {
+    const res = await request('/api/v1/endpoints', options);
     return res || [];
   },
 
-  async deleteEndpoint(agentId) {
+  async deleteEndpoint(agentId, options = {}) {
     return await request(`/api/v1/endpoints/${encodeURIComponent(agentId)}`, {
       method: 'DELETE',
+      ...options,
     });
   },
 
-  async sendEndpointCommand(agentId, commandType, parameters = {}) {
+  async sendEndpointCommand(agentId, commandType, parameters = {}, options = {}) {
     return await request(`/api/v1/endpoints/${encodeURIComponent(agentId)}/commands`, {
       method: 'POST',
       body: JSON.stringify({ command_type: commandType, parameters }),
+      ...options,
     });
   },
 
-  async getEndpointCommands(agentId) {
-    const res = await request(`/api/v1/endpoints/${encodeURIComponent(agentId)}/commands`);
+  async getEndpointCommands(agentId, options = {}) {
+    const res = await request(`/api/v1/endpoints/${encodeURIComponent(agentId)}/commands`, options);
     return res || [];
   },
 
   // MITRE ATT&CK Matrix Heatmap Fleet Overview
-  async getMitreMatrix() {
-    const res = await request('/api/v1/mitre/matrix');
+  async getMitreMatrix(options = {}) {
+    const res = await request('/api/v1/mitre/matrix', options);
     return res || [];
   }
 };

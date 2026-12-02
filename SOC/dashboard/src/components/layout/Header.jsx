@@ -1,8 +1,8 @@
 import React, { useState, useEffect } from 'react';
-import { Shield, Settings, RefreshCw, Clock } from 'lucide-react';
+import { Shield, Settings, RefreshCw, Clock, BrainCircuit } from 'lucide-react';
 import { getApiConfig } from '../../api/client';
 
-export function Header({ backendConnected, onRefresh, isRefreshing, onOpenSettings }) {
+export function Header({ backendConnected, reasoningHealth, onRefresh, isRefreshing, onOpenSettings }) {
   const [currentTime, setCurrentTime] = useState(() => new Date().toUTCString());
   const config = getApiConfig();
 
@@ -12,6 +12,22 @@ export function Header({ backendConnected, onRefresh, isRefreshing, onOpenSettin
     }, 1000);
     return () => clearInterval(timer);
   }, []);
+
+  const ollamaReachable = reasoningHealth?.ollama_health?.reachable === true;
+  const requestedModelPresent = reasoningHealth?.ollama_health?.requested_model_present === true;
+  const preferredModel = reasoningHealth?.preferred_model || 'qwen3:4b';
+  const configuredProvider = reasoningHealth?.configured_provider || 'unknown';
+  const aiStatusReady = configuredProvider === 'ollama' && ollamaReachable && requestedModelPresent;
+  const aiLabel = !reasoningHealth
+    ? 'AI: UNKNOWN'
+    : aiStatusReady
+      ? `AI: ${preferredModel}`
+      : configuredProvider === 'mock'
+        ? 'AI: Mock'
+        : 'AI: Degraded';
+  const aiTitle = reasoningHealth
+    ? `LangGraph ${reasoningHealth.graph_version || 'v1'} | Provider: ${configuredProvider} | Model: ${preferredModel} | Detail: ${reasoningHealth.ollama_health?.detail || 'n/a'}`
+    : 'Reasoning engine health unavailable';
 
   return (
     <header className="border-b border-soc-border bg-soc-surface/90 backdrop-blur sticky top-0 z-40">
@@ -36,16 +52,33 @@ export function Header({ backendConnected, onRefresh, isRefreshing, onOpenSettin
           </div>
 
           {/* Right Status Actions */}
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5">
             {/* Live Clock */}
             <div className="hidden lg:flex items-center gap-1.5 text-xs text-slate-400 font-mono bg-slate-900/60 px-2.5 py-1 rounded-md border border-slate-800">
               <Clock className="w-3.5 h-3.5 text-slate-500" />
               <span>{currentTime}</span>
             </div>
 
+            {/* LangGraph + Ollama Health Indicator */}
+            {backendConnected && (
+              <div
+                className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono border ${
+                  aiStatusReady
+                    ? 'bg-purple-950/40 text-purple-300 border-purple-800/60'
+                    : 'bg-amber-950/40 text-amber-300 border-amber-800/60'
+                }`}
+                title={aiTitle}
+              >
+                <BrainCircuit className={`w-3.5 h-3.5 ${aiStatusReady ? 'text-purple-400' : 'text-amber-400'}`} />
+                <span>{aiLabel}</span>
+              </div>
+            )}
+
             {/* Backend Link Indicator */}
             <button
+              type="button"
               onClick={onOpenSettings}
+              aria-label={`SOC Backend connection settings (${backendConnected === true ? 'ONLINE' : backendConnected === false ? 'OFFLINE' : 'CHECKING'})`}
               className={`flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono border transition ${
                 backendConnected === true
                   ? 'bg-emerald-950/40 text-emerald-300 border-emerald-800/60 hover:bg-emerald-900/30'
@@ -65,8 +98,10 @@ export function Header({ backendConnected, onRefresh, isRefreshing, onOpenSettin
 
             {/* Manual Refresh */}
             <button
+              type="button"
               onClick={onRefresh}
               disabled={isRefreshing}
+              aria-label="Refresh SOC data"
               className="p-2 rounded-lg bg-soc-panel hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
               title="Refresh SOC data"
             >
@@ -75,7 +110,9 @@ export function Header({ backendConnected, onRefresh, isRefreshing, onOpenSettin
 
             {/* Config modal button */}
             <button
+              type="button"
               onClick={onOpenSettings}
+              aria-label="Open API and authentication settings"
               className="p-2 rounded-lg bg-soc-panel hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition"
               title="API & Auth Settings"
             >

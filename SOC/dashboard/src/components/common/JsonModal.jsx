@@ -1,8 +1,17 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Copy, Check } from 'lucide-react';
 
 export function JsonModal({ isOpen, onClose, title = "JSON Data Viewer", data }) {
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -25,7 +34,12 @@ export function JsonModal({ isOpen, onClose, title = "JSON Data Viewer", data })
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-in"
+    >
       <div className="relative w-full max-w-3xl rounded-xl bg-soc-surface border border-slate-700 shadow-2xl flex flex-col max-h-[85vh]">
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-4 border-b border-slate-700 bg-slate-900/60 rounded-t-xl">
@@ -35,7 +49,9 @@ export function JsonModal({ isOpen, onClose, title = "JSON Data Viewer", data })
           </h3>
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={handleCopy}
+              aria-label="Copy JSON to clipboard"
               className="p-1.5 text-xs rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-600 flex items-center gap-1 transition"
               title="Copy JSON"
             >
@@ -43,7 +59,9 @@ export function JsonModal({ isOpen, onClose, title = "JSON Data Viewer", data })
               <span>{copied ? 'Copied' : 'Copy'}</span>
             </button>
             <button
+              type="button"
               onClick={onClose}
+              aria-label="Close JSON viewer"
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
             >
               <X className="w-4 h-4" />

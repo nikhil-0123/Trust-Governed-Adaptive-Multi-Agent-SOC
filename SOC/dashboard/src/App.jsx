@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Header } from './components/layout/Header';
 import { Navigation } from './components/layout/Navigation';
 import { SettingsModal } from './components/layout/SettingsModal';
@@ -11,28 +11,62 @@ import { EndpointsPage } from './pages/EndpointsPage';
 import { MitrePage } from './pages/MitrePage';
 import { api } from './api/client';
 
+const VALID_TABS = new Set(['overview', 'incidents', 'investigation', 'analysis', 'governance', 'mitre', 'endpoints']);
+
+function readInitialUrlState() {
+  if (typeof window === 'undefined') return { tab: 'overview', incident: null };
+  const params = new URLSearchParams(window.location.search);
+  const rawTab = params.get('tab');
+  return {
+    tab: rawTab && VALID_TABS.has(rawTab) ? rawTab : 'overview',
+    incident: params.get('incident') || null,
+  };
+}
+
 export function App() {
-  const [activeTab, setActiveTab] = useState('overview');
+  const initial = readInitialUrlState();
+  const [activeTab, setActiveTab] = useState(initial.tab);
   const [incidents, setIncidents] = useState([]);
-  const [selectedIncidentId, setSelectedIncidentId] = useState(null);
+  const [selectedIncidentId, setSelectedIncidentId] = useState(initial.incident);
+  const [reasoningHealth, setReasoningHealth] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [backendConnected, setBackendConnected] = useState(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const activeFetchControllerRef = useRef(null);
+
+  const syncUrlParams = useCallback((tab, incidentId) => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    url.searchParams.set('tab', tab);
+    if (incidentId) url.searchParams.set('incident', incidentId);
+    else url.searchParams.delete('incident');
+    window.history.replaceState({}, '', url.toString());
+  }, []);
 
   const fetchIncidentsData = useCallback(async (isBackground = false) => {
+    if (activeFetchControllerRef.current) {
+      activeFetchControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    activeFetchControllerRef.current = controller;
+
     if (!isBackground) setIsLoading(true);
     else setIsRefreshing(true);
     setError(null);
 
-
     try {
-      const data = await api.getIncidents();
+      const [data, healthRes] = await Promise.all([
+        api.getIncidents({ signal: controller.signal }),
+        api.getReasoningHealth({ signal: controller.signal }).catch(() => null),
+      ]);
+      if (controller.signal.aborted) return;
+
       setIncidents(data || []);
+      setReasoningHealth(healthRes);
       setBackendConnected(true);
 
-      // Auto-select first incident if none selected or if previously selected was removed
       if (data && data.length > 0) {
         setSelectedIncidentId((prev) => {
           if (!prev || !data.some(i => i.incident_id === prev)) {
@@ -42,23 +76,47 @@ export function App() {
         });
       }
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       setError(err.message || 'Error fetching incidents from backend.');
       setBackendConnected(false);
+      setReasoningHealth(null);
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (!controller.signal.aborted) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    fetchIncidentsData();
+    syncUrlParams(activeTab, selectedIncidentId);
+  }, [activeTab, selectedIncidentId, syncUrlParams]);
 
-    // Auto-refresh every 12 seconds
+  useEffect(() => {
+    const initialTimer = setTimeout(() => {
+      fetchIncidentsData();
+    }, 0);
+
     const interval = setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       fetchIncidentsData(true);
     }, 12000);
 
-    return () => clearInterval(interval);
+    const handleVisibility = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        fetchIncidentsData(true);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (activeFetchControllerRef.current) {
+        activeFetchControllerRef.current.abort();
+      }
+    };
   }, [fetchIncidentsData]);
 
   const handleSelectIncident = (incidentId) => {
@@ -74,6 +132,7 @@ export function App() {
       {/* Header */}
       <Header
         backendConnected={backendConnected}
+        reasoningHealth={reasoningHealth}
         onRefresh={() => fetchIncidentsData(true)}
         isRefreshing={isRefreshing}
         onOpenSettings={() => setIsSettingsOpen(true)}
@@ -119,6 +178,7 @@ export function App() {
             incidents={incidents}
             selectedIncidentId={selectedIncidentId}
             onSelectIncident={handleSelectIncident}
+            onNavigate={handleNavigate}
             onOpenSettings={() => setIsSettingsOpen(true)}
           />
         )}
@@ -152,6 +212,7 @@ export function App() {
         {activeTab === 'endpoints' && (
           <EndpointsPage
             incidents={incidents}
+            onNavigate={handleNavigate}
             onOpenSettings={() => setIsSettingsOpen(true)}
           />
         )}
