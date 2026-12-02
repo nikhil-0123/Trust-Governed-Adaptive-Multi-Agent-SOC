@@ -72,7 +72,7 @@ try {
         json: async () => ({ langgraph_enabled: true, preferred_model: 'qwen3:4b' })
       };
     }
-    if (url.endsWith('/api/v1/conflicts')) {
+    if (url.startsWith('http://127.0.0.1:8000/api/v1/conflicts')) {
       return {
         ok: true,
         status: 200,
@@ -108,8 +108,12 @@ try {
   const health = await api.getReasoningHealth();
   assert.strictEqual(health.preferred_model, 'qwen3:4b');
 
-  const conflicts = await api.getConflicts();
+  const conflicts = await api.getConflicts({ incidentId: 'incident/one' });
   assert.strictEqual(conflicts.length, 1);
+  assert.ok(
+    recordedCalls.some(c => c.url.endsWith('/api/v1/conflicts?incident_id=incident%2Fone')),
+    'getConflicts should scope requests to the requested incident'
+  );
 
   const gapRes = await api.resolveEpochGap('agent-1', 'Security', 3, 'Owner approved');
   assert.strictEqual(gapRes.current_epoch, 3);
@@ -135,6 +139,22 @@ try {
   await assert.rejects(
     () => api.getIncidents({ signal: abortController.signal }),
     (err) => err.name === 'AbortError'
+  );
+
+  let retryAttempts = 0;
+  globalThis.fetch = async () => {
+    retryAttempts += 1;
+    throw new TypeError('temporary network failure');
+  };
+  const retryAbort = new AbortController();
+  const retryRequest = api.getIncidents({ signal: retryAbort.signal, retries: 2, timeout: 1000 });
+  setTimeout(() => retryAbort.abort(), 20);
+  await assert.rejects(retryRequest, (err) => err.name === 'AbortError');
+  assert.strictEqual(retryAttempts, 1, 'An aborted request must not issue its delayed retry');
+
+  await assert.rejects(
+    () => api.getIncidents({ retries: 1 }),
+    (err) => err.status === 0 && /Cannot connect/.test(err.message)
   );
   console.log('[PASS] Fetch header separation, 401/403/501 handling, and AbortSignal contracts verified.');
 } finally {

@@ -1,5 +1,5 @@
 import asyncio
-from fastapi import FastAPI, Depends, HTTPException, Header, status, Request
+from fastapi import FastAPI, Depends, HTTPException, Header, status, Request, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, validator
@@ -598,10 +598,11 @@ async def resolve_gap_endpoint(
 
 @app.get("/api/v1/conflicts")
 def get_all_conflicts_endpoint(
+    incident_id: Optional[str] = Query(None, min_length=1),
     token: str = Depends(verify_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    return get_conflicts_query(db)
+    return get_conflicts_query(db, incident_id=incident_id)
 
 @app.get("/api/v1/conflicts/{event_id}")
 def get_event_conflicts_endpoint(

@@ -38,6 +38,7 @@ from .qualification import (
     QualificationPolicy,
     QualificationReport,
     QualificationStatus,
+    QUALIFIED_TELEMETRY_ORIGINS,
     chronological_split_native,
     qualify_native_dataset,
     records_to_feature_matrix,
@@ -181,7 +182,7 @@ def train_native_xgboost(
         for r in records
     )
 
-    if qual.status != QualificationStatus.QUALIFIED.value and not config.allow_unqualified_experimental:
+    if qual.status != QualificationStatus.QUALIFIED.value:
         report_manifest = {
             "manifest_version": "1.0",
             "os": os_name,
@@ -215,8 +216,11 @@ def train_native_xgboost(
         for r in records
         if r.can_predict
         and r.label in (0, 1)
-        and r.label_category != LabelCategory.AMBIGUOUS.value
-        and r.label_category != LabelCategory.UNLABELED_BACKGROUND.value
+        and r.label_category in (
+            LabelCategory.VERIFIED_POSITIVE.value,
+            LabelCategory.VERIFIED_BENIGN.value,
+        )
+        and str(r.telemetry_origin).lower() in QUALIFIED_TELEMETRY_ORIGINS
     ]
     split = chronological_split_native(
         labeled,

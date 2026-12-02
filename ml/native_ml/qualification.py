@@ -42,6 +42,9 @@ FORBIDDEN_EVENT_TYPE_LABEL_RE = re.compile(
     r"auth_success_only|no_alert|zero_alerts)\b)",
     re.IGNORECASE,
 )
+QUALIFIED_TELEMETRY_ORIGINS = frozenset(
+    {"genuine_windows", "genuine_ubuntu", "authorized_controlled_test"}
+)
 
 
 class LabelCategory(str, Enum):
@@ -361,6 +364,20 @@ def chronological_split_native(
     ordered = sorted(records, key=lambda r: (r.observed_epoch, r.hostname, r.source_event_id))
     has_scenarios = any(r.scenario_id and r.scenario_id != "unlabeled" for r in ordered)
 
+    def source_ids_are_disjoint(
+        train_rows: Sequence[NativeDatasetRecord],
+        val_rows: Sequence[NativeDatasetRecord],
+        test_rows: Sequence[NativeDatasetRecord],
+    ) -> bool:
+        train_ids = {r.source_event_id for r in train_rows}
+        val_ids = {r.source_event_id for r in val_rows}
+        test_ids = {r.source_event_id for r in test_rows}
+        return (
+            train_ids.isdisjoint(val_ids)
+            and train_ids.isdisjoint(test_ids)
+            and val_ids.isdisjoint(test_ids)
+        )
+
     if has_scenarios:
         by_sc: Dict[str, List[NativeDatasetRecord]] = {}
         for r in ordered:
@@ -421,13 +438,18 @@ def chronological_split_native(
                 test_rows.extend(sc_rows)
 
         sufficient = bool(train_rows and val_rows and test_rows)
+        if sufficient and not source_ids_are_disjoint(train_rows, val_rows, test_rows):
+            sufficient = False
+            reason = "Duplicate source event IDs overlap chronological partitions"
+        else:
+            reason = None if sufficient else "Insufficient non-overlapping scenarios after embargo enforcement"
         return {
             "train": train_rows,
             "val": val_rows,
             "test": test_rows,
             "embargo_dropped": embargo_dropped,
             "sufficient_3way": sufficient,
-            "reason": None if sufficient else "Insufficient non-overlapping scenarios after embargo enforcement",
+            "reason": reason,
         }
 
     # Unlabeled contiguous chronological stream fallback
@@ -457,13 +479,18 @@ def chronological_split_native(
         idx += 1
 
     sufficient = bool(train_candidates and val_candidates and test_candidates)
+    if sufficient and not source_ids_are_disjoint(train_candidates, val_candidates, test_candidates):
+        sufficient = False
+        reason = "Duplicate source event IDs overlap chronological partitions"
+    else:
+        reason = None if sufficient else "Insufficient records separated by >= embargo_seconds for train/val/test"
     return {
         "train": train_candidates,
         "val": val_candidates,
         "test": test_candidates,
         "embargo_dropped": embargo_dropped,
         "sufficient_3way": sufficient,
-        "reason": None if sufficient else "Insufficient records separated by >= embargo_seconds for train/val/test",
+        "reason": reason,
     }
 
 
@@ -508,7 +535,7 @@ def qualify_native_dataset(
         r
         for r in predictable
         if r.label_category != LabelCategory.SYNTHETIC_OR_FIXTURE.value
-        and r.telemetry_origin != "simulated_test_fixture"
+        and str(r.telemetry_origin).lower() in QUALIFIED_TELEMETRY_ORIGINS
     ]
     if pol.require_real_non_synthetic and not real_non_synth:
         deficiencies.append("no_real_non_synthetic_records")
@@ -524,7 +551,7 @@ def qualify_native_dataset(
     if task_type == "baseline_unsupervised":
         eligible_baseline = [
             r
-            for r in (real_non_synth if pol.require_real_non_synthetic else predictable)
+            for r in real_non_synth
             if r.label_category == LabelCategory.VERIFIED_BENIGN.value
         ]
         if not eligible_baseline:
@@ -542,14 +569,25 @@ def qualify_native_dataset(
         )
         if eligible_baseline and not has_attack_or_var:
             deficiencies.append("baseline_lacks_failure_or_process_network_diversity")
+        split = chronological_split_native(
+            eligible_baseline,
+            embargo_seconds=pol.embargo_seconds,
+        )
+        if not split["sufficient_3way"]:
+            deficiencies.append(f"insufficient_baseline_3way_split: {split['reason']}")
         split_summary = {
             "eligible_verified_benign_baseline_rows": len(eligible_baseline),
             "unlabeled_background_rows": cat_counts.get(LabelCategory.UNLABELED_BACKGROUND.value, 0),
+            "sufficient_3way": split["sufficient_3way"],
+            "train_rows": len(split["train"]),
+            "val_rows": len(split["val"]),
+            "test_rows": len(split["test"]),
+            "embargo_dropped_count": len(split["embargo_dropped"]),
         }
     else:
         labeled_pool = [
             r
-            for r in (real_non_synth if pol.require_real_non_synthetic else predictable)
+            for r in real_non_synth
             if r.label_category
             in (LabelCategory.VERIFIED_POSITIVE.value, LabelCategory.VERIFIED_BENIGN.value)
             and r.label in (0, 1)

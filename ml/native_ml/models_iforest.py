@@ -30,10 +30,12 @@ from sklearn.preprocessing import StandardScaler
 from .features import get_schema_spec
 from .metrics_util import get_process_memory_mb, measure_inference_profile
 from .qualification import (
+    LabelCategory,
     QualificationPolicy,
     QualificationReport,
     QualificationStatus,
     NativeDatasetRecord,
+    QUALIFIED_TELEMETRY_ORIGINS,
     chronological_split_native,
     qualify_native_dataset,
     records_to_feature_matrix,
@@ -164,7 +166,7 @@ def train_native_isolation_forest(
         for r in records
     )
 
-    if qual.status != QualificationStatus.QUALIFIED.value and not config.allow_unqualified_experimental:
+    if qual.status != QualificationStatus.QUALIFIED.value:
         report_manifest = {
             "manifest_version": "1.0",
             "os": os_name,
@@ -193,16 +195,22 @@ def train_native_isolation_forest(
             manifest=report_manifest,
         )
 
-    predictable = [r for r in records if r.can_predict]
+    baseline_records = [
+        r
+        for r in records
+        if r.can_predict
+        and r.label_category == LabelCategory.VERIFIED_BENIGN.value
+        and str(r.telemetry_origin).lower() in QUALIFIED_TELEMETRY_ORIGINS
+    ]
     split = chronological_split_native(
-        predictable,
+        baseline_records,
         train_ratio=0.6,
         val_ratio=0.2,
         embargo_seconds=(qualification_policy.embargo_seconds if qualification_policy else 900.0),
     )
-    train_recs = split["train"] if split["train"] else predictable
-    val_recs = split["val"] if split["val"] else train_recs
-    test_recs = split["test"] if split["test"] else val_recs
+    if not split["sufficient_3way"]:
+        raise ValueError(f"Qualified baseline did not produce a valid 3-way split: {split['reason']}")
+    train_recs, val_recs, test_recs = split["train"], split["val"], split["test"]
 
     X_train, _, _ = records_to_feature_matrix(train_recs, os_name)
     X_val, _, _ = records_to_feature_matrix(val_recs, os_name)

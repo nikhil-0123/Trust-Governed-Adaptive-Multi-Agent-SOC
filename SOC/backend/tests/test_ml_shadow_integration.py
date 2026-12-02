@@ -72,27 +72,52 @@ class TestSOCShadowMLIntegration(unittest.TestCase):
         # Train a verified Windows IsolationForest model and register it in SHADOW mode
         t0 = 1_700_800_000.0
         win_events = []
-        for i in range(15):
-            win_events.append(
-                {
-                    "event_id": f"train-w-{i}",
-                    "timestamp": _iso(t0 + i * 100.0),
-                    "agent_id": "agt-win-shadow-01",
-                    "hostname": "WIN-SHADOW-01",
-                    "os": "Windows",
-                    "event_type": "windows_security_event",
-                    "source_ip": "198.51.100.10",
-                    "username": "alice",
-                    "severity": "low",
-                    "detection_type": None,
-                    "confidence": None,
-                    "evidence": {"windows_event_id": 4624, "record_id": i + 1, "log_name": "Security", "channel_epoch": 1},
-                }
-            )
+        for block in range(3):
+            for i in range(5):
+                record_id = block * 5 + i + 1
+                win_events.append(
+                    {
+                        "event_id": f"train-w-{record_id}",
+                        "timestamp": _iso(t0 + block * 800.0 + i * 100.0),
+                        "agent_id": "agt-win-shadow-01",
+                        "hostname": "WIN-SHADOW-01",
+                        "os": "Windows",
+                        "event_type": "windows_security_event",
+                        "source_ip": "198.51.100.10",
+                        "username": "alice",
+                        "severity": "low",
+                        "detection_type": None,
+                        "confidence": None,
+                        "evidence": {"windows_event_id": 4624, "record_id": record_id, "log_name": "Security", "channel_epoch": 1},
+                    }
+                )
+        win_events.append(
+            {
+                "event_id": "train-w-process",
+                "timestamp": _iso(t0 + 250.0),
+                "agent_id": "agt-win-shadow-01",
+                "hostname": "WIN-SHADOW-01",
+                "os": "Windows",
+                "event_type": "windows_process_event",
+                "source_ip": None,
+                "username": "alice",
+                "severity": "low",
+                "detection_type": None,
+                "confidence": None,
+                "evidence": {
+                    "windows_event_id": 1,
+                    "record_id": 99,
+                    "log_name": "Sysmon",
+                    "channel_epoch": 1,
+                    "process_name": "C:\\Windows\\System32\\svchost.exe",
+                    "command_line": "svchost.exe -k netsvcs",
+                },
+            }
+        )
         win_events.append(
             {
                 "event_id": "train-w-fail",
-                "timestamp": _iso(t0 + 1600.0),
+                "timestamp": _iso(t0 + 2400.0),
                 "agent_id": "agt-win-shadow-01",
                 "hostname": "WIN-SHADOW-01",
                 "os": "Windows",
@@ -107,15 +132,27 @@ class TestSOCShadowMLIntegration(unittest.TestCase):
         )
         scenarios = [
             NativeScenarioLabel(
-                scenario_id="sc_baseline_ok",
+                scenario_id=f"sc_baseline_ok_{block}",
                 os_name="windows",
-                start_epoch=t0 - 1.0,
-                end_epoch=t0 + 2000.0,
+                start_epoch=t0 + block * 800.0 - 1.0,
+                end_epoch=t0 + block * 800.0 + 450.0,
                 label_category=LabelCategory.VERIFIED_BENIGN,
                 label_source="controlled_baseline",
                 telemetry_origin="authorized_controlled_test",
             )
+            for block in range(3)
         ]
+        scenarios.append(
+            NativeScenarioLabel(
+                scenario_id="sc_attack",
+                os_name="windows",
+                start_epoch=t0 + 2399.0,
+                end_epoch=t0 + 2401.0,
+                label_category=LabelCategory.VERIFIED_POSITIVE,
+                label_source="controlled_red_team_test",
+                telemetry_origin="authorized_controlled_test",
+            )
+        )
         recs = build_native_dataset("windows", win_events, scenarios)
         pol = QualificationPolicy(min_baseline_rows=10, min_time_span_seconds=900.0, embargo_seconds=300.0)
         res = train_native_isolation_forest(

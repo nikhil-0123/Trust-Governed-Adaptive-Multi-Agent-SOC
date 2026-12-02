@@ -92,6 +92,9 @@ async function request(endpoint, options = {}) {
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Request aborted', 'AbortError');
+    }
     const controller = new AbortController();
     const onExternalAbort = () => controller.abort(externalSignal?.reason);
     if (externalSignal) {
@@ -133,8 +136,10 @@ async function request(endpoint, options = {}) {
 
       return await response.json();
     } catch (err) {
+      if (externalSignal?.aborted) {
+        throw new DOMException('Request aborted', 'AbortError');
+      }
       if (err instanceof ApiError) throw err;
-      if (externalSignal?.aborted) throw err;
       lastError = err;
       if (attempt < maxAttempts) {
         await new Promise((resolve) => setTimeout(resolve, 150));
@@ -170,7 +175,9 @@ export const api = {
 
   // Integrity Conflicts & Epoch Gap Resolution
   async getConflicts(options = {}) {
-    const res = await request('/api/v1/conflicts', options);
+    const { incidentId, ...requestOptions } = options;
+    const query = incidentId ? `?incident_id=${encodeURIComponent(incidentId)}` : '';
+    const res = await request(`/api/v1/conflicts${query}`, requestOptions);
     return res || [];
   },
 
@@ -291,5 +298,3 @@ export const api = {
     return res || [];
   }
 };
-
-

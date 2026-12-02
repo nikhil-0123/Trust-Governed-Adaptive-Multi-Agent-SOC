@@ -55,6 +55,10 @@ export function GovernancePage({
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const ignoreCancellation = (promise) => promise.catch((err) => {
+      if (err?.name === 'AbortError') return null;
+      throw err;
+    });
 
     setIsLoading(true);
     setError(null);
@@ -62,23 +66,23 @@ export function GovernancePage({
     setApprovalMessage(null);
     try {
       const [assRes, decRes, histRes, govRes, confRes] = await Promise.all([
-        api.getIncidentAssessment(incidentId, { signal: controller.signal }).catch(() => null),
-        api.getIncidentDecision(incidentId, { signal: controller.signal }).catch(() => null),
-        api.getIncidentHistory(incidentId, { signal: controller.signal }).catch(() => null),
-        api.getIncidentGovernance(incidentId, { signal: controller.signal }).catch(() => null),
-        api.getConflicts({ signal: controller.signal }).catch(() => []),
+        ignoreCancellation(api.getIncidentAssessment(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getIncidentDecision(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getIncidentHistory(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getIncidentGovernance(incidentId, { signal: controller.signal })),
+        ignoreCancellation(api.getConflicts({ incidentId, signal: controller.signal })),
       ]);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || abortRef.current !== controller) return;
       setAssessment(assRes);
       setDecision(decRes);
       setHistory(histRes);
       setGovernanceStatus(govRes);
       setConflicts(Array.isArray(confRes) ? confRes : (confRes?.conflicts || []));
     } catch (err) {
-      if (err?.name === 'AbortError') return;
+      if (controller.signal.aborted || abortRef.current !== controller || err?.name === 'AbortError') return;
       setError(err.message || 'Failed to fetch governance data.');
     } finally {
-      if (!controller.signal.aborted) setIsLoading(false);
+      if (!controller.signal.aborted && abortRef.current === controller) setIsLoading(false);
     }
   }, []);
 

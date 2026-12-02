@@ -88,6 +88,43 @@ class TestWindowsMainAndPipeline(unittest.TestCase):
         pipeline.collector.current_checkpoint = initial_checkpoint
         return pipeline, logger
 
+    def test_shadow_output_failures_do_not_block_authoritative_processing(self):
+        pipeline, logger = self._init_real_pipeline(initial_checkpoint=500)
+        for record_id in (501, 502, 503):
+            self._write_sim_xml(
+                pipeline.collector,
+                f"{record_id:03d}_record.xml",
+                record_id=record_id,
+            )
+
+        result = DetectionResult(True, "shadow_failure_rule", 0.95, "high", "unit_test")
+        shadow_failures = [
+            OSError(28, "No space left on device"),
+            PermissionError(13, "Permission denied"),
+            IsADirectoryError(21, "Is a directory"),
+        ]
+        with patch.object(pipeline.engine, "process_event", return_value=[result]):
+            with patch.object(pipeline.engine, "drain_shadow_records", return_value=[{"score": 0.9}]):
+                with patch.object(
+                    pipeline.shadow_writer, "write_record", side_effect=shadow_failures
+                ) as shadow_write:
+                    with self.assertLogs(logger, level="WARNING") as log_ctx:
+                        pipeline.process_batch()
+
+        self.assertEqual(shadow_write.call_count, 3)
+        self.assertEqual(pipeline.collector.current_checkpoint, 503)
+        self.assertEqual(pipeline.collector.checkpoint_manager.load_checkpoint(), 503)
+        self.assertEqual(sum("Optional shadow output failed" in line for line in log_ctx.output), 3)
+
+        detection_file = os.path.join(config.detection_output_dir, "detections.jsonl")
+        with open(detection_file, "r", encoding="utf-8") as handle:
+            written_ids = {json.loads(line)["detection_event_id"] for line in handle if line.strip()}
+        pending_ids = {
+            row["detection_event_id"] for row in pipeline.outbox.get_pending_events(limit=20)
+        }
+        self.assertEqual(len(written_ids), 3)
+        self.assertTrue(written_ids.issubset(pending_ids))
+
     def _write_sim_xml(self, collector, filename: str, record_id: int, event_id: int = 4625, hostname: str = "WORKSTATION-01"):
         xml_content = f"""<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
     <System>

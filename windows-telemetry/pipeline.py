@@ -383,7 +383,13 @@ class WindowsDetectionPipeline:
                 results = self.engine.process_event(normalized_event)
                 for shadow_rec in self.engine.drain_shadow_records():
                     # Shadow inference is logged locally only; never enters detections.jsonl or Outbox.
-                    self.shadow_writer.write_record(shadow_rec)
+                    try:
+                        self.shadow_writer.write_record(shadow_rec)
+                    except Exception as e:
+                        self.logger.warning(
+                            f"Optional shadow output failed on {channel_name} record {record_id}; "
+                            f"continuing authoritative processing: {e}"
+                        )
 
                 # 3. Build & Write
                 for result in results:

@@ -6,6 +6,7 @@ Isolation Forest, supervised XGBoost, model registry integrity, and drift gating
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -568,6 +569,48 @@ class TestQualificationAndActualRepoAudit:
 
 
 class TestModelsRegistryIntegrityAndDriftGating:
+    def test_iforest_fails_closed_for_insufficient_scenario_blocks_and_embargo(self, tmp_path):
+        events, scenarios = _generate_supervised_multi_host_stream("windows")
+        records = build_native_dataset("windows", events, scenarios)
+        benign_records = [
+            r
+            for r in records
+            if r.can_predict and r.label_category == LabelCategory.VERIFIED_BENIGN.value
+        ]
+        two_blocks = [
+            r for r in benign_records if r.scenario_id in {"sc_train_benign", "sc_val_benign"}
+        ]
+
+        insufficient = chronological_split_native(two_blocks, embargo_seconds=900.0)
+        assert insufficient["sufficient_3way"] is False
+        assert insufficient["val"] == []
+        assert insufficient["test"] == []
+
+        embargo_conflict = chronological_split_native(
+            benign_records,
+            embargo_seconds=1_000_000_000.0,
+        )
+        assert embargo_conflict["sufficient_3way"] is False
+        assert embargo_conflict["val"] == []
+        assert embargo_conflict["test"] == []
+        assert embargo_conflict["embargo_dropped"]
+
+        policy = QualificationPolicy(
+            min_baseline_rows=1,
+            min_time_span_seconds=1.0,
+            embargo_seconds=900.0,
+        )
+        result = train_native_isolation_forest(
+            two_blocks,
+            tmp_path / "insufficient_iforest",
+            IsolationForestConfig(os_name="windows", n_estimators=5),
+            qualification_policy=policy,
+        )
+        assert result.status == "NOT_QUALIFIED"
+        assert result.model_path is None
+        assert "evaluation_report" not in result.manifest
+        assert any("insufficient_baseline_3way_split" in item for item in result.manifest["deficiencies"])
+
     @pytest.mark.parametrize("os_name", ["windows", "ubuntu"])
     def test_iforest_xgboost_registry_integrity_and_promotion_gates(self, tmp_path, os_name):
         events, scenarios = _generate_supervised_multi_host_stream(os_name)
@@ -599,6 +642,34 @@ class TestModelsRegistryIntegrityAndDriftGating:
         assert if_res.status == "QUALIFIED"
         assert if_res.manifest_path and if_res.manifest_path.is_file()
         assert if_res.manifest["evaluation_report"]["inference_ms_per_row"] >= 0.0
+        benign_records = [
+            r
+            for r in records
+            if r.can_predict and r.label_category == LabelCategory.VERIFIED_BENIGN.value
+        ]
+        benign_split = chronological_split_native(benign_records, embargo_seconds=pol.embargo_seconds)
+        assert benign_split["sufficient_3way"] is True
+        train_ids = {r.source_event_id for r in benign_split["train"]}
+        val_ids = {r.source_event_id for r in benign_split["val"]}
+        test_ids = {r.source_event_id for r in benign_split["test"]}
+        assert train_ids.isdisjoint(val_ids)
+        assert train_ids.isdisjoint(test_ids)
+        assert val_ids.isdisjoint(test_ids)
+        duplicate = replace(
+            benign_split["train"][0],
+            observed_epoch=benign_split["test"][0].observed_epoch,
+            scenario_id=benign_split["test"][0].scenario_id,
+        )
+        duplicate_split = chronological_split_native(
+            [*benign_records, duplicate],
+            embargo_seconds=pol.embargo_seconds,
+        )
+        assert duplicate_split["sufficient_3way"] is False
+        assert "Duplicate source event IDs" in duplicate_split["reason"]
+        evaluation = if_res.manifest["evaluation_report"]
+        assert evaluation["train_distribution"]["count"] == len(benign_split["train"])
+        assert evaluation["val_distribution"]["count"] == len(benign_split["val"])
+        assert evaluation["test_distribution"]["count"] == len(benign_split["test"])
 
         # 2. Supervised XGBoost train + manifest + evaluation metrics
         xgb_dir = tmp_path / f"{os_name}_xgb"
@@ -649,7 +720,7 @@ class TestModelsRegistryIntegrityAndDriftGating:
         with pytest.raises(ArtifactIntegrityError, match="SHA-256 mismatch"):
             reg.load_verified_model(xgb_res.manifest_path, expected_os=os_name, min_execution_mode="shadow")
 
-    def test_synthetic_fixture_model_refuses_promotion_and_hmac_manifest_gate(self, tmp_path, monkeypatch):
+    def test_synthetic_fixture_model_refuses_training_and_hmac_manifest_gate(self, tmp_path, monkeypatch):
         events, scenarios = _generate_supervised_multi_host_stream("windows")
         syn_scenarios = [
             NativeScenarioLabel(
@@ -682,7 +753,7 @@ class TestModelsRegistryIntegrityAndDriftGating:
         assert strict_res.status == "NOT_QUALIFIED"
         assert strict_res.manifest["contains_synthetic_or_simulated"] is True
 
-        # Even when trained experimentally on synthetic fixtures, registry must NEVER promote them to QUALIFIED/APPROVED
+        # Experimental mode must not train on synthetic fixtures.
         pol = QualificationPolicy(
             min_baseline_rows=10,
             min_supervised_positives_per_split=4,
@@ -700,34 +771,11 @@ class TestModelsRegistryIntegrityAndDriftGating:
         )
         assert xgb_res.manifest["contains_synthetic_or_simulated"] is True
         assert xgb_res.status == "NOT_QUALIFIED"
-
-        reg = NativeModelRegistry(tmp_path / "registry")
-        reg.register_model(xgb_res.manifest_path, initial_state=LifecycleState.REVIEW_REQUIRED)
-        with pytest.raises(ArtifactIntegrityError, match="(Cannot promote NOT_QUALIFIED|Refusing to promote synthetic)"):
-            reg.promote_model(
-                xgb_res.manifest["model_id"],
-                "1.0.0",
-                LifecycleState.QUALIFIED,
-                approved_by="reviewer",
-                reason="attempted fixture promotion",
-                evidence_ref="ref",
-            )
-        # Even if an index entry were manually altered to say QUALIFIED, contains_synthetic_or_simulated blocks promotion!
-        idx = json.loads(reg.index_path.read_text(encoding="utf-8"))
-        for rec in idx["models"].values():
-            rec["validation_status"] = "QUALIFIED"
-        reg.index_path.write_text(json.dumps(idx), encoding="utf-8")
-        with pytest.raises(ArtifactIntegrityError, match="Refusing to promote synthetic"):
-            reg.promote_model(
-                xgb_res.manifest["model_id"],
-                "1.0.0",
-                LifecycleState.QUALIFIED,
-                approved_by="reviewer",
-                reason="bypass attempt",
-                evidence_ref="ref",
-            )
+        assert xgb_res.model_path is None
+        assert "evaluation_report" not in xgb_res.manifest
 
         # HMAC manifest integrity enforcement when SOC_ML_REGISTRY_HMAC_KEY is active
+        reg = NativeModelRegistry(tmp_path / "registry")
         real_ev, real_sc = _generate_supervised_multi_host_stream("windows")
         real_recs = build_native_dataset("windows", real_ev, real_sc)
         hmac_res = train_native_xgboost(
