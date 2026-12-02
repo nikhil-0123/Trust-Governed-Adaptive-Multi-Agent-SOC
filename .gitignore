@@ -59,6 +59,7 @@ docs/*
 /SOC/backend/tests/test_demo_security_hardening.py
 !/SOC/backend/tests/test_demo_security_hardening.py
 test_*.js
+!/SOC/dashboard/test_client_contract.js
 
 # Testing & Coverage artifacts
 .pytest_cache/
