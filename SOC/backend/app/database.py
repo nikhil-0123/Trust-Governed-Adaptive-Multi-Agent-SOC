@@ -1,14 +1,30 @@
 import sqlite3
 import os
 import contextlib
+from typing import Optional
 
 DB_PATH = os.getenv("SOC_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "soc_central.db"))
 
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
+def open_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
+    """Open a SQLite connection with concurrency/safety PRAGMAs inside leak-safe setup."""
+    target = db_path or DB_PATH
+    conn = sqlite3.connect(target, timeout=10.0, check_same_thread=False)
     try:
-        # Enforce foreign keys
+        conn.execute("PRAGMA busy_timeout = 10000")
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.row_factory = sqlite3.Row
+        return conn
+    except Exception:
+        conn.close()
+        raise
+
+
+def init_db():
+    conn = open_connection(DB_PATH)
+    try:
+        # Enable WAL journal mode for concurrent reader/worker throughput
+        conn.execute("PRAGMA journal_mode = WAL")
         
         # Existing table from Step 6
         conn.execute('''
@@ -475,9 +491,7 @@ def init_db():
 
 @contextlib.contextmanager
 def get_db_connection():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.row_factory = sqlite3.Row
+    conn = open_connection(DB_PATH)
     try:
         yield conn
     finally:

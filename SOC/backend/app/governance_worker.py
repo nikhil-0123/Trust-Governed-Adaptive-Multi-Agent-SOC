@@ -19,9 +19,14 @@ class GovernanceWorker(threading.Thread):
         self.config_path = config_path or "app/governance_config.json"
         self.is_valid = False
         try:
-            base_dir = os.path.dirname(__file__)
-            full_path = os.path.join(base_dir, "governance_config.json") if not os.path.isabs(self.config_path) else self.config_path
-            with open(full_path, "r") as f:
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            if config_path is None:
+                full_path = os.path.join(base_dir, "governance_config.json")
+            elif os.path.isabs(config_path) or os.path.exists(config_path):
+                full_path = os.path.abspath(config_path)
+            else:
+                full_path = os.path.join(base_dir, config_path)
+            with open(full_path, "r", encoding="utf-8") as f:
                 self.config = json.load(f)
             self._validate_config()
             self.is_valid = True
@@ -34,10 +39,14 @@ class GovernanceWorker(threading.Thread):
             ws = self.config.get("worker_settings", {})
             self.poll_interval = ws.get("poll_interval_seconds", 5)
             self.stale_timeout = ws.get("stale_processing_seconds", 3600)
+            self.batch_size = max(1, int(ws.get("batch_size", 100)))
+            self.max_retries = max(1, int(ws.get("max_retries", 3)))
         else:
             self.engine = None
             self.poll_interval = 5
             self.stale_timeout = 3600
+            self.batch_size = 100
+            self.max_retries = 3
 
     def _validate_config(self):
         req_keys = [
@@ -90,25 +99,31 @@ class GovernanceWorker(threading.Thread):
             
         with get_db_connection() as conn:
             # 1. Discover work - We need incidents that have a completed analysis but no governance_state yet
-            # OR governance_state is PENDING/FAILED or stale PROCESSING.
+            # OR governance_state is PENDING/FAILED (below max_retries) or stale PROCESSING (or pointer moved).
             now_iso = datetime.now(timezone.utc).isoformat()
-            stale_threshold = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - self.stale_timeout, timezone.utc).isoformat()
+            stale_window = f"-{int(self.stale_timeout)} seconds"
             
             # Find eligible incidents by looking at the incidents table latest pointers.
             cursor = conn.execute("""
                 SELECT i.incident_id, i.latest_assessment_id, i.latest_analysis_id, 
                        gs.status, gs.updated_at
                 FROM incidents i
-                LEFT JOIN governance_state gs ON i.incident_id = gs.incident_id 
-                    AND i.latest_assessment_id = gs.assessment_id 
-                    AND i.latest_analysis_id = gs.analysis_id
+                LEFT JOIN governance_state gs ON i.incident_id = gs.incident_id
                 WHERE i.latest_analysis_id IS NOT NULL
                   AND (
                       gs.status IS NULL 
-                      OR gs.status IN ('PENDING', 'FAILED') 
-                      OR (gs.status = 'PROCESSING' AND gs.updated_at < ?)
+                      OR gs.analysis_id != i.latest_analysis_id
+                      OR (
+                          (
+                              gs.status IN ('PENDING', 'FAILED')
+                              OR (gs.status = 'PROCESSING' AND datetime(gs.updated_at) < datetime('now', ?))
+                          )
+                          AND gs.attempts < ?
+                      )
                   )
-            """, (stale_threshold,))
+                ORDER BY i.updated_at ASC
+                LIMIT ?
+            """, (stale_window, self.max_retries, self.batch_size))
             
             rows = cursor.fetchall()
             for row in rows:
@@ -129,12 +144,20 @@ class GovernanceWorker(threading.Thread):
                             assessment_id = excluded.assessment_id,
                             analysis_id = excluded.analysis_id,
                             status = 'PROCESSING',
-                            attempts = attempts + 1,
+                            attempts = CASE
+                                WHEN governance_state.analysis_id != excluded.analysis_id THEN 1
+                                ELSE governance_state.attempts + 1
+                            END,
                             updated_at = ?
-                        WHERE status IN ('PENDING', 'FAILED') 
-                           OR (status = 'PROCESSING' AND updated_at < ?)
-                           OR analysis_id != excluded.analysis_id -- allow replacing if analysis pointer moved
-                    """, (incident_id, assessment_id, analysis_id, now_iso, now_iso, stale_threshold))
+                        WHERE analysis_id != excluded.analysis_id
+                           OR (
+                               (
+                                   status IN ('PENDING', 'FAILED')
+                                   OR (status = 'PROCESSING' AND datetime(updated_at) < datetime('now', ?))
+                               )
+                               AND attempts < ?
+                           )
+                    """, (incident_id, assessment_id, analysis_id, now_iso, now_iso, stale_window, self.max_retries))
                     
                     if claim_cursor.rowcount == 0:
                         conn.rollback()
@@ -163,8 +186,9 @@ class GovernanceWorker(threading.Thread):
                 WHERE incident_id = ?
             """, (error_msg, now_iso, incident_id))
             conn.commit()
-        except Exception:
+        except Exception as err:
             conn.rollback()
+            logger.error(f"Failed to record failure state for governance {incident_id}: {err}")
 
     def _process_incident(self, conn, incident_id: str, assessment_id: str, analysis_id: str):
         # Retrieve dependencies
@@ -253,20 +277,27 @@ class GovernanceWorker(threading.Thread):
             
             if current_pointers["latest_assessment_id"] == assessment_id and current_pointers["latest_analysis_id"] == analysis_id:
                 # Still current, update state
-                conn.execute("""
-                    UPDATE governance_state 
-                    SET status = 'DECIDED', decision_id = ?, approval_status = ?, updated_at = ?
-                    WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ?
-                """, (decision_id, approval_status, now_iso, incident_id, assessment_id, analysis_id))
-
-                # If AUTO_APPROVE, automatically dispatch mitigation commands to endpoints
+                dispatch_error = None
                 if decision_obj.decision == "AUTO_APPROVE":
                     try:
                         from app.response_bridge import dispatch_governed_response
                         recs = analysis_dict.get("recommendations", [])
-                        dispatch_governed_response(conn, incident_id, recs, approved_by="AUTONOMOUS_GOVERNANCE")
+                        dispatch_governed_response(
+                            conn,
+                            incident_id,
+                            recs,
+                            approved_by="AUTONOMOUS_GOVERNANCE",
+                            commit=False,
+                        )
                     except Exception as bridge_err:
+                        dispatch_error = f"DISPATCH_ERROR: {bridge_err}"
                         logger.error(f"Failed to auto-dispatch governed response for {incident_id}: {bridge_err}")
+
+                conn.execute("""
+                    UPDATE governance_state
+                    SET status = 'DECIDED', decision_id = ?, approval_status = ?, last_error = ?, updated_at = ?
+                    WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ?
+                """, (decision_id, approval_status, dispatch_error, now_iso, incident_id, assessment_id, analysis_id))
             
             conn.commit()
         except sqlite3.IntegrityError:

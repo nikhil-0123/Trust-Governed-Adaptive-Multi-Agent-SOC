@@ -1,14 +1,19 @@
 import asyncio
+from contextlib import asynccontextmanager
+import hmac
+import json
+import logging
 from fastapi import FastAPI, Depends, HTTPException, Header, status, Request, Query
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, validator
+from pydantic import BaseModel, Field, ConfigDict, field_validator
 from typing import Dict, Any, Optional, List, Tuple
 import sqlite3
 import os
 import uuid
 from datetime import datetime, timezone
 
+from app.canonical import parse_raw_json, DuplicateKeyError, TGAMCanonicalizationError
 from app.epoch_governance import (
     ingest_event_transactional,
     process_channel_transition,
@@ -17,7 +22,19 @@ from app.epoch_governance import (
     get_conflicts_query
 )
 
-app = FastAPI(title="TGAM-SOC Central Ingestion")
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    startup_event()
+    try:
+        yield
+    finally:
+        shutdown_event()
+
+
+app = FastAPI(title="TGAM-SOC Central Ingestion", lifespan=lifespan)
 
 DEFAULT_DEMO_CORS_ORIGINS = (
     "http://127.0.0.1:5173",
@@ -51,6 +68,56 @@ def is_demonstration_mode() -> bool:
     return raw_mode.strip().upper() == "DEMONSTRATION"
 
 
+def _tokens_equal(a: Optional[str], b: Optional[str]) -> bool:
+    """Constant-time credential string comparison."""
+    if not isinstance(a, str) or not isinstance(b, str) or not a or not b:
+        return False
+    return hmac.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
+
+def _parse_agent_tokens_map(strict_non_empty: bool = False) -> Dict[str, str]:
+    """
+    Parse and validate SOC_AGENT_API_TOKENS JSON mapping (agent_id -> token).
+    Raises ValueError on malformed JSON, empty entries, or duplicate token values
+    mapped to different agent IDs so callers always fail closed.
+    """
+    raw = os.getenv("SOC_AGENT_API_TOKENS")
+    if not raw or not raw.strip():
+        if strict_non_empty:
+            raise ValueError("Per-agent credential mapping (SOC_AGENT_API_TOKENS) is not configured")
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except Exception as exc:
+        raise ValueError("SOC_AGENT_API_TOKENS is not valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("SOC_AGENT_API_TOKENS must be a JSON object mapping agent_id to token")
+    if strict_non_empty and not parsed:
+        raise ValueError("SOC_AGENT_API_TOKENS must be a non-empty JSON object")
+
+    cleaned: Dict[str, str] = {}
+    seen_tokens: Dict[str, str] = {}
+    for aid, atok in parsed.items():
+        clean_aid = str(aid or "").strip() if isinstance(aid, str) else ""
+        clean_tok = atok.strip() if isinstance(atok, str) else ""
+        if not clean_aid or not clean_tok:
+            raise ValueError("Each entry in SOC_AGENT_API_TOKENS must map non-empty agent_id to non-empty token")
+        if clean_tok in seen_tokens and seen_tokens[clean_tok] != clean_aid:
+            raise ValueError("SOC_AGENT_API_TOKENS maps the same token to multiple agent identities")
+        seen_tokens[clean_tok] = clean_aid
+        cleaned[clean_aid] = clean_tok
+    return cleaned
+
+
+def _find_agent_for_token(token: str, tokens_map: Dict[str, str]) -> Optional[str]:
+    """Return matching agent_id for token using constant-time comparisons across all entries."""
+    matched: Optional[str] = None
+    for aid, atok in tokens_map.items():
+        if _tokens_equal(token, atok):
+            matched = aid
+    return matched
+
+
 def validate_demonstration_security_config() -> Dict[str, Any]:
     """
     Validate non-default credentials, scoped per-agent tokens, and isolated DB state
@@ -67,24 +134,12 @@ def validate_demonstration_security_config() -> Dict[str, Any]:
         raise ValueError(
             "DEMONSTRATION mode requires a non-default SOC_ADMIN_API_TOKEN"
         )
-    if admin_tok == api_tok:
+    if _tokens_equal(admin_tok, api_tok):
         raise ValueError("DEMONSTRATION mode requires distinct SOC_ADMIN_API_TOKEN and SOC_API_TOKEN")
 
-    agent_tokens_raw = (os.getenv("SOC_AGENT_API_TOKENS") or "").strip()
-    if not agent_tokens_raw:
-        raise ValueError("DEMONSTRATION mode requires SOC_AGENT_API_TOKENS mapping per-agent credentials")
-    try:
-        agent_map = json.loads(agent_tokens_raw)
-    except Exception as exc:
-        raise ValueError(f"SOC_AGENT_API_TOKENS must be valid JSON: {exc}") from exc
-    if not isinstance(agent_map, dict) or not agent_map:
-        raise ValueError("SOC_AGENT_API_TOKENS must be a non-empty JSON object mapping agent_id to token")
-    for aid, atok in agent_map.items():
-        clean_aid = str(aid or "").strip()
-        clean_tok = str(atok or "").strip() if isinstance(atok, str) else ""
-        if not clean_aid or not clean_tok:
-            raise ValueError("Each entry in SOC_AGENT_API_TOKENS must map non-empty agent_id to non-empty token")
-        if clean_tok in KNOWN_DEV_DEFAULT_TOKENS or clean_tok in (api_tok, admin_tok):
+    agent_map = _parse_agent_tokens_map(strict_non_empty=True)
+    for clean_aid, clean_tok in agent_map.items():
+        if clean_tok in KNOWN_DEV_DEFAULT_TOKENS or _tokens_equal(clean_tok, api_tok) or _tokens_equal(clean_tok, admin_tok):
             raise ValueError(
                 f"Agent credential for '{clean_aid}' must be distinct from SOC_API_TOKEN, SOC_ADMIN_API_TOKEN, and dev defaults"
             )
@@ -101,7 +156,7 @@ def validate_demonstration_security_config() -> Dict[str, Any]:
     return {
         "api_token": api_tok,
         "admin_token": admin_tok,
-        "agent_tokens": {str(k).strip(): v.strip() for k, v in agent_map.items()},
+        "agent_tokens": agent_map,
         "soc_db_path": db_override,
     }
 
@@ -121,7 +176,8 @@ from app.models import (
     DetectionEvent, Incident, IncidentEntity, ThreatContext,
     Assessment, Analysis, GovernanceDecision, ProvenanceHistory, AnalystOverrideRequest,
     EndpointHeartbeat, EndpointCommandCreate, EndpointCommand, EndpointCommandResult, EndpointInfo,
-    GovernanceApprovalRequest, GovernanceRejectionRequest, IncidentGovernanceStatus
+    GovernanceApprovalRequest, GovernanceRejectionRequest, IncidentGovernanceStatus,
+    GovernancePolicyResponse
 )
 from app import database
 from app.worker import FusionWorker
@@ -138,7 +194,6 @@ reasoning_worker = None
 governance_worker = None
 shadow_ml_worker = None
 
-@app.on_event("startup")
 def startup_event():
     if is_demonstration_mode():
         validate_demonstration_security_config()
@@ -159,7 +214,6 @@ def startup_event():
     shadow_ml_worker = ShadowMLWorker()
     shadow_ml_worker.start()
 
-@app.on_event("shutdown")
 def shutdown_event():
     global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker
     if fusion_worker:
@@ -182,9 +236,7 @@ def shutdown_event():
         shadow_ml_worker.join(timeout=5.0)
 
 def get_db():
-    conn = sqlite3.connect(database.DB_PATH, check_same_thread=False)
-    conn.execute("PRAGMA foreign_keys = ON")
-    conn.row_factory = sqlite3.Row
+    conn = database.open_connection()
     try:
         yield conn
     finally:
@@ -228,9 +280,10 @@ def _resolve_endpoint_token() -> str:
             cfg = validate_demonstration_security_config()
             return cfg["api_token"]
         except ValueError as exc:
+            logger.error("Invalid DEMONSTRATION security configuration: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(exc),
+                detail="Demonstration security configuration is invalid",
             ) from exc
     endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
     if not endpoint_token or not endpoint_token.strip():
@@ -241,30 +294,96 @@ def _resolve_endpoint_token() -> str:
     return endpoint_token.strip()
 
 
+def _load_agent_tokens_or_fail() -> Dict[str, str]:
+    try:
+        return _parse_agent_tokens_map(strict_non_empty=False)
+    except ValueError as exc:
+        logger.error("Malformed SOC_AGENT_API_TOKENS configuration: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Per-agent credential mapping (SOC_AGENT_API_TOKENS) is invalid or unavailable",
+        ) from exc
+
+
 def verify_token(authorization: Optional[str] = Header(None)) -> str:
     """
     Endpoint authentication dependency.
-    Requires a configured, non-empty SOC_API_TOKEN (and non-default isolated config in DEMONSTRATION mode).
-    Validates Authorization Bearer token against endpoint credentials.
-    Does NOT require administrator credentials to be configured outside DEMONSTRATION mode.
-    Fails closed for missing, default-demo, or invalid endpoint credentials.
+    Accepts configured SOC_API_TOKEN or a valid per-agent token from SOC_AGENT_API_TOKENS.
+    Fails closed for missing, default-demo, malformed, or invalid credentials.
     """
     endpoint_token = _resolve_endpoint_token()
+    tokens_map = _load_agent_tokens_or_fail()
     token = extract_bearer_token(authorization)
-    if token == endpoint_token:
+    if _tokens_equal(token, endpoint_token):
+        return token
+    if _find_agent_for_token(token, tokens_map) is not None:
         return token
 
-    # Also accept valid per-agent tokens for general endpoint operations
-    agent_tokens_env = os.getenv("SOC_AGENT_API_TOKENS")
-    if agent_tokens_env:
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Unauthorized"
+    )
+
+
+def verify_endpoint_identity(authorization: Optional[str] = Header(None)) -> Tuple[Optional[str], str]:
+    """
+    Endpoint telemetry authentication dependency.
+    Returns (authenticated_agent_id, token) when authenticated via SOC_AGENT_API_TOKENS,
+    or (None, token) when authenticated via shared SOC_API_TOKEN (legacy/dev workflow).
+    """
+    endpoint_token = _resolve_endpoint_token()
+    tokens_map = _load_agent_tokens_or_fail()
+    token = extract_bearer_token(authorization)
+
+    matched_agent = _find_agent_for_token(token, tokens_map)
+    if matched_agent is not None and not _tokens_equal(token, endpoint_token):
+        return matched_agent, token
+
+    if _tokens_equal(token, endpoint_token):
+        return None, token
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Unauthorized"
+    )
+
+
+def verify_operator_or_admin_token(authorization: Optional[str] = Header(None)) -> str:
+    """
+    Operator/Administrator authentication dependency for console-only routes.
+    Accepts configured operator (SOC_API_TOKEN) or admin (SOC_ADMIN_API_TOKEN / SOC_ADMIN_TOKEN) credentials.
+    Explicitly rejects per-agent endpoint credentials (SOC_AGENT_API_TOKENS) with HTTP 403.
+    Fails closed with HTTP 401/503 for missing, malformed, or unrecognized credentials.
+    """
+    endpoint_token = _resolve_endpoint_token()
+    tokens_map = _load_agent_tokens_or_fail()
+    token = extract_bearer_token(authorization)
+
+    # Reject endpoint-agent credentials before granting operator/admin access
+    if _find_agent_for_token(token, tokens_map) is not None and not _tokens_equal(token, endpoint_token):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Endpoint agent credentials cannot access operator or governance routes"
+        )
+
+    if _tokens_equal(token, endpoint_token):
+        return "SOC_OPERATOR"
+
+    if is_demonstration_mode():
         try:
-            tokens_map = json.loads(agent_tokens_env)
-            if isinstance(tokens_map, dict):
-                for aid, atok in tokens_map.items():
-                    if isinstance(atok, str) and atok.strip() == token:
-                        return token
-        except Exception:
-            pass
+            cfg = validate_demonstration_security_config()
+            admin_token = cfg["admin_token"]
+        except ValueError as exc:
+            logger.error("Invalid DEMONSTRATION security configuration: %s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Demonstration security configuration is invalid",
+            ) from exc
+    else:
+        admin_token = (os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN") or "").strip()
+
+    if admin_token and _tokens_equal(token, admin_token) and _find_agent_for_token(token, tokens_map) is None:
+        return "SOC_ADMIN"
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -284,45 +403,32 @@ def derive_authenticated_agent(authorization: Optional[str]) -> Tuple[str, str]:
         try:
             validate_demonstration_security_config()
         except ValueError as exc:
+            logger.error("Invalid DEMONSTRATION security configuration: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(exc),
+                detail="Demonstration security configuration is invalid",
             ) from exc
 
     token = extract_bearer_token(authorization)
 
     # Check server-side per-agent credential registry (SOC_AGENT_API_TOKENS)
-    agent_tokens_env = os.getenv("SOC_AGENT_API_TOKENS")
-    if not agent_tokens_env or not agent_tokens_env.strip():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Per-agent credential mapping (SOC_AGENT_API_TOKENS) is not configured; endpoint transitions unavailable"
-        )
-
     try:
-        tokens_map = json.loads(agent_tokens_env)
-        if not isinstance(tokens_map, dict):
-            raise ValueError("SOC_AGENT_API_TOKENS must be a JSON object mapping agent_id to token")
-    except Exception as e:
+        tokens_map = _parse_agent_tokens_map(strict_non_empty=True)
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Per-agent credential mapping (SOC_AGENT_API_TOKENS) is malformed: {e}"
-        )
+            detail=str(exc) if "not configured" in str(exc) else "Per-agent credential mapping (SOC_AGENT_API_TOKENS) is malformed"
+        ) from exc
 
     # Reject generic shared endpoint token from proving specific agent identity
-    endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
-    if endpoint_token and token == endpoint_token.strip():
+    endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123").strip()
+    if endpoint_token and _tokens_equal(token, endpoint_token):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Shared endpoint token cannot be treated as proof of agent identity; per-agent credentials required"
         )
 
-    matched_agent = None
-    for aid, atok in tokens_map.items():
-        if isinstance(atok, str) and atok.strip() == token:
-            matched_agent = aid
-            break
-
+    matched_agent = _find_agent_for_token(token, tokens_map)
     if not matched_agent:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -343,26 +449,29 @@ def verify_admin_token(authorization: Optional[str] = Header(None)) -> str:
             cfg = validate_demonstration_security_config()
             admin_token = cfg["admin_token"]
             endpoint_token = cfg["api_token"]
+            tokens_map = cfg["agent_tokens"]
         except ValueError as exc:
+            logger.error("Invalid DEMONSTRATION security configuration: %s", exc)
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=str(exc),
+                detail="Demonstration security configuration is invalid",
             ) from exc
     else:
-        admin_token = os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN")
-        endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123")
+        admin_token = (os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN") or "").strip()
+        endpoint_token = os.getenv("SOC_API_TOKEN", "dev-token-123").strip()
+        tokens_map = _load_agent_tokens_or_fail()
 
-    if not admin_token or not admin_token.strip():
+    if not admin_token:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Administrative credentials not configured; failing closed"
         )
-    if not endpoint_token or not endpoint_token.strip():
+    if not endpoint_token:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Endpoint credentials not configured; failing closed"
         )
-    if admin_token.strip() == endpoint_token.strip():
+    if _tokens_equal(admin_token, endpoint_token):
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Administrative credentials cannot be identical to endpoint credentials; failing closed"
@@ -371,27 +480,19 @@ def verify_admin_token(authorization: Optional[str] = Header(None)) -> str:
     token = extract_bearer_token(authorization)
 
     # Reject endpoint credentials (shared or per-agent) from performing administrative operations
-    if token == endpoint_token.strip():
+    if _tokens_equal(token, endpoint_token):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Endpoint credentials cannot perform administrative operations"
         )
 
-    agent_tokens_env = os.getenv("SOC_AGENT_API_TOKENS")
-    if agent_tokens_env:
-        try:
-            tokens_map = json.loads(agent_tokens_env)
-        except Exception:
-            tokens_map = {}
-        if isinstance(tokens_map, dict):
-            for aid, atok in tokens_map.items():
-                if isinstance(atok, str) and atok.strip() == token:
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Endpoint credentials cannot perform administrative operations"
-                    )
+    if _find_agent_for_token(token, tokens_map) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Endpoint credentials cannot perform administrative operations"
+        )
 
-    if token != admin_token.strip():
+    if not _tokens_equal(token, admin_token):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid administrator credentials"
@@ -418,13 +519,20 @@ async def _extract_body_bytes(request: Any) -> bytes:
     return b""
 
 @app.post("/api/v1/detection-events", status_code=status.HTTP_201_CREATED)
-async def ingest_event(request: Request, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+async def ingest_event(
+    request: Request,
+    auth_ctx: Tuple[Optional[str], str] = Depends(verify_endpoint_identity),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    auth_agent_id = auth_ctx[0] if isinstance(auth_ctx, tuple) else None
     try:
         raw_bytes = await _extract_body_bytes(request)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read request body: {e}")
+    except Exception:
+        raise HTTPException(status_code=400, detail="Failed to read request body")
 
-    status_code, resp_data = ingest_event_transactional(db, raw_bytes)
+    status_code, resp_data = await asyncio.to_thread(
+        ingest_event_transactional, db, raw_bytes, expected_agent_id=auth_agent_id
+    )
     return JSONResponse(status_code=status_code, content=resp_data)
 
 SUPPORTED_TRANSITION_TYPES = {
@@ -452,20 +560,21 @@ class ChannelTransitionRequest(BaseModel):
     status: Optional[str] = None
     payload: Optional[Any] = None
 
-    class Config:
-        extra = "allow"
+    model_config = ConfigDict(extra="allow")
 
-    @validator("transition_id", "agent_id", "source_channel")
+    @field_validator("transition_id", "agent_id", "source_channel")
+    @classmethod
     def validate_non_empty_strings(cls, v):
         if not isinstance(v, str) or not v.strip():
             raise ValueError("Field must be a non-empty string")
         return v.strip()
 
-    @validator("transition_type")
+    @field_validator("transition_type")
+    @classmethod
     def validate_transition_type(cls, v):
         if not isinstance(v, str) or not v.strip():
             raise ValueError("'transition_type' must be a non-empty string")
-        val_upper = v.strip()
+        val_upper = v.strip().upper()
         if val_upper not in SUPPORTED_TRANSITION_TYPES:
             raise ValueError(f"Unsupported transition_type '{v}'. Allowed types: {sorted(SUPPORTED_TRANSITION_TYPES)}")
         return val_upper
@@ -477,17 +586,20 @@ async def receive_channel_transition(
     authorization: Optional[str] = Header(None),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    transition_dict = transition.dict()
+    transition_dict = transition.model_dump()
     try:
         raw_bytes = await _extract_body_bytes(request)
         if raw_bytes:
-            extra_dict = json.loads(raw_bytes.decode("utf-8"))
-            if isinstance(extra_dict, dict):
-                for k, v in extra_dict.items():
-                    if k not in transition_dict or transition_dict[k] is None:
-                        transition_dict[k] = v
-    except Exception:
-        pass
+            extra_dict = parse_raw_json(raw_bytes)
+            if not isinstance(extra_dict, dict):
+                return JSONResponse(status_code=400, content={"detail": "JSON body must be an object"})
+            for k, v in extra_dict.items():
+                if k not in transition_dict or transition_dict[k] is None:
+                    transition_dict[k] = v
+    except DuplicateKeyError as e:
+        return JSONResponse(status_code=400, content={"detail": f"Duplicate key rejected: {e}"})
+    except (TGAMCanonicalizationError, json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
 
     ttype = transition.transition_type
     from app.response_bridge import AUTHORIZED_RECOVERY_TRANSITION_TYPES
@@ -499,8 +611,8 @@ async def receive_channel_transition(
         except HTTPException as he:
             return JSONResponse(status_code=he.status_code, content={"detail": he.detail})
         # Server derives authenticated actor; caller-supplied actor/status cannot establish authorization
-        status_code, resp_data = process_channel_transition(
-            db, transition_dict, authenticated_actor=admin_principal
+        status_code, resp_data = await asyncio.to_thread(
+            process_channel_transition, db, transition_dict, authenticated_actor=admin_principal
         )
     else:
         # Normal sequential advancement by endpoint agents
@@ -518,8 +630,8 @@ async def receive_channel_transition(
                 content={"detail": f"Authenticated endpoint identity '{auth_agent}' does not match transition agent '{claimed_agent_id}'"}
             )
 
-        status_code, resp_data = process_channel_transition(
-            db, transition_dict, authenticated_actor=auth_agent
+        status_code, resp_data = await asyncio.to_thread(
+            process_channel_transition, db, transition_dict, authenticated_actor=auth_agent
         )
 
     return JSONResponse(status_code=status_code, content=resp_data)
@@ -536,17 +648,28 @@ async def allocate_epoch_endpoint(
         try:
             cfg = validate_demonstration_security_config()
             admin_token = cfg["admin_token"]
+            endpoint_token = cfg["api_token"]
+            tokens_map = cfg["agent_tokens"]
         except ValueError as exc:
-            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": str(exc)})
+            logger.error("Invalid DEMONSTRATION security configuration: %s", exc)
+            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={"detail": "Demonstration security configuration is invalid"})
     else:
-        admin_token = os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN")
+        admin_token = (os.getenv("SOC_ADMIN_API_TOKEN") or os.getenv("SOC_ADMIN_TOKEN") or "").strip()
+        endpoint_token = _resolve_endpoint_token()
+        tokens_map = _load_agent_tokens_or_fail()
+
     is_admin = False
-    try:
-        tok = extract_bearer_token(authorization)
-        if admin_token and tok == admin_token.strip():
-            is_admin = True
-    except Exception:
-        pass
+    if (
+        admin_token
+        and not _tokens_equal(admin_token, endpoint_token)
+        and _find_agent_for_token(admin_token, tokens_map) is None
+    ):
+        try:
+            tok = extract_bearer_token(authorization)
+            if _tokens_equal(tok, admin_token):
+                is_admin = True
+        except HTTPException:
+            pass
 
     if not is_admin:
         try:
@@ -562,13 +685,17 @@ async def allocate_epoch_endpoint(
 
     raw_bytes = await _extract_body_bytes(request)
     try:
-        body = json.loads(raw_bytes.decode("utf-8"))
-    except Exception as e:
-        return JSONResponse(status_code=400, content={"detail": f"Invalid JSON: {e}"})
+        body = parse_raw_json(raw_bytes)
+    except DuplicateKeyError as e:
+        return JSONResponse(status_code=400, content={"detail": f"Duplicate key rejected: {e}"})
+    except (TGAMCanonicalizationError, json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"detail": "JSON body must be an object"})
 
     req_id = body.get("recovery_request_id")
     reason = body.get("recovery_reason")
-    status_code, resp_data = allocate_recovery_epoch(db, req_id, agent_id, channel, reason)
+    status_code, resp_data = await asyncio.to_thread(allocate_recovery_epoch, db, req_id, agent_id, channel, reason)
     return JSONResponse(status_code=status_code, content=resp_data)
 
 @app.post("/api/v1/agents/{agent_id}/channels/{channel}/resolve_gap")
@@ -581,15 +708,21 @@ async def resolve_gap_endpoint(
 ):
     raw_bytes = await _extract_body_bytes(request)
     try:
-        body = json.loads(raw_bytes.decode("utf-8"))
-    except Exception as e:
-        return JSONResponse(status_code=400, content={"detail": f"Invalid JSON: {e}"})
+        body = parse_raw_json(raw_bytes)
+    except DuplicateKeyError as e:
+        return JSONResponse(status_code=400, content={"detail": f"Duplicate key rejected: {e}"})
+    except (TGAMCanonicalizationError, json.JSONDecodeError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content={"detail": "JSON body must be an object"})
 
     target_epoch = body.get("target_epoch")
-    reason = body.get("resolution_reason", "Administrative gap override")
+    raw_reason = body.get("resolution_reason")
+    reason = "Administrative gap override" if raw_reason is None else raw_reason
     rec_req_id = body.get("recovery_request_id")
     # Derived from server authentication context (admin_principal), NEVER from caller JSON!
-    status_code, resp_data = resolve_epoch_gap(
+    status_code, resp_data = await asyncio.to_thread(
+        resolve_epoch_gap,
         db, agent_id, channel, target_epoch, reason,
         authorized_by=admin_principal,
         recovery_request_id=rec_req_id
@@ -599,7 +732,7 @@ async def resolve_gap_endpoint(
 @app.get("/api/v1/conflicts")
 def get_all_conflicts_endpoint(
     incident_id: Optional[str] = Query(None, min_length=1),
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     return get_conflicts_query(db, incident_id=incident_id)
@@ -607,15 +740,13 @@ def get_all_conflicts_endpoint(
 @app.get("/api/v1/conflicts/{event_id}")
 def get_event_conflicts_endpoint(
     event_id: str,
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     return get_conflicts_query(db, event_id=event_id)
 
-import json
-
 @app.get("/api/v1/incidents", response_model=List[Incident])
-def get_incidents(token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incidents(token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("""
         SELECT i.*, 
                gs.approval_status,
@@ -625,19 +756,45 @@ def get_incidents(token: str = Depends(verify_token), db: sqlite3.Connection = D
         LEFT JOIN governance_decisions gd ON gs.decision_id = gd.decision_id
         ORDER BY i.updated_at DESC LIMIT 100
     """)
-    incidents = []
     rows = cursor.fetchall()
+    if not rows:
+        return []
+
+    inc_ids = {row["incident_id"] for row in rows}
+    cmd_types_by_incident: Dict[str, List[str]] = {inc_id: [] for inc_id in inc_ids}
+    cmd_rows = db.execute(
+        "SELECT command_type, parameters FROM endpoint_commands WHERE parameters IS NOT NULL"
+    ).fetchall()
+    for c in cmd_rows:
+        raw_params = c["parameters"]
+        matched_inc = None
+        if isinstance(raw_params, str):
+            try:
+                parsed_params = json.loads(raw_params)
+                if isinstance(parsed_params, dict):
+                    cand = parsed_params.get("incident_id")
+                    if cand in cmd_types_by_incident:
+                        matched_inc = cand
+            except Exception:
+                for inc_id in inc_ids:
+                    if f'"{inc_id}"' in raw_params:
+                        matched_inc = inc_id
+                        break
+        if matched_inc is not None:
+            cmd_types_by_incident[matched_inc].append(c["command_type"].upper())
+
+    incidents = []
     for row in rows:
         d = dict(row)
         inc_id = d["incident_id"]
-        cmds = db.execute("SELECT command_type FROM endpoint_commands WHERE parameters LIKE ?", (f'%"{inc_id}"%',)).fetchall()
-        d["mitigation_dispatched_count"] = len(cmds)
-        d["dispatched_command_types"] = [c["command_type"].upper() for c in cmds]
+        matched_cmds = cmd_types_by_incident.get(inc_id, [])
+        d["mitigation_dispatched_count"] = len(matched_cmds)
+        d["dispatched_command_types"] = matched_cmds
         incidents.append(Incident(**d))
     return incidents
 
 @app.get("/api/v1/incidents/{incident_id}", response_model=Incident)
-def get_incident(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("""
         SELECT i.*, 
                gs.approval_status,
@@ -657,7 +814,7 @@ def get_incident(incident_id: str, token: str = Depends(verify_token), db: sqlit
     return Incident(**d)
 
 @app.get("/api/v1/incidents/{incident_id}/evidence", response_model=List[DetectionEvent])
-def get_incident_evidence(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_evidence(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("""
         SELECT e.data FROM events e
         JOIN incident_evidence ie ON e.detection_event_id = ie.detection_event_id
@@ -672,17 +829,17 @@ def get_incident_evidence(incident_id: str, token: str = Depends(verify_token), 
     return events
 
 @app.get("/api/v1/incidents/{incident_id}/entities", response_model=List[IncidentEntity])
-def get_incident_entities(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_entities(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("SELECT * FROM incident_entities WHERE incident_id = ?", (incident_id,))
     return [IncidentEntity(**dict(row)) for row in cursor.fetchall()]
 
 @app.get("/api/v1/incidents/{incident_id}/mitre", response_model=List[ThreatContext])
-def get_incident_mitre(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_mitre(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("SELECT * FROM threat_context WHERE incident_id = ?", (incident_id,))
     return [ThreatContext(**dict(row)) for row in cursor.fetchall()]
 
 @app.get("/api/v1/mitre/matrix")
-def get_mitre_matrix(token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_mitre_matrix(token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("""
         SELECT tc.technique_id, tc.technique_name, tc.tactic, tc.mitre_version,
                COUNT(DISTINCT tc.incident_id) as incident_count,
@@ -701,7 +858,7 @@ def get_mitre_matrix(token: str = Depends(verify_token), db: sqlite3.Connection 
 
 @app.get("/api/v1/incidents/{incident_id}/assessment", response_model=Assessment)
 
-def get_incident_assessment(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_assessment(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("SELECT latest_assessment_id FROM incidents WHERE incident_id = ?", (incident_id,))
     row = cursor.fetchone()
     if not row or not row["latest_assessment_id"]:
@@ -714,7 +871,7 @@ def get_incident_assessment(incident_id: str, token: str = Depends(verify_token)
     return Assessment(**dict(a_row))
 
 @app.get("/api/v1/incidents/{incident_id}/analysis", response_model=Analysis)
-def get_incident_analysis(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_analysis(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("SELECT latest_analysis_id FROM incidents WHERE incident_id = ?", (incident_id,))
     row = cursor.fetchone()
     if not row or not row["latest_analysis_id"]:
@@ -727,7 +884,7 @@ def get_incident_analysis(incident_id: str, token: str = Depends(verify_token), 
     return Analysis(**dict(an_row))
 
 @app.get("/api/v1/incidents/{incident_id}/decision", response_model=GovernanceDecision)
-def get_incident_decision(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_decision(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     cursor = db.execute("SELECT decision_id FROM governance_state WHERE incident_id = ? AND status = 'DECIDED'", (incident_id,))
     row = cursor.fetchone()
     if not row or not row["decision_id"]:
@@ -740,7 +897,7 @@ def get_incident_decision(incident_id: str, token: str = Depends(verify_token), 
     return GovernanceDecision(**dict(gd_row))
 
 @app.get("/api/v1/incidents/{incident_id}/history", response_model=ProvenanceHistory)
-def get_incident_history(incident_id: str, token: str = Depends(verify_token), db: sqlite3.Connection = Depends(get_db)):
+def get_incident_history(incident_id: str, token: str = Depends(verify_operator_or_admin_token), db: sqlite3.Connection = Depends(get_db)):
     inc_cursor = db.execute("SELECT * FROM incidents WHERE incident_id = ?", (incident_id,))
     inc_row = inc_cursor.fetchone()
     if not inc_row:
@@ -778,25 +935,31 @@ def get_incident_history(incident_id: str, token: str = Depends(verify_token), d
 
 
 @app.get("/api/v1/reasoning/health")
-def get_reasoning_health(token: str = Depends(verify_token)):
+def get_reasoning_health(token: str = Depends(verify_operator_or_admin_token)):
     """Read-only status of configured LangGraph reasoning workflow and local Ollama daemon."""
+    from app.reasoning_provider import OllamaLLMProvider, load_prompt_cached
+
     cfg_path = os.path.join(os.path.dirname(__file__), "reasoning_config.json")
     cfg = {}
     if os.path.exists(cfg_path):
         try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
+            cfg = json.loads(load_prompt_cached(cfg_path))
         except Exception:
             cfg = {}
     provider_name = (os.getenv("TGAM_REASONING_PROVIDER") or cfg.get("provider") or "mock").strip().lower()
     ollama_cfg = dict(cfg.get("ollama") or {})
     base_url = (os.getenv("OLLAMA_BASE_URL") or ollama_cfg.get("base_url") or "http://127.0.0.1:11434").strip()
     model = (os.getenv("OLLAMA_MODEL") or ollama_cfg.get("preferred_model") or cfg.get("model") or "qwen3:4b").strip()
-    from app.reasoning_provider import OllamaLLMProvider
+    prov = None
     try:
-        ollama_status = OllamaLLMProvider(base_url=base_url).check_health(model=model, timeout_seconds=1.0)
+        prov = OllamaLLMProvider(base_url=base_url)
+        ollama_status = prov.check_health(model=model, timeout_seconds=1.0)
     except Exception as exc:
-        ollama_status = {"reachable": False, "base_url": base_url, "models": [], "requested_model_present": False, "detail": str(exc)}
+        logger.warning("Reasoning health check failed: %s", exc)
+        ollama_status = {"reachable": False, "base_url": base_url, "models": [], "requested_model_present": False, "detail": "Reasoning provider unreachable"}
+    finally:
+        if prov is not None:
+            prov.close()
     lg_cfg = dict(cfg.get("langgraph") or {})
     return {
         "langgraph_enabled": bool(lg_cfg.get("enabled", True)),
@@ -806,8 +969,141 @@ def get_reasoning_health(token: str = Depends(verify_token)):
         "ollama_health": ollama_status,
     }
 
+def _extract_allowlisted_governance_policy(raw_cfg: Dict[str, Any], source: str) -> GovernancePolicyResponse:
+    """Validate and project only explicitly allowlisted, non-sensitive governance policy metadata."""
+    if not isinstance(raw_cfg, dict):
+        raise ValueError("Governance policy configuration must be a JSON object")
+
+    required_keys = (
+        "policy_version",
+        "config_version",
+        "environment",
+        "trust_policy",
+        "risk_policy",
+        "confidence_threshold",
+        "severity_policy",
+        "verification_policy",
+        "autonomous_action_allowlist",
+        "mitre_restrictions",
+        "approval_timeout_seconds",
+    )
+    for key in required_keys:
+        if key not in raw_cfg:
+            raise ValueError(f"Missing required governance policy section: {key}")
+
+    def _validate_unit_float_map(section_name: str, expected_keys: Tuple[str, ...]) -> Dict[str, float]:
+        section = raw_cfg.get(section_name)
+        if not isinstance(section, dict) or not section:
+            raise ValueError(f"Invalid {section_name} section")
+        cleaned: Dict[str, float] = {}
+        for k in expected_keys:
+            if k not in section:
+                raise ValueError(f"Missing key {k} in {section_name}")
+            val = section[k]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.0 <= float(val) <= 1.0):
+                raise ValueError(f"Policy threshold {section_name}.{k} out of range [0.0, 1.0]")
+            cleaned[k] = float(val)
+        return cleaned
+
+    trust_policy = _validate_unit_float_map(
+        "trust_policy", ("global_reject_max_trust_threshold", "auto_approve_min_trust")
+    )
+    risk_policy = _validate_unit_float_map(
+        "risk_policy", ("global_reject_min_risk_threshold", "auto_approve_max_risk")
+    )
+    confidence_threshold = _validate_unit_float_map(
+        "confidence_threshold", ("auto_approve_min_confidence",)
+    )
+
+    severity_raw = raw_cfg.get("severity_policy")
+    if not isinstance(severity_raw, dict) or not severity_raw:
+        raise ValueError("Invalid severity_policy section")
+    severity_policy = {
+        str(k): str(v) for k, v in severity_raw.items() if isinstance(k, str) and isinstance(v, str)
+    }
+    if not severity_policy:
+        raise ValueError("Empty severity_policy section")
+
+    verification_raw = raw_cfg.get("verification_policy")
+    if not isinstance(verification_raw, dict) or not verification_raw:
+        raise ValueError("Invalid verification_policy section")
+    verification_policy = {
+        str(k): str(v) for k, v in verification_raw.items() if isinstance(k, str) and isinstance(v, str)
+    }
+    if not verification_policy:
+        raise ValueError("Empty verification_policy section")
+
+    allowlist_raw = raw_cfg.get("autonomous_action_allowlist")
+    if not isinstance(allowlist_raw, list):
+        raise ValueError("autonomous_action_allowlist must be a list")
+    autonomous_action_allowlist = [str(item) for item in allowlist_raw if isinstance(item, str) and item.strip()]
+
+    mitre_raw = raw_cfg.get("mitre_restrictions")
+    if not isinstance(mitre_raw, dict):
+        raise ValueError("mitre_restrictions must be a dictionary")
+    mitre_restrictions = {
+        str(tactic): [str(act) for act in actions if isinstance(act, str)]
+        for tactic, actions in mitre_raw.items()
+        if isinstance(tactic, str) and isinstance(actions, list)
+    }
+
+    timeout_raw = raw_cfg.get("approval_timeout_seconds")
+    if isinstance(timeout_raw, bool) or not isinstance(timeout_raw, int) or timeout_raw <= 0:
+        raise ValueError("approval_timeout_seconds must be a positive integer")
+
+    return GovernancePolicyResponse(
+        policy_version=str(raw_cfg["policy_version"]),
+        config_version=str(raw_cfg["config_version"]),
+        environment=str(raw_cfg["environment"]),
+        source=source,
+        precedence_order=["REJECT", "HOLD", "HUMAN_APPROVAL", "AUTO_APPROVE"],
+        trust_policy=trust_policy,
+        risk_policy=risk_policy,
+        confidence_threshold=confidence_threshold,
+        severity_policy=severity_policy,
+        verification_policy=verification_policy,
+        autonomous_action_allowlist=autonomous_action_allowlist,
+        mitre_restrictions=mitre_restrictions,
+        approval_timeout_seconds=timeout_raw,
+    )
+
+
+@app.get("/api/v1/governance/policy", response_model=GovernancePolicyResponse)
+def get_governance_policy(principal: str = Depends(verify_operator_or_admin_token)):
+    """Return read-only, allowlisted governance policy metadata from the active policy engine or config."""
+    if (
+        governance_worker is not None
+        and getattr(governance_worker, "is_valid", False)
+        and getattr(governance_worker, "engine", None) is not None
+        and isinstance(getattr(governance_worker.engine, "config", None), dict)
+    ):
+        try:
+            return _extract_allowlisted_governance_policy(governance_worker.engine.config, "effective_worker")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Effective governance policy configuration is invalid: {exc}",
+            ) from exc
+
+    cfg_path = os.path.join(os.path.dirname(__file__), "governance_config.json")
+    if not os.path.exists(cfg_path):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Governance policy configuration is unavailable",
+        )
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            raw_cfg = json.load(f)
+        return _extract_allowlisted_governance_policy(raw_cfg, "config_file")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Governance policy configuration is unavailable or invalid",
+        ) from exc
+
+
 @app.post("/api/v1/incidents/{incident_id}/governance/override", status_code=status.HTTP_501_NOT_IMPLEMENTED)
-def override_decision(incident_id: str, req: AnalystOverrideRequest, token: str = Depends(verify_token)):
+def override_decision(incident_id: str, req: AnalystOverrideRequest, token: str = Depends(verify_operator_or_admin_token)):
     raise HTTPException(
         status_code=501,
         detail="Current architecture enforces unique (incident, assessment, analysis) decisions and does not support append-only analyst overrides."
@@ -816,7 +1112,7 @@ def override_decision(incident_id: str, req: AnalystOverrideRequest, token: str 
 @app.get("/api/v1/incidents/{incident_id}/governance", response_model=IncidentGovernanceStatus)
 def get_incident_governance_status(
     incident_id: str,
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     inc = db.execute("SELECT incident_id, latest_analysis_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
@@ -882,7 +1178,7 @@ def get_incident_governance_status(
 def approve_governance_mitigation(
     incident_id: str,
     req: GovernanceApprovalRequest = GovernanceApprovalRequest(),
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     inc = db.execute("SELECT incident_id, latest_analysis_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
@@ -893,13 +1189,26 @@ def approve_governance_mitigation(
     if not gs or gs["status"] != "DECIDED":
         raise HTTPException(status_code=400, detail="Incident has not completed governance evaluation")
 
+    gd = db.execute("SELECT decision FROM governance_decisions WHERE decision_id = ?", (gs["decision_id"],)).fetchone() if gs["decision_id"] else None
+    gd_decision = str(gd["decision"]).upper() if gd and gd["decision"] else None
+    if gd_decision != "HUMAN_APPROVAL":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Mitigation approval is only permitted for HUMAN_APPROVAL decisions (current decision: '{gd_decision or 'UNKNOWN'}')"
+        )
+    if gs["approval_status"] == "REJECTED":
+        raise HTTPException(
+            status_code=409,
+            detail="Mitigation has already been rejected and cannot be approved"
+        )
+
     if req.action:
         cmds = db.execute(
             "SELECT command_type FROM endpoint_commands WHERE parameters LIKE ?",
             (f'%"{incident_id}"%',)
         ).fetchall()
         dispatched_types = [c["command_type"].upper() for c in cmds]
-        if req.action.upper() in dispatched_types:
+        if req.action.strip().upper() in dispatched_types:
             return {
                 "acknowledged": True,
                 "incident_id": incident_id,
@@ -928,15 +1237,33 @@ def approve_governance_mitigation(
             except Exception:
                 pass
 
-    from app.response_bridge import dispatch_governed_response
-    dispatched = dispatch_governed_response(
-        db,
-        incident_id,
-        recommendations=recommendations,
-        approved_by=req.analyst_name or "soc_analyst",
-        target_action=req.action,
-        custom_params=req.custom_params
-    )
+    from app.response_bridge import dispatch_governed_response, IneligibleEvidenceError, SUPPORTED_RESPONSE_ACTIONS
+    target_action = req.action.strip().upper() if isinstance(req.action, str) and req.action.strip() else None
+    if req.action is not None and target_action is None:
+        raise HTTPException(status_code=422, detail="Action must not be blank")
+    if target_action is not None:
+        if target_action not in SUPPORTED_RESPONSE_ACTIONS:
+            raise HTTPException(status_code=422, detail=f"Unsupported response action '{target_action}'")
+        rec_types = {str(r.get("type", "")).strip().upper() for r in recommendations if isinstance(r, dict)}
+        if target_action not in rec_types:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Action '{target_action}' is not in governance-eligible recommendations for this incident"
+            )
+
+    try:
+        dispatched = dispatch_governed_response(
+            db,
+            incident_id,
+            recommendations=recommendations,
+            approved_by=req.analyst_name or "soc_analyst",
+            target_action=target_action,
+            custom_params=req.custom_params
+        )
+    except IneligibleEvidenceError as err:
+        raise HTTPException(status_code=409, detail=str(err)) from err
+    except ValueError as err:
+        raise HTTPException(status_code=422, detail=str(err)) from err
 
     now_iso = datetime.now(timezone.utc).isoformat()
     db.execute("""
@@ -959,7 +1286,7 @@ def approve_governance_mitigation(
 def reject_governance_mitigation(
     incident_id: str,
     req: GovernanceRejectionRequest,
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     inc = db.execute("SELECT incident_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
@@ -969,6 +1296,27 @@ def reject_governance_mitigation(
     gs = db.execute("SELECT * FROM governance_state WHERE incident_id = ?", (incident_id,)).fetchone()
     if not gs or gs["status"] != "DECIDED":
         raise HTTPException(status_code=400, detail="Incident has not completed governance evaluation")
+
+    gd = db.execute("SELECT decision FROM governance_decisions WHERE decision_id = ?", (gs["decision_id"],)).fetchone() if gs["decision_id"] else None
+    gd_decision = str(gd["decision"]).upper() if gd and gd["decision"] else None
+    if gd_decision != "HUMAN_APPROVAL":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Mitigation rejection is only permitted for HUMAN_APPROVAL decisions (current decision: '{gd_decision or 'UNKNOWN'}')"
+        )
+    if gs["approval_status"] in ("APPROVED", "AUTO_APPROVED"):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot reject mitigation when approval_status is '{gs['approval_status']}'"
+        )
+    if gs["approval_status"] == "REJECTED":
+        return {
+            "acknowledged": True,
+            "incident_id": incident_id,
+            "approval_status": "REJECTED",
+            "rejected_by": req.analyst_name or "soc_analyst",
+            "reason": req.reason
+        }
 
     now_iso = datetime.now(timezone.utc).isoformat()
     db.execute("""
@@ -994,61 +1342,80 @@ def reject_governance_mitigation(
 @app.post("/api/v1/endpoints/heartbeat")
 def receive_heartbeat(
     payload: EndpointHeartbeat,
-    token: str = Depends(verify_token),
+    auth_ctx: Tuple[Optional[str], str] = Depends(verify_endpoint_identity),
     db: sqlite3.Connection = Depends(get_db)
 ):
+    auth_agent_id = auth_ctx[0] if isinstance(auth_ctx, tuple) else None
+    if auth_agent_id is not None and auth_agent_id != payload.agent_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Authenticated endpoint identity '{auth_agent_id}' does not match heartbeat agent '{payload.agent_id}'"
+        )
     now_str = datetime.now(timezone.utc).isoformat()
     caps_json = json.dumps(payload.capabilities or [])
 
-    # Upsert endpoint registry
-    db.execute("""
-        INSERT INTO endpoints (agent_id, hostname, os, ip_address, status, last_heartbeat, agent_version, capabilities)
-        VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?)
-        ON CONFLICT(agent_id) DO UPDATE SET
-            hostname = excluded.hostname,
-            os = excluded.os,
-            ip_address = excluded.ip_address,
-            status = 'ONLINE',
-            last_heartbeat = excluded.last_heartbeat,
-            agent_version = excluded.agent_version,
-            capabilities = excluded.capabilities
-    """, (payload.agent_id, payload.hostname, payload.os, payload.ip_address, now_str, payload.agent_version, caps_json))
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
 
-    # Retrieve pending commands for this agent
-    cursor = db.execute("""
-        SELECT * FROM endpoint_commands
-        WHERE agent_id = ? AND status = 'PENDING'
-        ORDER BY created_at ASC
-    """, (payload.agent_id,))
+    try:
+        # Upsert endpoint registry
+        db.execute("""
+            INSERT INTO endpoints (agent_id, hostname, os, ip_address, status, last_heartbeat, agent_version, capabilities)
+            VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?)
+            ON CONFLICT(agent_id) DO UPDATE SET
+                hostname = excluded.hostname,
+                os = excluded.os,
+                ip_address = excluded.ip_address,
+                status = 'ONLINE',
+                last_heartbeat = excluded.last_heartbeat,
+                agent_version = excluded.agent_version,
+                capabilities = excluded.capabilities
+        """, (payload.agent_id, payload.hostname, payload.os, payload.ip_address, now_str, payload.agent_version, caps_json))
 
-    pending_commands = []
-    cmd_ids_to_send = []
-    for row in cursor.fetchall():
-        d = dict(row)
-        if d.get("parameters"):
-            try:
-                d["parameters"] = json.loads(d["parameters"])
-            except Exception:
-                pass
-        if d.get("result"):
-            try:
-                d["result"] = json.loads(d["result"])
-            except Exception:
-                pass
-        pending_commands.append(d)
-        cmd_ids_to_send.append(d["command_id"])
+        # Retrieve pending commands for this agent
+        cursor = db.execute("""
+            SELECT * FROM endpoint_commands
+            WHERE agent_id = ? AND status = 'PENDING'
+            ORDER BY created_at ASC
+        """, (payload.agent_id,))
 
-    # Mark dispatched commands as SENT
-    for cid in cmd_ids_to_send:
-        db.execute("UPDATE endpoint_commands SET status = 'SENT', updated_at = ? WHERE command_id = ?", (now_str, cid))
+        pending_commands = []
+        cmd_ids_to_send = []
+        for row in cursor.fetchall():
+            d = dict(row)
+            if d.get("parameters"):
+                try:
+                    d["parameters"] = json.loads(d["parameters"])
+                except Exception:
+                    pass
+            if d.get("result"):
+                try:
+                    d["result"] = json.loads(d["result"])
+                except Exception:
+                    pass
+            pending_commands.append(d)
+            cmd_ids_to_send.append(d["command_id"])
 
-    db.commit()
+        # Mark dispatched commands as SENT
+        if cmd_ids_to_send:
+            placeholders = ",".join("?" for _ in cmd_ids_to_send)
+            db.execute(
+                f"UPDATE endpoint_commands SET status = 'SENT', updated_at = ? WHERE command_id IN ({placeholders})",
+                [now_str, *cmd_ids_to_send],
+            )
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     return {"acknowledged": True, "agent_id": payload.agent_id, "commands": pending_commands}
 
 
 @app.get("/api/v1/endpoints", response_model=List[EndpointInfo])
 def list_endpoints(
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     cursor = db.execute("SELECT * FROM endpoints ORDER BY last_heartbeat DESC")
@@ -1081,15 +1448,32 @@ def list_endpoints(
 @app.delete("/api/v1/endpoints/{agent_id}")
 def delete_endpoint(
     agent_id: str,
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    # Clean up associated commands first to satisfy foreign keys
-    db.execute("DELETE FROM endpoint_commands WHERE agent_id = ?", (agent_id,))
-    cursor = db.execute("DELETE FROM endpoints WHERE agent_id = ?", (agent_id,))
-    if cursor.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Endpoint agent not found")
-    db.commit()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        ep = db.execute("SELECT 1 FROM endpoints WHERE agent_id = ?", (agent_id,)).fetchone()
+        if not ep:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Endpoint agent not found")
+
+        # Clean up associated commands first to satisfy foreign keys atomically
+        db.execute("DELETE FROM endpoint_commands WHERE agent_id = ?", (agent_id,))
+        cursor = db.execute("DELETE FROM endpoints WHERE agent_id = ?", (agent_id,))
+        if cursor.rowcount == 0:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Endpoint agent not found")
+        db.commit()
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
     return {"acknowledged": True, "agent_id": agent_id, "deleted": True}
 
 
@@ -1099,7 +1483,7 @@ READ_ONLY_DIAGNOSTIC_COMMANDS = {"PING", "GET_HEALTH", "GET_STATUS"}
 def dispatch_command(
     agent_id: str,
     cmd_in: EndpointCommandCreate,
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     norm_cmd = cmd_in.command_type.strip().upper()
@@ -1109,19 +1493,34 @@ def dispatch_command(
             detail="Disruptive manual command dispatch is disabled; use the governed analyst-approved response workflow",
         )
 
-    ep = db.execute("SELECT 1 FROM endpoints WHERE agent_id = ?", (agent_id,)).fetchone()
-    if not ep:
-        raise HTTPException(status_code=404, detail="Endpoint agent not found")
-
     cmd_id = str(uuid.uuid4())
     now_str = datetime.now(timezone.utc).isoformat()
     params_json = json.dumps(cmd_in.parameters or {})
 
-    db.execute("""
-        INSERT INTO endpoint_commands (command_id, agent_id, command_type, parameters, status, result, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?)
-    """, (cmd_id, agent_id, norm_cmd, params_json, now_str, now_str))
-    db.commit()
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        ep = db.execute("SELECT 1 FROM endpoints WHERE agent_id = ?", (agent_id,)).fetchone()
+        if not ep:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Endpoint agent not found")
+
+        db.execute("""
+            INSERT INTO endpoint_commands (command_id, agent_id, command_type, parameters, status, result, created_at, updated_at)
+            VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?)
+        """, (cmd_id, agent_id, norm_cmd, params_json, now_str, now_str))
+        db.commit()
+    except HTTPException:
+        raise
+    except sqlite3.IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(status_code=404, detail="Endpoint agent not found") from exc
+    except Exception:
+        db.rollback()
+        raise
 
     return EndpointCommand(
         command_id=cmd_id,
@@ -1140,9 +1539,15 @@ def submit_command_result(
     agent_id: str,
     command_id: str,
     res: EndpointCommandResult,
-    token: str = Depends(verify_token),
+    token: Any = Depends(verify_endpoint_identity),
     db: sqlite3.Connection = Depends(get_db)
 ):
+    auth_agent_id = token[0] if isinstance(token, tuple) else None
+    if auth_agent_id is not None and auth_agent_id != agent_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Authenticated endpoint identity '{auth_agent_id}' does not match path agent '{agent_id}'"
+        )
     now_str = datetime.now(timezone.utc).isoformat()
     outcome = res.status.upper()
     if outcome not in {"EXECUTED", "FAILED", "SIMULATED", "REJECTED"}:
@@ -1167,8 +1572,8 @@ def submit_command_result(
 @app.get("/api/v1/endpoints/{agent_id}/commands", response_model=List[EndpointCommand])
 def get_endpoint_commands(
     agent_id: str,
-    limit: int = 20,
-    token: str = Depends(verify_token),
+    limit: int = Query(20, ge=1, le=1000),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
     cursor = db.execute("""
@@ -1208,8 +1613,8 @@ class AnalystFeedbackRequest(BaseModel):
 def get_ml_shadow_scores(
     os_name: Optional[str] = None,
     agent_id: Optional[str] = None,
-    limit: int = 100,
-    token: str = Depends(verify_token),
+    limit: int = Query(100, ge=1, le=1000),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db),
 ):
     query = "SELECT * FROM ml_shadow_scores WHERE 1=1"
@@ -1236,7 +1641,7 @@ def get_ml_shadow_scores(
 @app.get("/api/v1/ml/drift-summary")
 def get_ml_drift_summary(
     os_name: Optional[str] = None,
-    token: str = Depends(verify_token),
+    token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db),
 ):
     return compute_soc_drift_summary(db, os_name=os_name)

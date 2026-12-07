@@ -13,6 +13,7 @@ import {
 import { api } from '../api/client';
 import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
 
 // Standard Enterprise ATT&CK Tactics in Kill Chain Sequence
 const ENTERPRISE_TACTICS = [
@@ -99,6 +100,15 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
   const [selectedTechnique, setSelectedTechnique] = useState(null);
   const [filterQuery, setFilterQuery] = useState('');
   const abortRef = useRef(null);
+  const techniqueDialogRef = useRef(null);
+  const techniqueCloseBtnRef = useRef(null);
+
+  useModalFocusTrap({
+    isOpen: Boolean(selectedTechnique),
+    onClose: () => setSelectedTechnique(null),
+    dialogRef: techniqueDialogRef,
+    initialFocusRef: techniqueCloseBtnRef,
+  });
 
   const loadMitreMatrix = useCallback(async (isBackground = false) => {
     if (abortRef.current) abortRef.current.abort();
@@ -146,15 +156,6 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
     };
   }, [loadMitreMatrix]);
 
-  useEffect(() => {
-    if (!selectedTechnique) return;
-    const handleKey = (e) => {
-      if (e.key === 'Escape') setSelectedTechnique(null);
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [selectedTechnique]);
-
   // Lookup map: technique_id -> detection record
   const detectionMap = useMemo(() => {
     const map = {};
@@ -201,13 +202,13 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
   return (
     <div className="space-y-6">
       {/* Top Header & Metrics Bar */}
-      <div className="p-5 rounded-xl bg-soc-card border border-soc-border shadow-lg space-y-4">
+      <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
+            <h2 className="text-base font-bold text-white flex flex-wrap items-center gap-2">
               <ShieldAlert className="w-5 h-5 text-rose-500" />
               <span>MITRE ATT&CK® Enterprise Matrix Heatmap</span>
-              <span className="text-[10px] font-mono uppercase bg-rose-950/60 text-rose-400 border border-rose-800/60 px-2 py-0.5 rounded">
+              <span className="text-[10px] font-mono uppercase bg-rose-950/60 text-rose-300 border border-rose-800/60 px-2 py-0.5 rounded">
                 v15.0 Coverage
               </span>
             </h2>
@@ -218,13 +219,16 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
 
           <div className="flex items-center gap-2">
             <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5" />
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2.5 pointer-events-none" />
               <input
+                id="mitre-technique-filter"
+                name="mitreFilter"
                 type="text"
+                aria-label="Filter MITRE ATT&CK techniques"
                 placeholder="Filter techniques..."
                 value={filterQuery}
                 onChange={(e) => setFilterQuery(e.target.value)}
-                className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-cyan-500 w-44"
+                className="pl-8 pr-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 w-44"
               />
             </div>
             <button
@@ -232,9 +236,9 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
               onClick={() => loadMitreMatrix(false)}
               disabled={isLoading || isRefreshing}
               aria-label="Refresh MITRE matrix"
-              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 border border-slate-600 flex items-center gap-1.5 transition"
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 border border-slate-600 flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${(isLoading || isRefreshing) ? 'animate-spin text-rose-400' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${(isLoading || isRefreshing) ? 'animate-spin motion-reduce:animate-none text-rose-400' : ''}`} />
               <span>Refresh</span>
             </button>
           </div>
@@ -244,17 +248,17 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-3 border-t border-slate-800/80">
           <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
             <span className="text-[10px] font-mono text-slate-400 uppercase block">Active Techniques</span>
-            <div className="flex items-baseline gap-1.5 mt-1">
+            <div className="flex items-baseline gap-1.5 mt-1 tabular-nums">
               <span className="text-xl font-bold font-mono text-rose-400">{activeTechniqueCount}</span>
-              <span className="text-[11px] text-slate-500 font-mono">detected in fleet</span>
+              <span className="text-[11px] text-slate-400 font-mono">detected in fleet</span>
             </div>
           </div>
 
           <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
             <span className="text-[10px] font-mono text-slate-400 uppercase block">Tactics Infiltrated</span>
-            <div className="flex items-baseline gap-1.5 mt-1">
+            <div className="flex items-baseline gap-1.5 mt-1 tabular-nums">
               <span className="text-xl font-bold font-mono text-amber-400">{activeTacticsCount}</span>
-              <span className="text-[11px] text-slate-500 font-mono">of {tacticColumns.length} stages</span>
+              <span className="text-[11px] text-slate-400 font-mono">of {tacticColumns.length} stages</span>
             </div>
           </div>
 
@@ -282,7 +286,7 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
       ) : error ? (
         <ErrorState
           error={error}
-          onRetry={loadMitreMatrix}
+          onRetry={() => loadMitreMatrix(false)}
           onOpenSettings={onOpenSettings}
           title="MITRE Matrix Query Error"
         />
@@ -303,7 +307,7 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                 <div
                   key={tactic.id}
                   className={`w-64 shrink-0 rounded-xl bg-soc-card border ${
-                    tacticHasActive ? 'border-rose-900/50 shadow-md shadow-rose-950/20' : 'border-soc-border'
+                    tacticHasActive ? 'border-rose-800/60' : 'border-soc-border'
                   } flex flex-col justify-between`}
                 >
                   {/* Tactic Column Header */}
@@ -315,10 +319,10 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                         {tactic.name}
                       </span>
                       {tacticHasActive && (
-                        <span className="w-2 h-2 rounded-full bg-rose-500 animate-ping"></span>
+                        <span className="w-2 h-2 rounded-full bg-rose-500" aria-label="Active tactic detections"></span>
                       )}
                     </div>
-                    <span className="text-[10px] font-mono text-slate-400 block mt-0.5">
+                    <span className="text-[10px] font-mono tabular-nums text-slate-400 block mt-0.5">
                       {matchingTechniques.length} Techniques
                     </span>
                   </div>
@@ -330,13 +334,14 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                       const isSelected = selectedTechnique?.id === tech.id;
 
                       return (
-                        <div
+                        <button
+                          type="button"
                           key={tech.id}
                           onClick={() => setSelectedTechnique({ ...tech, detected })}
-                          className={`p-2.5 rounded-lg border text-left cursor-pointer transition-all ${
+                          className={`w-full p-2.5 rounded-lg border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
                             detected
                               ? isSelected
-                                ? 'bg-rose-950/80 border-rose-500 shadow-lg shadow-rose-950/60 ring-1 ring-rose-500'
+                                ? 'bg-rose-950/80 border-rose-500 ring-1 ring-rose-500'
                                 : 'bg-rose-950/30 border-rose-800/80 hover:border-rose-500/80 hover:bg-rose-950/50'
                               : isSelected
                               ? 'bg-slate-800 border-cyan-500'
@@ -348,12 +353,12 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                               {tech.id}
                             </span>
                             {detected ? (
-                              <span className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono font-bold bg-rose-600 text-white animate-pulse">
+                              <span className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-mono tabular-nums font-bold bg-rose-600 text-white">
                                 <Flame className="w-2.5 h-2.5" />
                                 {detected.incident_count} INC
                               </span>
                             ) : (
-                              <span className="text-[9px] font-mono text-slate-500 uppercase">
+                              <span className="text-[9px] font-mono text-slate-400 uppercase">
                                 Monitored
                               </span>
                             )}
@@ -368,14 +373,14 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                           </p>
 
                           {detected && (
-                            <div className="mt-2 pt-1.5 border-t border-rose-900/40 flex items-center justify-between text-[10px] font-mono text-rose-300">
+                            <div className="mt-2 pt-1.5 border-t border-rose-900/40 flex items-center justify-between text-[10px] font-mono tabular-nums text-rose-300">
                               <span>Events: {detected.event_count || 1}</span>
                               <span className="underline flex items-center gap-0.5">
                                 Details <ArrowRight className="w-2.5 h-2.5" />
                               </span>
                             </div>
                           )}
-                        </div>
+                        </button>
                       );
                     })}
                   </div>
@@ -391,25 +396,32 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
         <div
           role="dialog"
           aria-modal="true"
-          aria-label={`MITRE Technique ${selectedTechnique.id}`}
+          aria-labelledby="mitre-technique-dialog-title"
           className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
         >
-          <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl">
+          <div
+            ref={techniqueDialogRef}
+            tabIndex={-1}
+            className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl focus:outline-none"
+          >
             <div className="p-4 border-b border-slate-800 flex items-center justify-between">
               <div>
                 <div className="flex items-center gap-2">
                   <span className="text-xs font-mono font-bold bg-rose-950 border border-rose-800 text-rose-300 px-2 py-0.5 rounded">
                     {selectedTechnique.id}
                   </span>
-                  <h3 className="text-base font-bold text-white">
+                  <h3 id="mitre-technique-dialog-title" className="text-base font-bold text-white">
                     {selectedTechnique.name}
                   </h3>
                 </div>
                 <p className="text-xs text-slate-400 mt-1">{selectedTechnique.desc}</p>
               </div>
               <button
+                ref={techniqueCloseBtnRef}
+                type="button"
+                aria-label={`Close ${selectedTechnique.id} details`}
                 onClick={() => setSelectedTechnique(null)}
-                className="px-2.5 py-1 text-xs text-slate-400 hover:text-white bg-slate-800 rounded"
+                className="px-2.5 py-1 text-xs text-slate-300 hover:text-white bg-slate-800 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
               >
                 Close
               </button>
@@ -428,7 +440,7 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-3">
+                  <div className="grid grid-cols-2 gap-3 tabular-nums">
                     <div className="p-3 rounded-lg bg-slate-950 border border-slate-800">
                       <span className="text-slate-400 block text-[10px]">TOTAL INCIDENTS:</span>
                       <span className="text-lg font-bold text-white">{selectedTechnique.detected.incident_count}</span>
@@ -447,15 +459,16 @@ export function MitrePage({ onSelectIncident, onNavigate, onOpenSettings }) {
                           <div key={incId} className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between">
                             <div>
                               <span className="font-bold text-cyan-300">{incId}</span>
-                              <span className="text-[10px] text-slate-500 block">Correlated Threat Incident</span>
+                              <span className="text-[10px] text-slate-400 block">Correlated Threat Incident</span>
                             </div>
                             <button
+                              type="button"
                               onClick={() => {
                                 if (onSelectIncident) onSelectIncident(incId);
                                 if (onNavigate) onNavigate('investigation');
                                 setSelectedTechnique(null);
                               }}
-                              className="px-3 py-1 bg-cyan-600 hover:bg-cyan-500 text-white rounded text-xs flex items-center gap-1 transition"
+                              className="px-3 py-1 bg-cyan-600 hover:bg-cyan-500 text-white rounded text-xs flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                             >
                               <span>Investigate</span>
                               <ExternalLink className="w-3 h-3" />

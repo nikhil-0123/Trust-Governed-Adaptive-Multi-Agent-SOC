@@ -1,5 +1,4 @@
 import threading
-import time
 import logging
 import os
 from datetime import datetime, timezone
@@ -39,12 +38,13 @@ class MitreWorker(threading.Thread):
     def process_batch(self):
         with get_db_connection() as conn:
             # Select batch of PENDING, retryable FAILED, or stale PROCESSING
-            cursor = conn.execute(f"""
+            stale_window = f"-{int(MITRE_STALE_PROCESSING_SECONDS)} seconds"
+            cursor = conn.execute("""
                 SELECT detection_event_id FROM threat_context_state
-                WHERE (status IN ('PENDING', 'FAILED') OR (status = 'PROCESSING' AND updated_at < datetime('now', '-{MITRE_STALE_PROCESSING_SECONDS} seconds')))
+                WHERE (status IN ('PENDING', 'FAILED') OR (status = 'PROCESSING' AND datetime(updated_at) < datetime('now', ?)))
                 AND attempts < ?
                 ORDER BY updated_at ASC LIMIT 100
-            """, (MAX_RETRIES,))
+            """, (stale_window, MAX_RETRIES))
             
             rows = cursor.fetchall()
             if not rows:

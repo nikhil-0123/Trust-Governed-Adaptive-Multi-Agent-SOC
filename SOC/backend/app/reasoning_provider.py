@@ -1,12 +1,60 @@
 import abc
 import hashlib
+import inspect
 import json
+import os
+import threading
 import time
 import urllib.parse
 import uuid
 from typing import Dict, Any, Optional, Tuple, Union
 import httpx
 from pydantic import BaseModel
+
+_PROMPT_CACHE_LOCK = threading.Lock()
+_PROMPT_CACHE: Dict[str, Tuple[int, int, str]] = {}
+_SIGNATURE_CACHE_LOCK = threading.Lock()
+_SIGNATURE_RESPONSE_FORMAT_CACHE: Dict[Any, bool] = {}
+
+
+def load_prompt_cached(prompt_path: str) -> str:
+    """Read a UTF-8 prompt file with (mtime_ns, size) invalidation."""
+    abs_path = os.path.abspath(prompt_path)
+    st = os.stat(abs_path)
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    with _PROMPT_CACHE_LOCK:
+        cached = _PROMPT_CACHE.get(abs_path)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+    with open(abs_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    with _PROMPT_CACHE_LOCK:
+        if len(_PROMPT_CACHE) > 64:
+            _PROMPT_CACHE.clear()
+        _PROMPT_CACHE[abs_path] = (mtime_ns, size, content)
+    return content
+
+
+def supports_response_format(provider: Any) -> bool:
+    """Check whether provider.generate accepts a response_format parameter (cached per implementation)."""
+    gen = getattr(provider, "generate", None)
+    if gen is None:
+        return False
+    func_obj = getattr(gen, "__func__", None)
+    cache_key = (type(provider), func_obj) if func_obj is not None else None
+    if cache_key is not None:
+        with _SIGNATURE_CACHE_LOCK:
+            cached = _SIGNATURE_RESPONSE_FORMAT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    has_rf = "response_format" in inspect.signature(gen).parameters
+    if cache_key is not None:
+        with _SIGNATURE_CACHE_LOCK:
+            if len(_SIGNATURE_RESPONSE_FORMAT_CACHE) > 64:
+                _SIGNATURE_RESPONSE_FORMAT_CACHE.clear()
+            _SIGNATURE_RESPONSE_FORMAT_CACHE[cache_key] = has_rf
+    return has_rf
 
 class LLMProviderError(Exception):
     """Base exception for LLM provider errors."""
@@ -399,6 +447,23 @@ class OllamaLLMProvider(LLMProvider):
         self.max_tokens = max(128, min(int(max_tokens), 8192))
         self.max_retries = max(0, min(int(max_retries), 3))
         self.max_prompt_chars = max(2000, min(int(max_prompt_chars), 128000))
+        self._client_lock = threading.Lock()
+        self._client: Optional[httpx.Client] = None
+
+    def _get_client(self) -> httpx.Client:
+        with self._client_lock:
+            if self._client is None or self._client.is_closed:
+                self._client = httpx.Client(trust_env=False)
+            return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._client is not None and not self._client.is_closed:
+                try:
+                    self._client.close()
+                except Exception:
+                    pass
+            self._client = None
 
     @staticmethod
     def _strip_markdown_fences(raw_text: str) -> str:
@@ -416,8 +481,7 @@ class OllamaLLMProvider(LLMProvider):
         """Non-mutating check of local Ollama daemon availability and installed model tags."""
         url = f"{self.base_url}/api/tags"
         try:
-            with httpx.Client(timeout=timeout_seconds, trust_env=False) as client:
-                resp = client.get(url)
+            resp = self._get_client().get(url, timeout=timeout_seconds)
             if resp.status_code != 200:
                 return {
                     "reachable": False,
@@ -481,8 +545,7 @@ class OllamaLLMProvider(LLMProvider):
         for attempt in range(self.max_retries + 1):
             t0 = time.perf_counter()
             try:
-                with httpx.Client(timeout=float(timeout_seconds), trust_env=False) as client:
-                    resp = client.post(url, json=payload)
+                resp = self._get_client().post(url, json=payload, timeout=float(timeout_seconds))
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 if resp.status_code >= 500 or resp.status_code == 429:
                     raise LLMProviderError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")

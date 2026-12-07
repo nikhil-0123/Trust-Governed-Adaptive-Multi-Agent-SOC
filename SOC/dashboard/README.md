@@ -51,29 +51,33 @@ The SOC dashboard interfaces directly with the central FastAPI backend (`SOC/bac
 
 | Dashboard View | Backend API Endpoint | HTTP Method | Auth Required |
 |---|---|---|---|
-| Health / Ping | `/api/v1/incidents` | `GET` | Bearer Token |
-| Incidents List | `/api/v1/incidents` | `GET` | Bearer Token |
-| Incident Details | `/api/v1/incidents/{incident_id}` | `GET` | Bearer Token |
-| Evidence Timeline | `/api/v1/incidents/{incident_id}/evidence` | `GET` | Bearer Token |
-| Correlated Entities | `/api/v1/incidents/{incident_id}/entities` | `GET` | Bearer Token |
-| MITRE Context | `/api/v1/incidents/{incident_id}/mitre` | `GET` | Bearer Token |
-| Trust/Risk Assessment | `/api/v1/incidents/{incident_id}/assessment` | `GET` | Bearer Token |
-| AI Reasoning Analysis | `/api/v1/incidents/{incident_id}/analysis` | `GET` | Bearer Token |
-| Governance Decision | `/api/v1/incidents/{incident_id}/decision` | `GET` | Bearer Token |
-| Provenance History | `/api/v1/incidents/{incident_id}/history` | `GET` | Bearer Token |
-| Governed Mitigation Approve | `/api/v1/incidents/{incident_id}/governance/approve` | `POST` | Bearer Token |
-| Governed Mitigation Reject | `/api/v1/incidents/{incident_id}/governance/reject` | `POST` | Bearer Token |
-| Override Blocker Test | `/api/v1/incidents/{incident_id}/governance/override` | `POST` | Bearer Token (Returns 501) |
-| Endpoints Inventory | `/api/v1/endpoints` | `GET` | Bearer Token |
-| Endpoint Remote Commands | `/api/v1/endpoints/{agent_id}/commands` | `GET`, `POST` | Bearer Token |
-| MITRE Fleet Heatmap | `/api/v1/mitre/matrix` | `GET` | Bearer Token |
+| Health / Ping | `/api/v1/incidents` | `GET` | Operator/Admin Token |
+| Incidents List | `/api/v1/incidents` | `GET` | Operator/Admin Token |
+| Incident Details | `/api/v1/incidents/{incident_id}` | `GET` | Operator/Admin Token |
+| Evidence Timeline | `/api/v1/incidents/{incident_id}/evidence` | `GET` | Operator/Admin Token |
+| Correlated Entities | `/api/v1/incidents/{incident_id}/entities` | `GET` | Operator/Admin Token |
+| MITRE Context | `/api/v1/incidents/{incident_id}/mitre` | `GET` | Operator/Admin Token |
+| Trust/Risk Assessment | `/api/v1/incidents/{incident_id}/assessment` | `GET` | Operator/Admin Token |
+| AI Reasoning Analysis | `/api/v1/incidents/{incident_id}/analysis` | `GET` | Operator/Admin Token |
+| Governance Decision | `/api/v1/incidents/{incident_id}/decision` | `GET` | Operator/Admin Token |
+| Governance Policy Metadata | `/api/v1/governance/policy` | `GET` | Operator/Admin Token |
+| Provenance History | `/api/v1/incidents/{incident_id}/history` | `GET` | Operator/Admin Token |
+| Reasoning Engine Health | `/api/v1/reasoning/health` | `GET` | Operator/Admin Token |
+| Governed Mitigation Approve | `/api/v1/incidents/{incident_id}/governance/approve` | `POST` | Operator/Admin Token |
+| Governed Mitigation Reject | `/api/v1/incidents/{incident_id}/governance/reject` | `POST` | Operator/Admin Token |
+| Override Blocker Test | `/api/v1/incidents/{incident_id}/governance/override` | `POST` | Operator/Admin Token (Returns 501) |
+| Endpoints Inventory | `/api/v1/endpoints` | `GET` | Operator/Admin Token |
+| Endpoint Deregistration | `/api/v1/endpoints/{agent_id}` | `DELETE` | Operator/Admin Token |
+| Endpoint Remote Commands | `/api/v1/endpoints/{agent_id}/commands` | `GET`, `POST` | Operator/Admin Token (`403` for manual containment) |
+| Epoch Gap Resolution | `/api/v1/agents/{agent_id}/channels/{channel}/resolve_gap` | `POST` | Admin Token |
+| MITRE Fleet Heatmap | `/api/v1/mitre/matrix` | `GET` | Operator/Admin Token |
 
 ---
 
 ## Safety and Governance Guardrails
 
 1. **Read-Only / Append-Only Governance:** Governance decisions are immutable. The dashboard does not alter or erase decision history. Attempting manual overrides triggers an explicit 501 check confirming architecture compliance.
-2. **Response Safety:** Autonomous endpoint remediation execution is disabled. No automated containment or destructive actions are dispatched.
+2. **Response Safety:** Policy authorization (`AUTO_APPROVE` / `HUMAN_APPROVAL` / `HOLD` / `REJECT`) is cleanly distinguished from analyst approval, command queueing, endpoint execution, and simulation states. Manual containment via `/api/v1/endpoints/{agent_id}/commands` returns `HTTP 403`, and non-`PRODUCTION` environments enforce `simulate=true` without OS mutation.
 3. **No Fabricated Telemetry:** When database records are absent or pending (e.g. analysis has not completed yet), the UI renders informative pending/empty states rather than inventing dummy events or scores.
 
 ---
@@ -86,6 +90,9 @@ cd SOC/dashboard
 
 # Install dependencies
 npm install
+
+# Run client & helper contract tests
+npm test
 
 # Start local development server
 npm run dev

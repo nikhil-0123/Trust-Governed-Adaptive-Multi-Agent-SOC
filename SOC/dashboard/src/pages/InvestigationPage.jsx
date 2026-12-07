@@ -8,6 +8,7 @@ import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
 import { JsonModal } from '../components/common/JsonModal';
+import { formatSafeDate, formatScorePercent } from '../utils/governanceState';
 
 export function InvestigationPage({
   incidents,
@@ -24,7 +25,8 @@ export function InvestigationPage({
   const [activeJson, setActiveJson] = useState(null);
   const abortRef = useRef(null);
 
-  const activeIncident = incidents.find(i => i.incident_id === selectedIncidentId) || incidents[0] || null;
+  const safeIncidents = Array.isArray(incidents) ? incidents : [];
+  const activeIncident = safeIncidents.find(i => i?.incident_id === selectedIncidentId) || safeIncidents[0] || null;
 
   const loadInvestigationData = useCallback(async (incidentId) => {
     if (abortRef.current) abortRef.current.abort();
@@ -78,31 +80,28 @@ export function InvestigationPage({
     <div className="space-y-6">
       {/* Incident Selection and Context Banner */}
       <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <span className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest">
-              Active Investigation Case
-            </span>
-            <SeverityBadge severity={activeIncident.max_severity} />
-          </div>
-          <h2 className="text-base font-bold font-mono text-white flex items-center gap-2">
+        <div className="space-y-1 min-w-0">
+          <h2 className="text-base font-bold font-mono text-white flex flex-wrap items-center gap-2">
             <span>{activeIncident.incident_id}</span>
+            <SeverityBadge severity={activeIncident.max_severity} />
           </h2>
-          <p className="text-xs text-slate-400 font-mono">
-            First seen: {new Date(activeIncident.first_seen).toLocaleString()} • Last seen: {new Date(activeIncident.last_seen).toLocaleString()}
+          <p className="text-xs text-slate-400 font-mono tabular-nums">
+            First seen: {formatSafeDate(activeIncident.first_seen)} • Last seen: {formatSafeDate(activeIncident.last_seen)}
           </p>
         </div>
 
         {/* Incident Switcher & Governance Route */}
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs text-slate-400 font-mono">Switch Case:</span>
+          <label htmlFor="investigation-case-select" className="text-xs text-slate-400 font-mono">Switch Case:</label>
           <select
+            id="investigation-case-select"
+            name="investigationCaseId"
             value={activeIncident.incident_id}
             onChange={(e) => onSelectIncident(e.target.value)}
             aria-label="Select investigation incident"
-            className="px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+            className="px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
-            {incidents.map((inc) => (
+            {safeIncidents.map((inc) => (
               <option key={inc.incident_id} value={inc.incident_id}>
                 {inc.incident_id} ({inc.max_severity})
               </option>
@@ -112,7 +111,7 @@ export function InvestigationPage({
             <button
               type="button"
               onClick={() => onNavigate('governance')}
-              className="px-3 py-1.5 rounded-lg bg-amber-950/60 hover:bg-amber-900/60 text-amber-200 border border-amber-700/60 text-xs font-mono flex items-center gap-1.5 transition"
+              className="px-3 py-1.5 rounded-lg bg-amber-950/60 hover:bg-amber-900/60 text-amber-200 border border-amber-700/60 text-xs font-mono flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
               title="Containment actions are governed exclusively through Trust & Governance approval"
             >
               <Scale className="w-3.5 h-3.5 text-amber-400" />
@@ -139,13 +138,13 @@ export function InvestigationPage({
           {/* Top Row: Correlated Entities & MITRE ATT&CK */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             {/* Correlated Entities */}
-            <div className="p-5 rounded-xl bg-soc-card border border-soc-border shadow-lg space-y-4">
+            <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                   <Users className="w-4 h-4 text-cyan-400" />
                   Correlated Incident Entities
                 </h3>
-                <span className="text-xs font-mono text-slate-400">{entitiesList.length} Entities</span>
+                <span className="text-xs font-mono tabular-nums text-slate-400">{entitiesList.length} Entities</span>
               </div>
 
               {entitiesList.length === 0 ? (
@@ -158,7 +157,7 @@ export function InvestigationPage({
                   {entitiesList.map((ent, idx) => (
                     <div
                       key={idx}
-                      className="px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-700/70 flex items-center gap-2 text-xs font-mono group hover:border-slate-500 transition"
+                      className="px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-700/70 flex items-center gap-2 text-xs font-mono group hover:border-slate-500 transition-colors"
                     >
                       <span className="text-[10px] uppercase font-bold text-cyan-400 bg-cyan-950 px-1 py-0.5 rounded border border-cyan-800/40">
                         {ent.entity_type}
@@ -169,7 +168,7 @@ export function InvestigationPage({
                           type="button"
                           onClick={() => onNavigate('governance')}
                           title="Mitigation actions are governed strictly through Trust & Governance approval"
-                          className="ml-1 px-1.5 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/60 border border-amber-800/60 text-amber-300 hover:text-white text-[10px] flex items-center gap-1 transition"
+                          className="ml-1 px-1.5 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/60 border border-amber-800/60 text-amber-300 hover:text-white text-[10px] flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                         >
                           <Scale className="w-2.5 h-2.5 text-amber-400" />
                           <span>Govern</span>
@@ -182,13 +181,13 @@ export function InvestigationPage({
             </div>
 
             {/* MITRE ATT&CK Mapping */}
-            <div className="p-5 rounded-xl bg-soc-card border border-soc-border shadow-lg space-y-4">
+            <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <h3 className="text-sm font-semibold text-white flex items-center gap-2">
                   <Crosshair className="w-4 h-4 text-rose-400" />
                   MITRE ATT&CK Threat Mapping
                 </h3>
-                <span className="text-xs font-mono text-slate-400">{mitreList.length} Techniques</span>
+                <span className="text-xs font-mono tabular-nums text-slate-400">{mitreList.length} Techniques</span>
               </div>
 
               {mitreList.length === 0 ? (
@@ -226,7 +225,7 @@ export function InvestigationPage({
           </div>
 
           {/* Evidence Timeline */}
-          <div className="p-5 rounded-xl bg-soc-card border border-soc-border shadow-lg space-y-4">
+          <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div>
                 <h3 className="text-sm font-semibold text-white flex items-center gap-2">
@@ -235,7 +234,7 @@ export function InvestigationPage({
                 </h3>
                 <p className="text-xs text-slate-400">Sequence of raw normalized detection events associated with this incident</p>
               </div>
-              <span className="text-xs font-mono text-slate-400">{evidenceList.length} Events</span>
+              <span className="text-xs font-mono tabular-nums text-slate-400">{evidenceList.length} Events</span>
             </div>
 
             {evidenceList.length === 0 ? (
@@ -248,11 +247,11 @@ export function InvestigationPage({
                 {evidenceList.map((ev, i) => (
                   <div
                     key={ev.detection_event_id || i}
-                    className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition space-y-2.5"
+                    className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition-colors space-y-2.5"
                   >
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-xs text-slate-400 bg-slate-800 px-2 py-0.5 rounded">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-xs tabular-nums text-slate-400 bg-slate-800 px-2 py-0.5 rounded">
                           #{i + 1}
                         </span>
                         <span className="font-mono text-xs font-bold text-cyan-300">
@@ -262,13 +261,14 @@ export function InvestigationPage({
                         <OsBadge os={ev.os} />
                       </div>
 
-                      <div className="flex items-center gap-3 text-xs font-mono text-slate-400">
-                        <span>Confidence: <strong className="text-cyan-300">{(ev.confidence * 100).toFixed(0)}%</strong></span>
+                      <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-slate-400">
+                        <span>Confidence: <strong className="text-cyan-300">{formatScorePercent(ev?.confidence) ?? 'Unavailable'}</strong></span>
                         <span>•</span>
-                        <span>{new Date(ev.timestamp).toLocaleString()}</span>
+                        <span>{formatSafeDate(ev?.timestamp)}</span>
                         <button
+                          type="button"
                           onClick={() => setActiveJson({ title: `Evidence Event: ${ev.detection_event_id}`, data: ev })}
-                          className="p-1 rounded bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 flex items-center gap-1 text-[11px] transition"
+                          className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 flex items-center gap-1 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                           title="View raw normalized event JSON"
                         >
                           <FileCode className="w-3.5 h-3.5" />
@@ -279,23 +279,23 @@ export function InvestigationPage({
 
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs font-mono pt-2 border-t border-slate-800/60 text-slate-300">
                       <div>
-                        <span className="text-slate-500 block text-[10px]">EVENT ID:</span>
-                        <span className="text-slate-300 truncate block" title={ev.detection_event_id}>{ev.detection_event_id}</span>
+                        <span className="text-slate-400 block text-[10px]">EVENT ID:</span>
+                        <span className="text-slate-200 truncate block" title={ev.detection_event_id}>{ev.detection_event_id}</span>
                       </div>
                       <div>
-                        <span className="text-slate-500 block text-[10px]">AGENT / HOST:</span>
-                        <span className="text-slate-300">{ev.agent_id} ({ev.hostname})</span>
+                        <span className="text-slate-400 block text-[10px]">AGENT / HOST:</span>
+                        <span className="text-slate-200">{ev.agent_id} ({ev.hostname})</span>
                       </div>
                       <div>
-                        <span className="text-slate-500 block text-[10px]">SOURCE EVENT ID:</span>
-                        <span className="text-slate-300">{ev.source_event_id}</span>
+                        <span className="text-slate-400 block text-[10px]">SOURCE EVENT ID:</span>
+                        <span className="text-slate-200">{ev.source_event_id}</span>
                       </div>
                     </div>
 
                     {/* Evidence attributes preview */}
                     {ev.evidence && Object.keys(ev.evidence).length > 0 && (
                       <div className="p-2.5 rounded bg-black/40 border border-slate-800 text-[11px] font-mono text-emerald-400/90 overflow-x-auto">
-                        <span className="text-slate-500 text-[10px] block mb-1">EVIDENCE PAYLOAD PREVIEW:</span>
+                        <span className="text-slate-400 text-[10px] block mb-1">EVIDENCE PAYLOAD PREVIEW:</span>
                         <pre className="whitespace-pre-wrap break-all">{JSON.stringify(ev.evidence, null, 2)}</pre>
                       </div>
                     )}

@@ -1,7 +1,5 @@
 import threading
-import time
 import logging
-import os
 from datetime import datetime, timezone
 from app.database import get_db_connection
 from app.assessment import AssessmentEngine, AssessmentConfigError
@@ -15,13 +13,16 @@ class AssessmentWorker(threading.Thread):
         self._stop_event = threading.Event()
         try:
             self.engine = AssessmentEngine()
-            self.poll_interval = self.engine.config["worker"].get("poll_interval_seconds", 5)
-            self.stale_timeout = self.engine.config["worker"].get("stale_processing_seconds", 3600)
+            worker_cfg = self.engine.config.get("worker", {})
+            self.poll_interval = worker_cfg.get("poll_interval_seconds", 5)
+            self.stale_timeout = worker_cfg.get("stale_processing_seconds", 3600)
+            self.batch_size = max(1, int(worker_cfg.get("batch_size", 100)))
         except AssessmentConfigError as e:
             logger.error(f"Failed to load Assessment config. Worker will transition events to FAILED. Error: {e}")
             self.engine = None
             self.poll_interval = 5
             self.stale_timeout = 3600
+            self.batch_size = 100
 
     def stop(self):
         self._stop_event.set()
@@ -40,12 +41,13 @@ class AssessmentWorker(threading.Thread):
     def process_batch(self):
         with get_db_connection() as conn:
             # Select batch of PENDING, retryable FAILED, or stale PROCESSING
-            cursor = conn.execute(f"""
+            stale_window = f"-{int(self.stale_timeout)} seconds"
+            cursor = conn.execute("""
                 SELECT incident_id FROM assessment_state
-                WHERE (status IN ('PENDING', 'FAILED') OR (status = 'PROCESSING' AND updated_at < datetime('now', '-{self.stale_timeout} seconds')))
+                WHERE (status IN ('PENDING', 'FAILED') OR (status = 'PROCESSING' AND datetime(updated_at) < datetime('now', ?)))
                 AND attempts < ?
-                ORDER BY updated_at ASC LIMIT 100
-            """, (MAX_RETRIES,))
+                ORDER BY updated_at ASC LIMIT ?
+            """, (stale_window, MAX_RETRIES, self.batch_size))
             
             rows = cursor.fetchall()
             if not rows:

@@ -20,11 +20,9 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional, Tuple, List
 
 from app.canonical import (
-    canonicalize_tgam_rcc_v1,
     compute_payload_hash,
     parse_raw_json,
     generate_outbox_conflict_id,
-    build_outbox_conflict_manifest,
     validate_epoch,
     DuplicateKeyError,
     TGAMCanonicalizationError,
@@ -37,7 +35,8 @@ logger = logging.getLogger(__name__)
 
 def ingest_event_transactional(
     conn: sqlite3.Connection,
-    raw_bytes: bytes
+    raw_bytes: bytes,
+    expected_agent_id: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """
     Ingests a raw JSON detection event with strict payload idempotency and epoch governance.
@@ -70,6 +69,11 @@ def ingest_event_transactional(
     agent_id = validated_event.agent_id
     if not agent_id or not agent_id.strip():
         return 422, {"detail": "Missing or invalid required field 'agent_id'"}
+
+    if expected_agent_id is not None and agent_id.strip() != expected_agent_id:
+        return 403, {
+            "detail": f"Authenticated endpoint identity '{expected_agent_id}' does not match event agent '{agent_id}'"
+        }
 
     source_event_id = getattr(validated_event, "source_event_id", None) or parsed_dict.get("source_event_id")
     if not source_event_id or not str(source_event_id).strip():
@@ -377,8 +381,10 @@ def process_channel_transition(
             if not existing_hash and existing_t["payload"]:
                 try:
                     existing_hash = compute_payload_hash(json.loads(existing_t["payload"]))
-                except Exception:
-                    existing_hash = ""
+                except Exception as exc:
+                    logger.error("Corrupt stored channel transition payload for %s: %s", transition_id, exc)
+                    conn.rollback()
+                    return 500, {"detail": "Corrupt stored channel transition payload"}
 
             # Check if identical duplicate
             if incoming_hash == existing_hash and (

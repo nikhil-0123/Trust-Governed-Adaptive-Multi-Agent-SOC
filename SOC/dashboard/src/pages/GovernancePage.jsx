@@ -11,6 +11,14 @@ import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
 import { JsonModal } from '../components/common/JsonModal';
 import { GovernancePolicyNotice, ResponseSafetyNotice } from '../components/common/ArchitectureNotices';
+import { useModalFocusTrap } from '../utils/useModalFocusTrap';
+import {
+  formatSafeDate,
+  formatScorePercent,
+  isAutoApprovedPolicy,
+  summarizeCommandLifecycle,
+  formatPolicyThresholdsSummary,
+} from '../utils/governanceState';
 
 export function GovernancePage({
   incidents,
@@ -22,12 +30,16 @@ export function GovernancePage({
   const [decision, setDecision] = useState(null);
   const [history, setHistory] = useState(null);
   const [governanceStatus, setGovernanceStatus] = useState(null);
+  const [governancePolicy, setGovernancePolicy] = useState(null);
+  const [policyError, setPolicyError] = useState(null);
   const [conflicts, setConflicts] = useState([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState(null);
   const [overrideTestResult, setOverrideTestResult] = useState(null);
   const [activeJson, setActiveJson] = useState(null);
   const abortRef = useRef(null);
+  const isMountedRef = useRef(true);
+  const activeIncidentIdRef = useRef(null);
 
   // Approval / Rejection states
   const [isApproving, setIsApproving] = useState(false);
@@ -49,7 +61,18 @@ export function GovernancePage({
     reason: ''
   });
 
-  const activeIncident = incidents.find(i => i.incident_id === selectedIncidentId) || incidents[0] || null;
+  const activeIncident = (Array.isArray(incidents) ? incidents : []).find(i => i?.incident_id === selectedIncidentId) || (Array.isArray(incidents) ? incidents[0] : null) || null;
+
+  useEffect(() => {
+    activeIncidentIdRef.current = activeIncident?.incident_id || null;
+  }, [activeIncident?.incident_id]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const loadGovernanceData = useCallback(async (incidentId) => {
     if (abortRef.current) abortRef.current.abort();
@@ -62,21 +85,29 @@ export function GovernancePage({
 
     setIsLoading(true);
     setError(null);
+    setPolicyError(null);
     setOverrideTestResult(null);
     setApprovalMessage(null);
     try {
-      const [assRes, decRes, histRes, govRes, confRes] = await Promise.all([
+      const policyPromise = api.getGovernancePolicy({ signal: controller.signal }).catch((err) => {
+        if (err?.name === 'AbortError') return null;
+        setPolicyError(err?.message || 'Governance policy metadata unavailable.');
+        return null;
+      });
+      const [assRes, decRes, histRes, govRes, confRes, policyRes] = await Promise.all([
         ignoreCancellation(api.getIncidentAssessment(incidentId, { signal: controller.signal })),
         ignoreCancellation(api.getIncidentDecision(incidentId, { signal: controller.signal })),
         ignoreCancellation(api.getIncidentHistory(incidentId, { signal: controller.signal })),
         ignoreCancellation(api.getIncidentGovernance(incidentId, { signal: controller.signal })),
         ignoreCancellation(api.getConflicts({ incidentId, signal: controller.signal })),
+        policyPromise,
       ]);
       if (controller.signal.aborted || abortRef.current !== controller) return;
       setAssessment(assRes);
       setDecision(decRes);
       setHistory(histRes);
       setGovernanceStatus(govRes);
+      setGovernancePolicy(policyRes);
       setConflicts(Array.isArray(confRes) ? confRes : (confRes?.conflicts || []));
     } catch (err) {
       if (controller.signal.aborted || abortRef.current !== controller || err?.name === 'AbortError') return;
@@ -97,21 +128,31 @@ export function GovernancePage({
     };
   }, [activeIncident?.incident_id, loadGovernanceData]);
 
-  useEffect(() => {
-    if (!isRejectionModalOpen && !customizeModalRec) return;
-    const handleKey = (e) => {
-      if (e.key === 'Escape') {
-        setIsRejectionModalOpen(false);
-        setCustomizeModalRec(null);
-      }
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [isRejectionModalOpen, customizeModalRec]);
+  const rejectDialogRef = useRef(null);
+  const rejectCancelBtnRef = useRef(null);
+  const customizeDialogRef = useRef(null);
+  const customizeCancelBtnRef = useRef(null);
+
+  useModalFocusTrap({
+    isOpen: isRejectionModalOpen,
+    onClose: () => setIsRejectionModalOpen(false),
+    dialogRef: rejectDialogRef,
+    initialFocusRef: rejectCancelBtnRef,
+    disableEscape: isRejecting,
+  });
+
+  useModalFocusTrap({
+    isOpen: Boolean(customizeModalRec),
+    onClose: () => setCustomizeModalRec(null),
+    dialogRef: customizeDialogRef,
+    initialFocusRef: customizeCancelBtnRef,
+    disableEscape: isApproving,
+  });
 
   // Handle mitigation approval (Human-in-the-Loop)
   const handleApproveMitigation = async (specificAction = null, customParams = null) => {
     if (!activeIncident) return;
+    const targetIncidentId = activeIncident.incident_id;
     setIsApproving(true);
     setApprovalMessage(null);
     try {
@@ -126,22 +167,25 @@ export function GovernancePage({
       if (customParams) {
         payload.custom_params = customParams;
       }
-      const res = await api.approveGovernanceMitigation(activeIncident.incident_id, payload);
+      const res = await api.approveGovernanceMitigation(targetIncidentId, payload);
+      if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setApprovalMessage({
         type: 'success',
         text: `Mitigation approved! Dispatched ${res.dispatched_count ?? (res.dispatched_commands?.length || 0)} command(s) to endpoint agent.`
       });
       setCustomizeModalRec(null);
       // Refresh status
-      const updatedGov = await api.getIncidentGovernance(activeIncident.incident_id);
+      const updatedGov = await api.getIncidentGovernance(targetIncidentId);
+      if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setGovernanceStatus(updatedGov);
     } catch (err) {
+      if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setApprovalMessage({
         type: 'error',
         text: err.message || 'Failed to approve mitigation.'
       });
     } finally {
-      setIsApproving(false);
+      if (isMountedRef.current) setIsApproving(false);
     }
   };
 
@@ -180,28 +224,32 @@ export function GovernancePage({
   // Handle mitigation rejection
   const handleRejectMitigation = async () => {
     if (!activeIncident) return;
+    const targetIncidentId = activeIncident.incident_id;
     setIsRejecting(true);
     try {
       const { analystName } = getApiConfig();
-      await api.rejectGovernanceMitigation(activeIncident.incident_id, {
+      await api.rejectGovernanceMitigation(targetIncidentId, {
         analyst_name: analystName || 'SOC Analyst',
         reason: rejectionReason
       });
+      if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setIsRejectionModalOpen(false);
       setApprovalMessage({
         type: 'info',
         text: 'Mitigation recommendation rejected and recorded in governance audit log.'
       });
       // Refresh status
-      const updatedGov = await api.getIncidentGovernance(activeIncident.incident_id);
+      const updatedGov = await api.getIncidentGovernance(targetIncidentId);
+      if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setGovernanceStatus(updatedGov);
     } catch (err) {
+      if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setApprovalMessage({
         type: 'error',
         text: err.message || 'Failed to reject mitigation.'
       });
     } finally {
-      setIsRejecting(false);
+      if (isMountedRef.current) setIsRejecting(false);
     }
   };
 
@@ -233,9 +281,15 @@ export function GovernancePage({
 
   const trustScore = assessment?.trust_score ?? null;
   const riskScore = assessment?.risk_score ?? null;
-  const recommendations = governanceStatus?.recommendations || [];
-  const dispatchedCommands = governanceStatus?.dispatched_commands || [];
+  const trustScoreDisplay = formatScorePercent(trustScore);
+  const riskScoreDisplay = formatScorePercent(riskScore);
+  const recommendations = Array.isArray(governanceStatus?.recommendations) ? governanceStatus.recommendations : [];
+  const dispatchedCommands = Array.isArray(governanceStatus?.dispatched_commands) ? governanceStatus.dispatched_commands : [];
   const approvalStatus = governanceStatus?.approval_status || 'NOT_REQUIRED';
+  const effectiveDecision = decision?.decision || governanceStatus?.decision || activeIncident?.governance_decision || null;
+  const isAutoPolicy = isAutoApprovedPolicy({ decision: effectiveDecision, approval_status: approvalStatus });
+  const commandSummary = summarizeCommandLifecycle(dispatchedCommands);
+  const policySummary = formatPolicyThresholdsSummary(governancePolicy);
 
   return (
     <div className="space-y-6">
@@ -245,22 +299,21 @@ export function GovernancePage({
 
       {/* Incident Switcher Bar */}
       <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div>
-          <span className="text-[10px] font-mono text-amber-400 uppercase tracking-widest block">
-            Trust & Governance Review
-          </span>
-          <h2 className="text-base font-bold font-mono text-white flex items-center gap-2 mt-0.5">
+        <div className="min-w-0">
+          <h2 className="text-base font-bold font-mono text-white flex flex-wrap items-center gap-2">
             <span>{activeIncident.incident_id}</span>
             <SeverityBadge severity={activeIncident.max_severity} />
           </h2>
         </div>
 
-        <div className="flex items-center gap-2">
-          <span className="text-xs text-slate-400 font-mono">Case:</span>
+        <div className="flex items-center gap-2 w-full md:w-auto">
+          <label htmlFor="governance-case-select" className="text-xs text-slate-400 font-mono shrink-0">Case:</label>
           <select
+            id="governance-case-select"
+            name="governanceCaseId"
             value={activeIncident.incident_id}
             onChange={(e) => onSelectIncident(e.target.value)}
-            className="px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+            className="flex-1 md:flex-initial px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             {incidents.map((inc) => (
               <option key={inc.incident_id} value={inc.incident_id}>
@@ -269,11 +322,13 @@ export function GovernancePage({
             ))}
           </select>
           <button
+            type="button"
             onClick={() => loadGovernanceData(activeIncident.incident_id)}
             title="Refresh Governance Data"
-            className="p-1.5 bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-white rounded-lg border border-slate-700 transition"
+            aria-label="Refresh governance data"
+            className="p-1.5 bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white rounded-lg border border-slate-700 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin motion-reduce:animate-none' : ''}`} />
           </button>
         </div>
       </div>
@@ -293,7 +348,7 @@ export function GovernancePage({
           {/* Trust Score & Risk Impact Score Overview */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {/* Trust Evaluation Card */}
-            <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+            <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="w-5 h-5 text-emerald-400" />
@@ -306,26 +361,26 @@ export function GovernancePage({
                 )}
               </div>
 
-              {trustScore !== null ? (
+              {trustScoreDisplay !== null ? (
                 <div className="space-y-4">
                   <div className="flex items-baseline justify-between">
                     <span className="text-xs font-mono text-slate-400">Calculated Confidence:</span>
-                    <span className="text-2xl font-mono font-bold text-emerald-400">
-                      {(trustScore * 100).toFixed(1)}%
+                    <span className="text-2xl font-mono tabular-nums font-bold text-emerald-400">
+                      {trustScoreDisplay}
                     </span>
                   </div>
 
                   <div className="w-full h-3 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-teal-500 to-emerald-400 rounded-full transition-all duration-500"
-                      style={{ width: `${Math.min(Math.max(trustScore * 100, 0), 100)}%` }}
+                      className="w-full h-full bg-emerald-400 rounded-full origin-left transition-transform duration-300 ease-out"
+                      style={{ transform: `scaleX(${Math.min(Math.max(Number(trustScore) || 0, 0), 1)})` }}
                     />
                   </div>
 
                   {assessment.trust_explanation && (
                     <div className="p-3 rounded-lg bg-emerald-950/20 border border-emerald-800/40 text-xs text-emerald-200">
                       <span className="font-semibold block mb-0.5">Trust Evidence Basis:</span>
-                      <p>{assessment.trust_explanation}</p>
+                      <p className="break-words">{typeof assessment.trust_explanation === 'string' ? assessment.trust_explanation : JSON.stringify(assessment.trust_explanation)}</p>
                     </div>
                   )}
                 </div>
@@ -338,7 +393,7 @@ export function GovernancePage({
             </div>
 
             {/* Risk Impact Card */}
-            <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+            <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <div className="flex items-center gap-2">
                   <ShieldAlert className="w-5 h-5 text-rose-400" />
@@ -351,26 +406,26 @@ export function GovernancePage({
                 )}
               </div>
 
-              {riskScore !== null ? (
+              {riskScoreDisplay !== null ? (
                 <div className="space-y-4">
                   <div className="flex items-baseline justify-between">
                     <span className="text-xs font-mono text-slate-400">Assessed Threat Risk:</span>
-                    <span className="text-2xl font-mono font-bold text-rose-400">
-                      {(riskScore * 100).toFixed(1)}%
+                    <span className="text-2xl font-mono tabular-nums font-bold text-rose-400">
+                      {riskScoreDisplay}
                     </span>
                   </div>
 
                   <div className="w-full h-3 rounded-full bg-slate-900 border border-slate-800 overflow-hidden">
                     <div
-                      className="h-full bg-gradient-to-r from-amber-500 to-rose-500 rounded-full transition-all duration-500"
-                      style={{ width: `${Math.min(Math.max(riskScore * 100, 0), 100)}%` }}
+                      className="w-full h-full bg-rose-500 rounded-full origin-left transition-transform duration-300 ease-out"
+                      style={{ transform: `scaleX(${Math.min(Math.max(Number(riskScore) || 0, 0), 1)})` }}
                     />
                   </div>
 
                   {assessment.risk_explanation && (
                     <div className="p-3 rounded-lg bg-rose-950/20 border border-rose-800/40 text-xs text-rose-200">
                       <span className="font-semibold block mb-0.5">Risk Impact Analysis:</span>
-                      <p>{assessment.risk_explanation}</p>
+                      <p className="break-words">{typeof assessment.risk_explanation === 'string' ? assessment.risk_explanation : JSON.stringify(assessment.risk_explanation)}</p>
                     </div>
                   )}
                 </div>
@@ -384,7 +439,7 @@ export function GovernancePage({
           </div>
 
           {/* Authoritative Governance Decision Card */}
-          <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-800 gap-2">
               <div className="flex items-center gap-2">
                 <Scale className="w-5 h-5 text-cyan-400" />
@@ -402,16 +457,16 @@ export function GovernancePage({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs font-mono text-slate-400">
                   <div className="p-2.5 rounded bg-slate-900/50 border border-slate-800">
-                    <span className="text-slate-500 block text-[10px]">DECISION ID:</span>
+                    <span className="text-slate-400 block text-[10px]">DECISION ID:</span>
                     <span className="text-white truncate block">{decision.decision_id}</span>
                   </div>
                   <div className="p-2.5 rounded bg-slate-900/50 border border-slate-800">
-                    <span className="text-slate-500 block text-[10px]">POLICY VERSION:</span>
+                    <span className="text-slate-400 block text-[10px]">POLICY VERSION:</span>
                     <span className="text-white">{decision.policy_version}</span>
                   </div>
                   <div className="p-2.5 rounded bg-slate-900/50 border border-slate-800">
-                    <span className="text-slate-500 block text-[10px]">RECORDED AT:</span>
-                    <span className="text-white">{new Date(decision.created_at).toLocaleString()}</span>
+                    <span className="text-slate-400 block text-[10px]">RECORDED AT:</span>
+                    <span className="text-white tabular-nums">{formatSafeDate(decision.created_at)}</span>
                   </div>
                 </div>
               </div>
@@ -423,13 +478,90 @@ export function GovernancePage({
             )}
           </div>
 
+          {/* Read-Only Active Policy Reference */}
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-800 gap-2">
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-cyan-400" />
+                <h3 className="text-sm font-semibold text-white">Active Governance Policy Thresholds (Read-Only)</h3>
+              </div>
+              {policySummary ? (
+                <span className="text-[11px] font-mono text-cyan-300 bg-cyan-950/50 px-2 py-0.5 rounded border border-cyan-800/50">
+                  Policy {policySummary.policyVersion} • Config {policySummary.configVersion} ({policySummary.source})
+                </span>
+              ) : (
+                <span className="text-[11px] font-mono text-amber-300 bg-amber-950/50 px-2 py-0.5 rounded border border-amber-800/50">
+                  Policy Metadata Unavailable
+                </span>
+              )}
+            </div>
+
+            {policySummary ? (
+              <div className="space-y-3 text-xs font-mono">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 tabular-nums">
+                  <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
+                    <span className="text-[10px] text-slate-400 block">AUTO-APPROVE MIN TRUST</span>
+                    <span className="text-sm font-bold text-emerald-300">{policySummary.autoApproveMinTrust ?? 'Unavailable'}</span>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
+                    <span className="text-[10px] text-slate-400 block">AUTO-APPROVE MAX RISK</span>
+                    <span className="text-sm font-bold text-amber-300">{policySummary.autoApproveMaxRisk ?? 'Unavailable'}</span>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
+                    <span className="text-[10px] text-slate-400 block">AUTO-APPROVE MIN CONFIDENCE</span>
+                    <span className="text-sm font-bold text-cyan-300">{policySummary.autoApproveMinConfidence ?? 'Unavailable'}</span>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
+                    <span className="text-[10px] text-slate-400 block">GLOBAL REJECT TRUST &lt;</span>
+                    <span className="text-sm font-bold text-rose-300">{policySummary.globalRejectMaxTrust ?? 'Unavailable'}</span>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-900/60 border border-slate-800">
+                    <span className="text-[10px] text-slate-400 block">GLOBAL REJECT RISK &gt;</span>
+                    <span className="text-sm font-bold text-rose-300">{policySummary.globalRejectMinRisk ?? 'Unavailable'}</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[11px]">
+                  <div className="p-3 rounded-lg bg-slate-900/40 border border-slate-800 space-y-1">
+                    <span className="text-slate-400 block uppercase text-[10px]">Severity Caps</span>
+                    <div className="flex flex-wrap gap-2 text-slate-200">
+                      {Object.entries(policySummary.severityPolicy).map(([sev, pol]) => (
+                        <span key={sev} className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800">
+                          {sev}: {pol}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="p-3 rounded-lg bg-slate-900/40 border border-slate-800 space-y-1">
+                    <span className="text-slate-400 block uppercase text-[10px]">MITRE Tactic Human-Gate Restrictions</span>
+                    <div className="flex flex-wrap gap-2 text-slate-200">
+                      {Object.keys(policySummary.mitreRestrictions).length > 0 ? (
+                        Object.entries(policySummary.mitreRestrictions).map(([tactic, actions]) => (
+                          <span key={tactic} className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800">
+                            {tactic}: {Array.isArray(actions) ? actions.join(', ') : ''}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="text-slate-400">None configured</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="p-4 rounded-lg bg-amber-950/20 border border-amber-800/40 text-xs font-mono text-amber-200">
+                {policyError || 'Governance policy metadata could not be retrieved from /api/v1/governance/policy. Thresholds are intentionally omitted rather than inferred.'}
+              </div>
+            )}
+          </div>
+
           {/* ========================================================================= */}
           {/* STEP 3: GOVERNED ENDPOINT MITIGATION & HUMAN-IN-THE-LOOP CONTROL PANEL   */}
           {/* ========================================================================= */}
-          <div className="p-6 rounded-xl bg-gradient-to-b from-slate-900/90 to-soc-card border border-slate-800 shadow-2xl space-y-5">
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-800 gap-3">
               <div className="flex items-center gap-3">
-                <div className="p-2 rounded-lg bg-cyan-950/60 border border-cyan-800/40 text-cyan-400">
+                <div className="p-2 rounded-lg bg-cyan-950/60 border border-cyan-800/40 text-cyan-400 shrink-0">
                   <Zap className="w-5 h-5" />
                 </div>
                 <div>
@@ -441,12 +573,15 @@ export function GovernancePage({
                   </p>
                 </div>
               </div>
-              <ApprovalStatusBadge status={approvalStatus} />
+              <ApprovalStatusBadge status={approvalStatus} decision={effectiveDecision} />
             </div>
 
             {/* Notification alert banner */}
             {approvalMessage && (
-              <div className={`p-3 rounded-lg border text-xs font-mono flex items-center gap-2 ${
+              <div
+                role="status"
+                aria-live="polite"
+                className={`p-3 rounded-lg border text-xs font-mono flex items-center gap-2 ${
                 approvalMessage.type === 'success' 
                   ? 'bg-emerald-950/40 border-emerald-800 text-emerald-300' 
                   : approvalMessage.type === 'info'
@@ -461,7 +596,7 @@ export function GovernancePage({
             {/* Human Approval Required Action Box */}
             {approvalStatus === 'PENDING' && (
               <div className="p-5 rounded-xl bg-amber-950/20 border border-amber-600/40 space-y-4">
-                <div className="flex items-start justify-between gap-4">
+                <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
                   <div className="flex items-start gap-3">
                     <Clock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
                     <div>
@@ -475,60 +610,85 @@ export function GovernancePage({
                     </div>
                   </div>
                   
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     <button
+                      type="button"
                       onClick={() => handleApproveMitigation(null)}
                       disabled={isApproving || isRejecting}
-                      className="px-4 py-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-mono text-xs font-bold rounded-lg shadow-lg shadow-emerald-950/50 flex items-center gap-2 transition"
+                      className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-mono text-xs font-bold rounded-lg flex items-center gap-2 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
                     >
                       <Check className="w-4 h-4" />
                       {isApproving ? 'Dispatching...' : 'Approve & Execute All'}
                     </button>
                     <button
+                      type="button"
                       onClick={() => setIsRejectionModalOpen(true)}
                       disabled={isApproving || isRejecting}
-                      className="px-3 py-2 bg-slate-900 hover:bg-rose-950/50 text-rose-300 border border-rose-800/60 disabled:opacity-50 font-mono text-xs font-semibold rounded-lg flex items-center gap-1.5 transition"
+                      className="px-3 py-2 bg-slate-900 hover:bg-rose-950/50 text-rose-300 border border-rose-800/60 disabled:opacity-50 font-mono text-xs font-semibold rounded-lg flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
                     >
                       <X className="w-4 h-4" />
                       Reject
                     </button>
                   </div>
                 </div>
-              </div>
-            )}
-
-            {/* Approved / Auto-Approved notification */}
-            {approvalStatus === 'APPROVED' && (
-              <div className="p-4 rounded-xl bg-emerald-950/20 border border-emerald-600/30 flex items-center gap-3">
-                <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
-                <div className="text-xs font-mono text-emerald-200">
-                  <span className="font-bold text-white block">Mitigation Approved by Analyst</span>
-                  Commands have been submitted to endpoint queues and are actively executing via agent heartbeats.
+                <div className="text-[11px] font-mono text-amber-300 tabular-nums pt-2 border-t border-amber-900/40 flex flex-wrap gap-3">
+                  <span>Queued: {commandSummary.total}</span>
+                  <span>Pending: {commandSummary.pending}</span>
+                  <span>Sent: {commandSummary.sent}</span>
+                  <span>Executed: {commandSummary.executed}</span>
+                  <span>Simulated: {commandSummary.simulated}</span>
+                  <span>Failed: {commandSummary.failed}</span>
                 </div>
               </div>
             )}
 
-            {approvalStatus === 'AUTO_APPROVED' && (
-              <div className="p-4 rounded-xl bg-gradient-to-r from-cyan-950/40 via-teal-950/30 to-slate-900 border border-cyan-500/50 shadow-lg shadow-cyan-950/50 space-y-2">
-                <div className="flex items-center justify-between">
+            {/* Approved / Auto-Approve Policy / Rejected notification */}
+            {approvalStatus === 'APPROVED' && (
+              <div className="p-4 rounded-xl bg-emerald-950/20 border border-emerald-600/30 space-y-2">
+                <div className="flex items-center gap-3">
+                  <CheckCircle2 className="w-5 h-5 text-emerald-400 shrink-0" />
+                  <div className="text-xs font-mono text-emerald-200">
+                    <span className="font-bold text-white block">Mitigation Approved by Analyst</span>
+                    Approval recorded. Queued commands are delivered via 15s endpoint heartbeats and tracked below by terminal acknowledgment.
+                  </div>
+                </div>
+                <div className="text-[11px] font-mono text-emerald-300 tabular-nums flex flex-wrap gap-3 pt-2 border-t border-emerald-900/40">
+                  <span>Queued: {commandSummary.total}</span>
+                  <span>Pending: {commandSummary.pending}</span>
+                  <span>Sent: {commandSummary.sent}</span>
+                  <span>Executed: {commandSummary.executed}</span>
+                  <span>Simulated: {commandSummary.simulated}</span>
+                  <span>Failed: {commandSummary.failed}</span>
+                </div>
+              </div>
+            )}
+
+            {isAutoPolicy && approvalStatus !== 'APPROVED' && approvalStatus !== 'REJECTED' && (
+              <div className="p-4 rounded-xl bg-cyan-950/35 border border-cyan-500/45 space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
-                    <span className="p-1 rounded bg-cyan-950 border border-cyan-500/60 text-cyan-400 animate-pulse">
+                    <span className="p-1 rounded bg-cyan-950 border border-cyan-500/60 text-cyan-400">
                       <Zap className="w-4 h-4" />
                     </span>
                     <span className="text-xs font-mono font-bold text-white tracking-wide uppercase">
-                      Zero-Latency Autonomous Closed-Loop Response Executed
+                      Policy Authorized: AUTO_APPROVE ({approvalStatus})
                     </span>
                   </div>
                   <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-cyan-950 text-cyan-300 border border-cyan-500/60">
-                    ⚡ AUTONOMOUS POLICY SATISFIED
+                    HUMAN GATE NOT REQUIRED
                   </span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed font-mono">
-                  Trust Score &ge; 80%, Risk &le; 40%, and Severity &le; Medium. In accordance with TGAM-SOC policy, containment was automatically authorized and dispatched to endpoint heartbeat queues with 0ms analyst delay.
+                  {decision?.reason || 'Governance policy criteria passed for autonomous authorization.'}
+                  {policySummary
+                    ? ` Active policy ${policySummary.policyVersion} (Trust >= ${policySummary.autoApproveMinTrust}, Risk <= ${policySummary.autoApproveMaxRisk}, Confidence >= ${policySummary.autoApproveMinConfidence}).`
+                    : ''}
                 </p>
-                <div className="text-[11px] font-mono text-cyan-300 pt-1 border-t border-cyan-900/50 flex items-center justify-between">
-                  <span>Dispatched Actions: {dispatchedCommands.length} command(s) active</span>
-                  <span>Execution Target: Agent Heartbeat Beacon (every 15s)</span>
+                <div className="text-[11px] font-mono text-cyan-300 tabular-nums pt-2 border-t border-cyan-900/50 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Queued: {commandSummary.total} | Pending: {commandSummary.pending} | Sent: {commandSummary.sent} | Executed: {commandSummary.executed} | Simulated: {commandSummary.simulated} | Failed: {commandSummary.failed}
+                  </span>
+                  <span>Delivery: 15s Agent Heartbeat Poll</span>
                 </div>
               </div>
             )}
@@ -538,7 +698,27 @@ export function GovernancePage({
                 <XCircle className="w-5 h-5 text-rose-400 shrink-0" />
                 <div className="text-xs font-mono text-rose-200">
                   <span className="font-bold text-white block">Mitigation Rejected</span>
-                  The analyst rejected automated mitigation. No containment actions were dispatched to endpoints.
+                  The analyst rejected automated mitigation. Queued commands: {commandSummary.total}.
+                </div>
+              </div>
+            )}
+
+            {effectiveDecision === 'HOLD' && approvalStatus !== 'PENDING' && (
+              <div className="p-4 rounded-xl bg-orange-950/20 border border-orange-600/40 flex items-center gap-3">
+                <AlertTriangle className="w-5 h-5 text-orange-400 shrink-0" />
+                <div className="text-xs font-mono text-orange-200">
+                  <span className="font-bold text-white block">Governance Policy On Hold</span>
+                  {decision?.reason || 'Policy placed this incident on HOLD; no autonomous containment is authorized.'}
+                </div>
+              </div>
+            )}
+
+            {effectiveDecision === 'REJECT' && (
+              <div className="p-4 rounded-xl bg-rose-950/20 border border-rose-600/40 flex items-center gap-3">
+                <XCircle className="w-5 h-5 text-rose-400 shrink-0" />
+                <div className="text-xs font-mono text-rose-200">
+                  <span className="font-bold text-white block">Governance Policy Rejected Incident Action</span>
+                  {decision?.reason || 'Policy rejected autonomous or recommended action due to trust/risk/contradiction constraints.'}
                 </div>
               </div>
             )}
@@ -560,17 +740,19 @@ export function GovernancePage({
                           {approvalStatus === 'PENDING' && (
                             <div className="flex items-center gap-1.5">
                               <button
+                                type="button"
                                 onClick={() => openCustomizeModal(rec)}
                                 disabled={isApproving}
-                                className="px-2 py-1 text-[11px] font-mono text-cyan-300 hover:text-white bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-800/60 rounded transition flex items-center gap-1"
+                                className="px-2 py-1 text-[11px] font-mono text-cyan-300 hover:text-white bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-800/60 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 flex items-center gap-1"
                               >
                                 <Sliders className="w-3 h-3 text-cyan-400" />
                                 Customize
                               </button>
                               <button
+                                type="button"
                                 onClick={() => handleApproveMitigation(actionType)}
                                 disabled={isApproving}
-                                className="px-2 py-1 text-[11px] font-mono text-emerald-300 hover:text-white bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/60 rounded transition flex items-center gap-1"
+                                className="px-2 py-1 text-[11px] font-mono text-emerald-300 hover:text-white bg-emerald-950/60 hover:bg-emerald-900/60 border border-emerald-800/60 rounded transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 flex items-center gap-1"
                               >
                                 <Check className="w-3 h-3 text-emerald-400" />
                                 Approve
@@ -594,12 +776,12 @@ export function GovernancePage({
 
             {/* Live Endpoint Commands Execution Audit Trail */}
             <div className="space-y-3 pt-3 border-t border-slate-800">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-mono text-slate-400 uppercase tracking-wider flex items-center gap-1.5">
                   <Terminal className="w-3.5 h-3.5 text-cyan-400" />
                   Dispatched Endpoint Commands ({dispatchedCommands.length})
                 </span>
-                <span className="text-[10px] font-mono text-slate-500">
+                <span className="text-[10px] font-mono text-slate-400">
                   Target Endpoint Delivery via Heartbeat
                 </span>
               </div>
@@ -619,12 +801,17 @@ export function GovernancePage({
                     </thead>
                     <tbody className="divide-y divide-slate-800/60 bg-slate-900/40">
                       {dispatchedCommands.map((cmd) => {
-                        const statusColor = 
-                          cmd.status === 'EXECUTED' 
+                        const cmdStatus = String(cmd.status || 'UNKNOWN').toUpperCase();
+                        const statusColor =
+                          cmdStatus === 'EXECUTED'
                             ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/60'
-                            : cmd.status === 'FAILED'
+                            : cmdStatus === 'SIMULATED'
+                            ? 'text-cyan-300 bg-cyan-950/60 border-cyan-800/60'
+                            : cmdStatus === 'SENT'
+                            ? 'text-blue-300 bg-blue-950/60 border-blue-800/60'
+                            : cmdStatus === 'FAILED' || cmdStatus === 'REJECTED'
                             ? 'text-rose-400 bg-rose-950/60 border-rose-800/60'
-                            : 'text-amber-400 bg-amber-950/60 border-amber-800/60 animate-pulse';
+                            : 'text-amber-400 bg-amber-950/60 border-amber-800/60';
 
                         return (
                           <tr key={cmd.command_id} className="hover:bg-slate-800/40 transition">
@@ -648,6 +835,7 @@ export function GovernancePage({
                             </td>
                             <td className="py-2 px-3 text-right">
                               <button
+                                type="button"
                                 onClick={() => setActiveJson({
                                   title: `Command: ${cmd.command_type} (${cmd.command_id})`,
                                   data: {
@@ -661,7 +849,7 @@ export function GovernancePage({
                                     updated_at: cmd.updated_at
                                   }
                                 })}
-                                className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded text-[10px] transition"
+                                className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-cyan-300 rounded text-[10px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                               >
                                 View
                               </button>
@@ -673,7 +861,7 @@ export function GovernancePage({
                   </table>
                 </div>
               ) : (
-                <div className="p-4 rounded-lg bg-slate-900/30 border border-slate-800 text-xs text-slate-500 font-mono text-center">
+                <div className="p-4 rounded-lg bg-slate-900/30 border border-slate-800 text-xs text-slate-400 font-mono text-center">
                   No remote commands have been dispatched for this incident yet.
                 </div>
               )}
@@ -681,13 +869,13 @@ export function GovernancePage({
           </div>
 
           {/* Provenance History & Audit Chain */}
-          <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2">
                 <History className="w-5 h-5 text-indigo-400" />
                 <h3 className="text-sm font-semibold text-white">Provenance Audit Trail</h3>
               </div>
-              <span className="text-xs font-mono text-slate-400">
+              <span className="text-xs font-mono tabular-nums text-slate-400">
                 {history?.historical_decisions?.length || 0} Historical Records
               </span>
             </div>
@@ -699,7 +887,7 @@ export function GovernancePage({
                   <div className="flex items-center gap-2 text-cyan-300">
                     <span className="w-2 h-2 rounded-full bg-cyan-400"></span>
                     <span>Incident: {history.incident.incident_id}</span>
-                    <span className="text-slate-500">({history.incident.status})</span>
+                    <span className="text-slate-400">({history.incident.status})</span>
                   </div>
 
                   <div className="flex items-center gap-2 text-indigo-300 pl-4 border-l border-slate-700">
@@ -725,8 +913,9 @@ export function GovernancePage({
                     Confirm that the backend properly rejects unauthorized manual write overrides.
                   </div>
                   <button
+                    type="button"
                     onClick={handleTestOverrideRejection}
-                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-amber-300 border border-slate-600 transition flex items-center gap-1.5 shrink-0"
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-amber-300 border border-slate-600 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98] flex items-center gap-1.5 shrink-0"
                   >
                     <Lock className="w-3.5 h-3.5 text-amber-400" />
                     Verify 501 Override Blocker
@@ -734,7 +923,10 @@ export function GovernancePage({
                 </div>
 
                 {overrideTestResult && (
-                  <div className={`p-3 rounded-lg border text-xs font-mono ${
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`p-3 rounded-lg border text-xs font-mono ${
                     overrideTestResult.success
                       ? 'bg-emerald-950/40 border-emerald-800 text-emerald-300'
                       : 'bg-rose-950/40 border-rose-800 text-rose-300'
@@ -749,7 +941,7 @@ export function GovernancePage({
           </div>
 
           {/* Payload Collision & Integrity Conflicts Audit */}
-          <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2">
                 <ShieldAlert className="w-5 h-5 text-cyan-400" />
@@ -804,18 +996,24 @@ export function GovernancePage({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Reject Mitigation Recommendation"
+          aria-labelledby="reject-mitigation-dialog-title"
           className="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 flex items-center justify-center p-4"
         >
-          <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg p-5 space-y-4 shadow-2xl">
+          <div
+            ref={rejectDialogRef}
+            tabIndex={-1}
+            className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg p-5 space-y-4 shadow-2xl focus:outline-none"
+          >
             <div className="flex items-center justify-between border-b border-slate-800 pb-3">
-              <h3 className="text-sm font-bold text-white flex items-center gap-2">
+              <h3 id="reject-mitigation-dialog-title" className="text-sm font-bold text-white flex items-center gap-2">
                 <XCircle className="w-4 h-4 text-rose-400" />
                 Reject Mitigation Recommendation
               </h3>
               <button
+                type="button"
+                aria-label="Close rejection dialog"
                 onClick={() => setIsRejectionModalOpen(false)}
-                className="text-slate-400 hover:text-white"
+                className="text-slate-400 hover:text-white p-1 rounded"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -827,24 +1025,30 @@ export function GovernancePage({
             </p>
 
             <textarea
+              id="reject-rationale-textarea"
+              name="rejectionReason"
+              aria-label="Rejection rationale"
               value={rejectionReason}
               onChange={(e) => setRejectionReason(e.target.value)}
               rows={3}
-              className="w-full p-2.5 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-white focus:outline-none focus:border-cyan-500"
+              className="w-full p-2.5 bg-slate-950 border border-slate-700 rounded-lg text-xs font-mono text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
               placeholder="Enter rationale for rejecting mitigation..."
             />
 
             <div className="flex items-center justify-end gap-2 pt-2">
               <button
+                ref={rejectCancelBtnRef}
+                type="button"
                 onClick={() => setIsRejectionModalOpen(false)}
-                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-300 rounded-lg transition"
+                className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-300 rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
               >
                 Cancel
               </button>
               <button
+                type="button"
                 onClick={handleRejectMitigation}
                 disabled={isRejecting || !rejectionReason.trim()}
-                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-mono text-white font-bold rounded-lg transition"
+                className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-xs font-mono text-white font-bold rounded-lg transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
               >
                 {isRejecting ? 'Rejecting...' : 'Confirm Rejection'}
               </button>
@@ -858,15 +1062,19 @@ export function GovernancePage({
         <div
           role="dialog"
           aria-modal="true"
-          aria-label="Customize Mitigation Parameters"
+          aria-labelledby="customize-mitigation-dialog-title"
           className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4"
         >
-          <div className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg shadow-2xl overflow-hidden">
+          <div
+            ref={customizeDialogRef}
+            tabIndex={-1}
+            className="bg-slate-900 border border-slate-700 rounded-xl w-full max-w-lg shadow-2xl overflow-hidden focus:outline-none"
+          >
             <div className="p-4 border-b border-slate-800 bg-slate-950 flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <Sliders className="w-5 h-5 text-cyan-400" />
                 <div>
-                  <h3 className="text-sm font-bold text-white">
+                  <h3 id="customize-mitigation-dialog-title" className="text-sm font-bold text-white">
                     Customize Mitigation Parameters
                   </h3>
                   <p className="text-[11px] text-slate-400 font-mono">
@@ -875,17 +1083,19 @@ export function GovernancePage({
                 </div>
               </div>
               <button
+                type="button"
+                aria-label="Close customize parameters dialog"
                 onClick={() => setCustomizeModalRec(null)}
-                className="text-slate-400 hover:text-white text-xs p-1"
+                className="text-slate-400 hover:text-white text-xs p-1 rounded"
               >
-                ✕
+                <X className="w-4 h-4" />
               </button>
             </div>
 
             <form onSubmit={handleExecuteCustomizedApproval} className="p-5 space-y-4 text-xs font-mono">
               <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 space-y-1">
                 <div className="flex justify-between items-center">
-                  <span className="text-slate-500 uppercase text-[10px]">RECOMMENDED STRATEGY:</span>
+                  <span className="text-slate-400 uppercase text-[10px]">RECOMMENDED STRATEGY:</span>
                   <ActionBadge action={customizeModalRec.type || customizeModalRec.action || 'CONTAINMENT'} />
                 </div>
                 <p className="text-[11px] text-slate-300 pt-1">
@@ -897,16 +1107,18 @@ export function GovernancePage({
               <div className="space-y-3">
                 {(customizeModalRec.type || customizeModalRec.action || '').toUpperCase().includes('BLOCK') && (
                   <div>
-                    <label className="block text-slate-300 font-semibold mb-1 text-[11px]">
+                    <label htmlFor="customize-ip-input" className="block text-slate-300 font-semibold mb-1 text-[11px]">
                       Target Attacker IP Address *
                     </label>
                     <input
+                      id="customize-ip-input"
+                      name="targetIp"
                       type="text"
                       required
                       value={customizeForm.ip}
                       onChange={(e) => setCustomizeForm({ ...customizeForm, ip: e.target.value })}
                       placeholder="e.g. 192.168.1.100"
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-cyan-500 text-xs"
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 text-xs"
                     />
                   </div>
                 )}
@@ -914,27 +1126,31 @@ export function GovernancePage({
                 {(customizeModalRec.type || customizeModalRec.action || '').toUpperCase().includes('PROCESS') && (
                   <div className="space-y-2">
                     <div>
-                      <label className="block text-slate-300 font-semibold mb-1 text-[11px]">
+                      <label htmlFor="customize-process-name-input" className="block text-slate-300 font-semibold mb-1 text-[11px]">
                         Target Process Name
                       </label>
                       <input
+                        id="customize-process-name-input"
+                        name="targetProcessName"
                         type="text"
                         value={customizeForm.process_name}
                         onChange={(e) => setCustomizeForm({ ...customizeForm, process_name: e.target.value })}
                         placeholder="e.g. mimikatz.exe"
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-cyan-500 text-xs"
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 text-xs"
                       />
                     </div>
                     <div>
-                      <label className="block text-slate-300 font-semibold mb-1 text-[11px]">
+                      <label htmlFor="customize-process-id-input" className="block text-slate-300 font-semibold mb-1 text-[11px]">
                         OR Target Process PID
                       </label>
                       <input
+                        id="customize-process-id-input"
+                        name="targetProcessId"
                         type="number"
                         value={customizeForm.process_id}
                         onChange={(e) => setCustomizeForm({ ...customizeForm, process_id: e.target.value })}
                         placeholder="e.g. 4832"
-                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-cyan-500 text-xs"
+                        className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 text-xs"
                       />
                     </div>
                   </div>
@@ -942,63 +1158,71 @@ export function GovernancePage({
 
                 {(customizeModalRec.type || customizeModalRec.action || '').toUpperCase().includes('ACCOUNT') && (
                   <div>
-                    <label className="block text-slate-300 font-semibold mb-1 text-[11px]">
+                    <label htmlFor="customize-username-input" className="block text-slate-300 font-semibold mb-1 text-[11px]">
                       Target Account Username *
                     </label>
                     <input
+                      id="customize-username-input"
+                      name="targetUsername"
                       type="text"
                       required
                       value={customizeForm.username}
                       onChange={(e) => setCustomizeForm({ ...customizeForm, username: e.target.value })}
                       placeholder="e.g. compromised_user"
-                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-cyan-500 text-xs"
+                      className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 text-xs"
                     />
                   </div>
                 )}
 
                 <div>
-                  <label className="block text-slate-300 font-semibold mb-1 text-[11px]">
+                  <label htmlFor="customize-reason-input" className="block text-slate-300 font-semibold mb-1 text-[11px]">
                     Analyst Authorization Note
                   </label>
                   <input
+                    id="customize-reason-input"
+                    name="authorizationReason"
                     type="text"
                     required
                     value={customizeForm.reason}
                     onChange={(e) => setCustomizeForm({ ...customizeForm, reason: e.target.value })}
-                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus:outline-none focus:border-cyan-500 text-xs"
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-700 rounded text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 text-xs"
                   />
                 </div>
 
                 {/* Safe Simulation Mode Toggle */}
-                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between">
-                  <div>
+                <div className="p-3 rounded-lg bg-slate-950 border border-slate-800 flex items-center justify-between gap-3">
+                  <div id="customize-simulate-label">
                     <span className="font-bold text-white block">Safe Simulation Mode (Forced in Non-Production)</span>
                     <span className="text-[10px] text-slate-400">Non-PRODUCTION backends &amp; agents automatically enforce simulate=true without OS mutation</span>
                   </div>
-                  <label className="relative inline-flex items-center cursor-pointer">
+                  <label htmlFor="customize-simulate-checkbox" className="relative inline-flex items-center cursor-pointer shrink-0">
                     <input
+                      id="customize-simulate-checkbox"
+                      aria-labelledby="customize-simulate-label"
+                      name="simulateMode"
                       type="checkbox"
                       checked={customizeForm.simulate}
                       onChange={(e) => setCustomizeForm({ ...customizeForm, simulate: e.target.checked })}
                       className="sr-only peer"
                     />
-                    <div className="w-11 h-6 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-cyan-600"></div>
+                    <div className="w-11 h-6 bg-slate-700 peer-focus-visible:ring-2 peer-focus-visible:ring-cyan-400 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-transform peer-checked:bg-cyan-600"></div>
                   </label>
                 </div>
               </div>
 
               <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-800">
                 <button
+                  ref={customizeCancelBtnRef}
                   type="button"
                   onClick={() => setCustomizeModalRec(null)}
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs transition"
+                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isApproving}
-                  className="px-4 py-1.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 text-white font-bold rounded text-xs flex items-center gap-1.5 transition"
+                  className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded text-xs flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
                 >
                   <Check className="w-3.5 h-3.5" />
                   {isApproving ? 'Authorizing...' : 'Authorize & Dispatch'}

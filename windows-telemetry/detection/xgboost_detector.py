@@ -337,6 +337,7 @@ class XGBoostDetector:
 
             booster = xgb.Booster()
             booster.load_model(str(resolved_model))
+            booster.set_param({"nthread": 1})
 
             self._xgb_module = xgb
             self.manifest = manifest_data

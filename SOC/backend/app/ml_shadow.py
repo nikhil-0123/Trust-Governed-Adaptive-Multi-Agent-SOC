@@ -25,7 +25,7 @@ import sqlite3
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Dict, List, Optional
 import uuid
 
 from app.database import get_db_connection
@@ -481,28 +481,61 @@ class ShadowMLWorker(threading.Thread):
     def process_batch(self) -> int:
         processed_count = 0
         with get_db_connection() as conn:
-            conn.execute(
+            has_unseeded = conn.execute(
                 """
-                INSERT INTO ml_shadow_event_state (detection_event_id, status, updated_at)
-                SELECT detection_event_id, 'PENDING', CURRENT_TIMESTAMP
-                FROM events
-                WHERE quarantine_status IN ('ACTIVE_VERIFIED', 'RELEASED')
-                  AND detection_event_id NOT IN (SELECT detection_event_id FROM ml_shadow_event_state)
+                SELECT 1
+                FROM events e
+                WHERE e.quarantine_status IN ('ACTIVE_VERIFIED', 'RELEASED')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM ml_shadow_event_state s
+                      WHERE s.detection_event_id = e.detection_event_id
+                  )
+                LIMIT 1
                 """
-            )
-            conn.commit()
+            ).fetchone()
+            if has_unseeded is not None:
+                conn.execute(
+                    """
+                    INSERT INTO ml_shadow_event_state (detection_event_id, status, updated_at)
+                    SELECT detection_event_id, 'PENDING', CURRENT_TIMESTAMP
+                    FROM events
+                    WHERE quarantine_status IN ('ACTIVE_VERIFIED', 'RELEASED')
+                      AND detection_event_id NOT IN (SELECT detection_event_id FROM ml_shadow_event_state)
+                    """
+                )
+                conn.commit()
 
             stale_window = f"-{self.stale_processing_seconds} seconds"
+            has_actionable = conn.execute(
+                """
+                SELECT 1
+                FROM ml_shadow_event_state s
+                INNER JOIN events e ON s.detection_event_id = e.detection_event_id
+                WHERE (s.status IN ('PENDING', 'FAILED')
+                       OR (s.status = 'PROCESSING' AND datetime(s.updated_at) < datetime('now', ?)))
+                  AND s.attempts < ?
+                  AND e.quarantine_status IN ('ACTIVE_VERIFIED', 'RELEASED')
+                LIMIT 1
+                """,
+                (stale_window, MAX_RETRIES),
+            ).fetchone()
+            if has_actionable is None:
+                return 0
+
             rows = conn.execute(
                 """
                 SELECT s.detection_event_id
                 FROM ml_shadow_event_state s
                 INNER JOIN events e ON s.detection_event_id = e.detection_event_id
                 WHERE (s.status IN ('PENDING', 'FAILED')
-                       OR (s.status = 'PROCESSING' AND s.updated_at < datetime('now', ?)))
+                       OR (s.status = 'PROCESSING' AND datetime(s.updated_at) < datetime('now', ?)))
                   AND s.attempts < ?
                   AND e.quarantine_status IN ('ACTIVE_VERIFIED', 'RELEASED')
-                ORDER BY s.updated_at ASC LIMIT 100
+                ORDER BY COALESCE(
+                    CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.timestamp') ELSE NULL END,
+                    e.ingested_at,
+                    s.updated_at
+                ) ASC, s.detection_event_id ASC LIMIT 100
                 """,
                 (stale_window, MAX_RETRIES),
             ).fetchall()
@@ -623,7 +656,10 @@ def compute_soc_drift_summary(
     os_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute monitoring and drift summary across stored shadow scores cleanly."""
-    query = "SELECT * FROM ml_shadow_scores WHERE status = 'SCORED'"
+    query = (
+        "SELECT model_score, predicted_anomaly, rule_triggered, missing_feature_count "
+        "FROM ml_shadow_scores WHERE status = 'SCORED'"
+    )
     params: List[Any] = []
     if os_name:
         norm = _normalize_os_key(os_name)

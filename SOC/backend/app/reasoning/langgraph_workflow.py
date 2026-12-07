@@ -1,8 +1,9 @@
+import contextvars
 import logging
 import sqlite3
 import time
 import uuid
-from typing import Any, Dict, List, Optional, TypedDict
+from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
@@ -21,12 +22,15 @@ from app.reasoning_agents import (
     AnalysisAgent,
     AnalysisAgentParsingError,
     AnalysisInput,
-    RejectedClaim,
 )
 from app.reasoning_models import Claim, FinalAnalysis, VerificationResult
 from app.reasoning_provider import LLMProviderError, MockLLMProvider
 
 logger = logging.getLogger(__name__)
+
+_GRAPH_RUNTIME_CTX: contextvars.ContextVar[Optional[Tuple[sqlite3.Connection, AnalysisAgent, VerificationAgent, SynthesisAgent]]] = contextvars.ContextVar(
+    "_tgam_langgraph_runtime_ctx", default=None
+)
 
 
 class ReasoningGraphState(TypedDict, total=False):
@@ -73,18 +77,16 @@ class ReasoningWorkflowRunner:
         self.recursion_limit = max(5, min(int(lg_cfg.get("recursion_limit", 10)), 20))
         self.max_node_retries = max(0, min(int(lg_cfg.get("max_node_retries", 1)), 2))
         self.max_claims_to_verify = max(1, min(int(lg_cfg.get("max_claims_to_verify", 25)), 50))
+        self._compiled_graph = self._compile_graph()
 
-    def _build_compiled_graph(
-        self,
-        conn: sqlite3.Connection,
-        analysis_agent: AnalysisAgent,
-        verification_agent: VerificationAgent,
-        synthesis_agent: SynthesisAgent,
-    ):
+    def _compile_graph(self):
         max_node_retries = self.max_node_retries
         max_claims = self.max_claims_to_verify
 
         def analysis_node(state: ReasoningGraphState) -> Dict[str, Any]:
+            ctx = _GRAPH_RUNTIME_CTX.get()
+            assert ctx is not None
+            conn, analysis_agent, _, _ = ctx
             t0 = time.perf_counter()
             retries = int(state.get("retries_used", 0))
             last_exc: Optional[Exception] = None
@@ -132,6 +134,9 @@ class ReasoningWorkflowRunner:
             }
 
         def verification_node(state: ReasoningGraphState) -> Dict[str, Any]:
+            ctx = _GRAPH_RUNTIME_CTX.get()
+            assert ctx is not None
+            conn, _, verification_agent, _ = ctx
             t0 = time.perf_counter()
             accepted_models = [Claim.model_validate(c) for c in (state.get("accepted_claims") or [])]
             v_results: List[Dict[str, Any]] = []
@@ -183,6 +188,9 @@ class ReasoningWorkflowRunner:
             }
 
         def synthesis_node(state: ReasoningGraphState) -> Dict[str, Any]:
+            ctx = _GRAPH_RUNTIME_CTX.get()
+            assert ctx is not None
+            _, _, _, synthesis_agent = ctx
             t0 = time.perf_counter()
             retries = int(state.get("retries_used", 0))
             accepted_models = [Claim.model_validate(c) for c in (state.get("accepted_claims") or [])]
@@ -262,8 +270,11 @@ class ReasoningWorkflowRunner:
         verification_agent: VerificationAgent,
         synthesis_agent: SynthesisAgent,
     ) -> ReasoningGraphState:
-        graph = self._build_compiled_graph(conn, analysis_agent, verification_agent, synthesis_agent)
-        return graph.invoke(initial_state, config={"recursion_limit": self.recursion_limit})
+        token = _GRAPH_RUNTIME_CTX.set((conn, analysis_agent, verification_agent, synthesis_agent))
+        try:
+            return self._compiled_graph.invoke(initial_state, config={"recursion_limit": self.recursion_limit})
+        finally:
+            _GRAPH_RUNTIME_CTX.reset(token)
 
     def run(
         self,

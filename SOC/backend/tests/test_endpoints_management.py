@@ -167,3 +167,87 @@ def test_disruptive_manual_command_dispatch_is_rejected():
             headers=headers,
         )
         assert res.status_code == 403
+
+
+def test_endpoint_delete_and_concurrency_safety():
+    # Register endpoint & queue a diagnostic command
+    hb = client.post("/api/v1/endpoints/heartbeat", json={
+        "agent_id": "win-del-01",
+        "hostname": "win-del-pc",
+        "os": "windows",
+    }, headers=headers)
+    assert hb.status_code == 200
+
+    cmd_res = client.post("/api/v1/endpoints/win-del-01/commands", json={
+        "command_type": "PING",
+        "parameters": {},
+    }, headers=headers)
+    assert cmd_res.status_code == 201
+
+    # Deleting missing endpoint returns 404 without mutating other records
+    r_missing = client.delete("/api/v1/endpoints/nonexistent-agent", headers=headers)
+    assert r_missing.status_code == 404
+
+    # Deleting registered endpoint succeeds and second delete returns 404
+    r_del = client.delete("/api/v1/endpoints/win-del-01", headers=headers)
+    assert r_del.status_code == 200
+    assert r_del.json() == {"acknowledged": True, "agent_id": "win-del-01", "deleted": True}
+
+    r_del_again = client.delete("/api/v1/endpoints/win-del-01", headers=headers)
+    assert r_del_again.status_code == 404
+
+    # Dispatching command to deleted endpoint fails cleanly with 404 (no FK IntegrityError 500)
+    r_cmd_after = client.post("/api/v1/endpoints/win-del-01/commands", json={"command_type": "PING"}, headers=headers)
+    assert r_cmd_after.status_code == 404
+
+    # Concurrent heartbeat + delete + dispatch under BEGIN IMMEDIATE produces zero unhandled 500s
+    import threading
+    from app.main import delete_endpoint, dispatch_command, receive_heartbeat
+    from app.models import EndpointCommandCreate, EndpointHeartbeat
+
+    unexpected_errors = []
+    hb_payload = EndpointHeartbeat(agent_id="win-race-01", hostname="race-pc", os="windows")
+    cmd_payload = EndpointCommandCreate(command_type="PING", parameters={})
+
+    def run_hb():
+        for _ in range(10):
+            try:
+                conn = sqlite3.connect(database.DB_PATH, check_same_thread=False)
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.row_factory = sqlite3.Row
+                try:
+                    receive_heartbeat(hb_payload, auth_ctx=(None, API_TOKEN), db=conn)
+                finally:
+                    conn.close()
+            except Exception as exc:
+                unexpected_errors.append(f"hb: {type(exc).__name__}: {exc}")
+
+    def run_del_and_cmd():
+        from fastapi import HTTPException
+        for _ in range(10):
+            for fn_name in ("cmd", "del"):
+                conn = sqlite3.connect(database.DB_PATH, check_same_thread=False)
+                conn.execute("PRAGMA foreign_keys = ON")
+                conn.execute("PRAGMA busy_timeout = 5000")
+                conn.row_factory = sqlite3.Row
+                try:
+                    if fn_name == "cmd":
+                        dispatch_command("win-race-01", cmd_payload, token=API_TOKEN, db=conn)
+                    else:
+                        delete_endpoint("win-race-01", token=API_TOKEN, db=conn)
+                except HTTPException as he:
+                    if he.status_code != 404:
+                        unexpected_errors.append(f"{fn_name}: HTTP {he.status_code}")
+                except Exception as exc:
+                    unexpected_errors.append(f"{fn_name}: {type(exc).__name__}: {exc}")
+                finally:
+                    conn.close()
+
+    t1 = threading.Thread(target=run_hb)
+    t2 = threading.Thread(target=run_del_and_cmd)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert unexpected_errors == []

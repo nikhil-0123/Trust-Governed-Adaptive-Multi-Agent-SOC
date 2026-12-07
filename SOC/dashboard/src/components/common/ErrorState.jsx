@@ -11,15 +11,16 @@ export function ErrorState({ error, onRetry, onOpenSettings, title = "Data Acqui
         {isNetwork ? <WifiOff className="w-6 h-6" /> : isUnauthorized ? <KeyRound className="w-6 h-6" /> : <AlertCircle className="w-6 h-6" />}
       </div>
       <h3 className="text-base font-semibold text-rose-200">{title}</h3>
-      <p className="mt-1 text-sm text-slate-300 max-w-lg mx-auto font-mono text-xs bg-slate-950/60 p-3 rounded border border-rose-900/40 mt-3 text-left">
+      <p className="mt-3 text-xs text-slate-300 max-w-lg mx-auto font-mono bg-slate-950/60 p-3 rounded border border-rose-900/40 text-left break-words">
         {error || 'An unexpected error occurred while communicating with the central SOC backend.'}
       </p>
 
-      <div className="mt-5 flex items-center justify-center gap-3">
+      <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
         {onRetry && (
           <button
+            type="button"
             onClick={onRetry}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-soc-panel hover:bg-slate-700 text-sm font-medium text-white border border-slate-600 transition"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-soc-panel hover:bg-slate-700 text-sm font-medium text-white border border-slate-600 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
           >
             <RefreshCw className="w-4 h-4" />
             Retry Query
@@ -27,8 +28,9 @@ export function ErrorState({ error, onRetry, onOpenSettings, title = "Data Acqui
         )}
         {isUnauthorized && onOpenSettings && (
           <button
+            type="button"
             onClick={onOpenSettings}
-            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-sm font-medium text-white transition shadow-lg shadow-cyan-900/30"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-sm font-medium text-white transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
           >
             <KeyRound className="w-4 h-4" />
             Configure API Bearer Token

@@ -67,7 +67,7 @@ Real-Time Fleet Heatmap & Audit Verification
 | Directory | Subsystem | Description |
 | :--- | :--- | :--- |
 | **`SOC/backend/`** | Central SOC Server | FastAPI application hosting ingestion APIs, database persistence, and autonomous multi-agent workers (`FusionWorker`, `MitreWorker`, `AssessmentWorker`, `ReasoningWorker`, `GovernanceWorker`). |
-| **`SOC/dashboard/`** | Analyst Console | Modern React 19 glassmorphic dashboard featuring Incident Triage, Governance Approval Hub, MITRE ATT&CK Matrix Heatmap, and Fleet Manager. |
+| **`SOC/dashboard/`** | Analyst Console | React 19 analyst console featuring Incident Triage, Governance Approval Hub, MITRE ATT&CK Matrix Heatmap, and Fleet Manager. |
 | **`windows-telemetry/`** | Windows Endpoint Agent | Lightweight Windows telemetry collector (EventLog 4625/4688), rule engine, local outbox, heartbeat worker, and `netsh`/`taskkill` response executor. |
 | **`ubuntu-telemetry/`** | Linux Endpoint Agent | Zero-dependency Linux telemetry agent tailing `/var/log/auth.log`, detecting SSH brute-force/sudo anomalies, and enforcing `iptables` mitigations. |
 | **`ubuntu-server-telemetry/`** | Server Endpoint Agent | Planned dedicated server instrumentation for web and infrastructure logs. |

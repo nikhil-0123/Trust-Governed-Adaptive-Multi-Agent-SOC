@@ -72,9 +72,12 @@ class ApiError extends Error {
 }
 
 async function request(endpoint, options = {}) {
-  const { baseUrl, token, adminToken } = getApiConfig();
+  const { baseUrl: cfgBaseUrl, token: cfgToken, adminToken: cfgAdminToken } = getApiConfig();
+  const baseUrl = String(options.baseUrl ?? cfgBaseUrl).replace(/\/+$/, '');
   const url = `${baseUrl}${endpoint}`;
-  const activeToken = options.useAdminToken ? (adminToken || token) : token;
+  const activeToken = options.tokenOverride !== undefined
+    ? String(options.tokenOverride).trim()
+    : (options.useAdminToken ? (cfgAdminToken || cfgToken) : cfgToken);
   const externalSignal = options.signal;
 
   if (externalSignal?.aborted) {
@@ -106,6 +109,9 @@ async function request(endpoint, options = {}) {
       delete fetchOptions.retries;
       delete fetchOptions.timeout;
       delete fetchOptions.useAdminToken;
+      delete fetchOptions.throwOn404;
+      delete fetchOptions.baseUrl;
+      delete fetchOptions.tokenOverride;
 
       const response = await fetch(url, {
         ...fetchOptions,
@@ -117,7 +123,7 @@ async function request(endpoint, options = {}) {
         throw new ApiError('Unauthorized: Invalid or missing API Bearer token.', 401);
       }
 
-      if (response.status === 404) {
+      if (response.status === 404 && !options.throwOn404) {
         return null;
       }
 
@@ -239,6 +245,10 @@ export const api = {
   },
 
   // Governed Response & Mitigation APIs
+  async getGovernancePolicy(options = {}) {
+    return await request('/api/v1/governance/policy', options);
+  },
+
   async getIncidentGovernance(incidentId, options = {}) {
     return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/governance`, options);
   },
@@ -275,6 +285,7 @@ export const api = {
   async deleteEndpoint(agentId, options = {}) {
     return await request(`/api/v1/endpoints/${encodeURIComponent(agentId)}`, {
       method: 'DELETE',
+      throwOn404: true,
       ...options,
     });
   },

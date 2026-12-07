@@ -1,5 +1,4 @@
 import threading
-import time
 import logging
 import os
 from datetime import datetime, timezone
@@ -51,7 +50,7 @@ class FusionWorker(threading.Thread):
                 SELECT fes.detection_event_id
                 FROM fusion_event_state fes
                 INNER JOIN events e ON fes.detection_event_id = e.detection_event_id
-                WHERE (fes.status IN ('PENDING', 'FAILED') OR (fes.status = 'PROCESSING' AND fes.updated_at < datetime('now', '-1 hour')))
+                WHERE (fes.status IN ('PENDING', 'FAILED') OR (fes.status = 'PROCESSING' AND datetime(fes.updated_at) < datetime('now', '-1 hour')))
                   AND fes.attempts < ?
                   AND e.quarantine_status IN ('ACTIVE_VERIFIED', 'RELEASED')
                 ORDER BY fes.updated_at ASC LIMIT 100

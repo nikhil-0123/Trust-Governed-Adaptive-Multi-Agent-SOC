@@ -412,22 +412,29 @@ class TestEpochGovernance(unittest.TestCase):
             conn.commit()
 
         api_client = TestClient(app)
+        operator_headers = {"Authorization": f"Bearer {os.environ['SOC_API_TOKEN']}"}
         incident_a = api_client.get(
-            "/api/v1/conflicts?incident_id=incident-a", headers=self.headers
+            "/api/v1/conflicts?incident_id=incident-a", headers=operator_headers
         )
         incident_b = api_client.get(
-            "/api/v1/conflicts?incident_id=incident-b", headers=self.headers
+            "/api/v1/conflicts?incident_id=incident-b", headers=operator_headers
         )
-        unscoped = api_client.get("/api/v1/conflicts", headers=self.headers)
+        unscoped = api_client.get("/api/v1/conflicts", headers=operator_headers)
         unauthorized = api_client.get(
             "/api/v1/conflicts?incident_id=incident-a",
             headers={"Authorization": "******"},
         )
+        agent_forbidden = api_client.get(
+            "/api/v1/conflicts?incident_id=incident-a",
+            headers=self.headers,
+        )
 
+        self.assertEqual(incident_a.status_code, 200)
         self.assertEqual([row["event_id"] for row in incident_a.json()], [event_ids[0]])
         self.assertEqual([row["event_id"] for row in incident_b.json()], [event_ids[1]])
         self.assertEqual({row["event_id"] for row in unscoped.json()}, set(event_ids))
         self.assertEqual(unauthorized.status_code, 401)
+        self.assertEqual(agent_forbidden.status_code, 403)
 
     # TEST 3: Concurrent ingestion (threads for identical vs conflicting)
     def test_concurrent_ingestion_safety(self):

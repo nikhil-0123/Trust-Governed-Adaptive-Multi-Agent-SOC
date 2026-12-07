@@ -1,13 +1,17 @@
-import inspect
 import json
 import os
 import sqlite3
 from typing import List, Dict, Any
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from app.reasoning_models import Claim, VerificationOutputSchema, VerificationResult
-from app.reasoning_provider import LLMProvider, LLMProviderError
+from app.reasoning_provider import (
+    LLMProvider,
+    LLMProviderError,
+    load_prompt_cached,
+    supports_response_format,
+)
 from app.evidence_validator import EvidenceValidator
 
 class VerificationInput(BaseModel):
@@ -72,11 +76,10 @@ class VerificationAgent:
         
         safe_version = os.path.basename(prompt_version)
         prompt_path = os.path.join(os.path.dirname(__file__), "prompts", f"{safe_version}.md")
-        if not os.path.exists(prompt_path):
+        try:
+            system_prompt = load_prompt_cached(prompt_path)
+        except FileNotFoundError:
             raise VerificationAgentConfigurationError(f"Configured prompt version '{safe_version}' not found at {prompt_path}.")
-            
-        with open(prompt_path, "r", encoding="utf-8") as f:
-            system_prompt = f.read()
 
         user_prompt = input_data.model_dump_json()
         model_name = self.config.get("model", "mock-model")
@@ -90,7 +93,7 @@ class VerificationAgent:
                 "model": model_name,
                 "timeout_seconds": timeout,
             }
-            if "response_format" in inspect.signature(self.provider.generate).parameters:
+            if supports_response_format(self.provider):
                 gen_kwargs["response_format"] = VerificationOutputSchema.model_json_schema()
             response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:

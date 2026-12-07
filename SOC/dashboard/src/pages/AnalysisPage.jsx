@@ -26,6 +26,7 @@ import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
 import { JsonModal } from '../components/common/JsonModal';
+import { formatScorePercent } from '../utils/governanceState';
 
 export function AnalysisPage({
   incidents = [],
@@ -42,8 +43,10 @@ export function AnalysisPage({
   const [expandedClaimIds, setExpandedClaimIds] = useState(new Set());
   const [copiedId, setCopiedId] = useState(null);
   const abortRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
-  const activeIncident = incidents.find(i => i.incident_id === selectedIncidentId) || incidents[0] || null;
+  const safeIncidents = Array.isArray(incidents) ? incidents : [];
+  const activeIncident = safeIncidents.find(i => i?.incident_id === selectedIncidentId) || safeIncidents[0] || null;
 
   const loadAnalysis = useCallback(async (incidentId) => {
     if (!incidentId) return;
@@ -75,6 +78,15 @@ export function AnalysisPage({
     };
   }, [activeIncident?.incident_id, loadAnalysis]);
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const toggleClaimExpand = (claimId) => {
     setExpandedClaimIds(prev => {
       const next = new Set(prev);
@@ -85,9 +97,10 @@ export function AnalysisPage({
   };
 
   const copyToClipboard = (text, id) => {
-    navigator.clipboard?.writeText(text);
+    navigator.clipboard?.writeText(text)?.catch?.(() => {});
     setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopiedId(null), 2000);
   };
 
   // Parse structured analysis output if formatted as JSON
@@ -175,7 +188,7 @@ export function AnalysisPage({
     switch (status) {
       case 'VERIFIED':
         return (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-600/60 shadow-sm shadow-emerald-950/40">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-mono font-semibold bg-emerald-950/80 text-emerald-300 border border-emerald-600/60">
             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
             VERIFIED
           </span>
@@ -208,15 +221,10 @@ export function AnalysisPage({
   return (
     <div className="space-y-6">
       {/* Top Banner & Incident Selector */}
-      <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col md:flex-row items-start md:items-center justify-between gap-4 shadow-lg backdrop-blur-sm">
-        <div>
-          <div className="flex items-center gap-2">
-            <Workflow className="w-4 h-4 text-cyan-400 animate-pulse" />
-            <span className="text-[10px] font-mono uppercase tracking-widest text-cyan-400 font-bold">
-              Autonomous Multi-Agent SOC Reasoning Engine
-            </span>
-          </div>
-          <h2 className="text-base font-bold font-mono text-white flex items-center gap-3 mt-1">
+      <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+        <div className="min-w-0">
+          <h2 className="text-base font-bold font-mono text-white flex flex-wrap items-center gap-3">
+            <Workflow className="w-4 h-4 text-cyan-400 shrink-0" />
             <span>{activeIncident.incident_id}</span>
             <SeverityBadge severity={activeIncident.max_severity} />
             <StatusBadge status={activeIncident.status} />
@@ -225,13 +233,15 @@ export function AnalysisPage({
 
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-400 font-mono">Case Target:</span>
+            <label htmlFor="analysis-case-select" className="text-xs text-slate-400 font-mono">Case Target:</label>
             <select
+              id="analysis-case-select"
+              name="analysisCaseId"
               value={activeIncident.incident_id}
               onChange={(e) => onSelectIncident(e.target.value)}
-              className="px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+              className="px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
             >
-              {incidents.map((inc) => (
+              {safeIncidents.map((inc) => (
                 <option key={inc.incident_id} value={inc.incident_id}>
                   {inc.incident_id} ({inc.latest_analysis_id ? 'Analyzed' : 'Pending'})
                 </option>
@@ -240,18 +250,20 @@ export function AnalysisPage({
           </div>
 
           <button
+            type="button"
             onClick={() => loadAnalysis(activeIncident.incident_id)}
             disabled={isLoading}
-            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 border border-slate-700 flex items-center gap-1.5 transition"
+            className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-mono text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
           >
-            <Activity className={`w-3.5 h-3.5 text-cyan-400 ${isLoading ? 'animate-spin' : ''}`} />
+            <Activity className={`w-3.5 h-3.5 text-cyan-400 ${isLoading ? 'animate-spin motion-reduce:animate-none' : ''}`} />
             Refresh
           </button>
 
           {analysis && (
             <button
+              type="button"
               onClick={() => setIsJsonOpen(true)}
-              className="px-3 py-1.5 rounded-lg bg-cyan-950/40 hover:bg-cyan-900/50 text-xs font-mono text-cyan-300 border border-cyan-800/50 flex items-center gap-1.5 transition"
+              className="px-3 py-1.5 rounded-lg bg-cyan-950/40 hover:bg-cyan-900/50 text-xs font-mono text-cyan-300 border border-cyan-800/50 flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
             >
               <FileCode className="w-3.5 h-3.5" />
               Raw Audit JSON
@@ -274,7 +286,7 @@ export function AnalysisPage({
         />
       ) : !analysis ? (
         <div className="p-8 rounded-xl bg-soc-card border border-dashed border-slate-700/80 text-center space-y-3">
-          <div className="w-14 h-14 mx-auto rounded-full bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400 shadow-lg shadow-cyan-950/50">
+          <div className="w-14 h-14 mx-auto rounded-full bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center text-cyan-400">
             <BrainCircuit className="w-7 h-7" />
           </div>
           <h3 className="text-base font-semibold text-white">Multi-Agent Analysis Pending / Not Triggered</h3>
@@ -283,8 +295,9 @@ export function AnalysisPage({
           </p>
           <div className="pt-2">
             <button
+              type="button"
               onClick={() => loadAnalysis(activeIncident.incident_id)}
-              className="px-4 py-2 text-xs font-mono rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold transition"
+              className="px-4 py-2 text-xs font-mono rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
             >
               Poll Assessment State
             </button>
@@ -295,61 +308,61 @@ export function AnalysisPage({
           {/* Multi-Agent 3-Stage Pipeline Visualization */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             {/* Stage 1: Analysis Agent */}
-            <div className="p-4 rounded-xl bg-gradient-to-b from-purple-950/30 to-soc-card border border-purple-800/40 relative overflow-hidden group">
+            <div className="p-4 rounded-xl bg-soc-card border border-purple-800/40">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-mono text-purple-400 uppercase tracking-widest font-semibold flex items-center gap-1.5">
-                  <span className="w-2 h-2 rounded-full bg-purple-400 animate-ping" />
+                <span className="text-[10px] font-mono text-purple-300 uppercase tracking-widest font-semibold flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-purple-400" />
                   Stage 1: Analysis Agent
                 </span>
-                <BrainCircuit className="w-5 h-5 text-purple-400/80 group-hover:scale-110 transition-transform" />
+                <BrainCircuit className="w-5 h-5 text-purple-400/80" />
               </div>
               <h4 className="mt-2 text-sm font-semibold text-white">Candidate Claims Extraction</h4>
               <p className="mt-1 text-xs text-slate-400">
                 Maps telemetry indicators to potential MITRE ATT&CK techniques & execution flows.
               </p>
-              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-purple-900/40 text-xs font-mono">
+              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-purple-900/40 text-xs font-mono tabular-nums">
                 <span className="text-purple-300 font-bold">{allCandidateClaims.length} Claims Generated</span>
-                <span className="text-slate-500">•</span>
+                <span className="text-slate-400">•</span>
                 <span className="text-slate-400 text-[11px]">{analysis.prompt_versions?.analysis || 'v1.0'}</span>
               </div>
             </div>
 
             {/* Stage 2: Verification Agent */}
-            <div className="p-4 rounded-xl bg-gradient-to-b from-cyan-950/30 to-soc-card border border-cyan-800/40 relative overflow-hidden group">
+            <div className="p-4 rounded-xl bg-soc-card border border-cyan-800/40">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest font-semibold flex items-center gap-1.5">
+                <span className="text-[10px] font-mono text-cyan-300 uppercase tracking-widest font-semibold flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-cyan-400" />
                   Stage 2: Verification Agent
                 </span>
-                <ShieldCheck className="w-5 h-5 text-cyan-400/80 group-hover:scale-110 transition-transform" />
+                <ShieldCheck className="w-5 h-5 text-cyan-400/80" />
               </div>
               <h4 className="mt-2 text-sm font-semibold text-white">Evidence Cross-Examination</h4>
               <p className="mt-1 text-xs text-slate-400">
                 Strictly verifies claims against ground-truth endpoint detection events.
               </p>
-              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-cyan-900/40 text-xs font-mono">
+              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-cyan-900/40 text-xs font-mono tabular-nums">
                 <span className="text-emerald-400 font-bold">{verifiedClaims.length} Ground-Truth Verified</span>
-                <span className="text-slate-500">•</span>
+                <span className="text-slate-400">•</span>
                 <span className="text-rose-400">{rejectedClaims.length} Refuted</span>
               </div>
             </div>
 
             {/* Stage 3: Synthesis Agent */}
-            <div className="p-4 rounded-xl bg-gradient-to-b from-emerald-950/30 to-soc-card border border-emerald-800/40 relative overflow-hidden group">
+            <div className="p-4 rounded-xl bg-soc-card border border-emerald-800/40">
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-mono text-emerald-400 uppercase tracking-widest font-semibold flex items-center gap-1.5">
+                <span className="text-[10px] font-mono text-emerald-300 uppercase tracking-widest font-semibold flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-emerald-400" />
                   Stage 3: Synthesis Agent
                 </span>
-                <Sparkles className="w-5 h-5 text-emerald-400/80 group-hover:scale-110 transition-transform" />
+                <Sparkles className="w-5 h-5 text-emerald-400/80" />
               </div>
               <h4 className="mt-2 text-sm font-semibold text-white">Threat Fusion & Response</h4>
               <p className="mt-1 text-xs text-slate-400">
                 Synthesizes narrative, models uncertainty, and formulates containment strategy.
               </p>
-              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-emerald-900/40 text-xs font-mono">
+              <div className="mt-3 flex items-center gap-2 pt-2 border-t border-emerald-900/40 text-xs font-mono tabular-nums">
                 <span className="text-emerald-300 font-bold">{recommendations.length} Action(s) Proposed</span>
-                <span className="text-slate-500">•</span>
+                <span className="text-slate-400">•</span>
                 <span className="text-slate-400 text-[11px]">{analysis.model_provenance || 'MockLLM'}</span>
               </div>
             </div>
@@ -365,7 +378,7 @@ export function AnalysisPage({
                   <h3 className="text-sm font-semibold text-white">Multi-Agent Incident Narrative</h3>
                 </div>
                 <span className="text-[11px] font-mono text-slate-400">
-                  Analysis ID: <span className="text-slate-300">{analysis.analysis_id.slice(0, 8)}...</span>
+                  Analysis ID: <span className="text-slate-300">{String(analysis.analysis_id || '').slice(0, 8) || 'Unknown'}...</span>
                 </span>
               </div>
 
@@ -374,7 +387,7 @@ export function AnalysisPage({
                   <span className="text-[10px] font-mono uppercase tracking-wider text-purple-400 font-bold block">
                     Synthesized Executive Summary
                   </span>
-                  <p className="text-xs md:text-sm text-slate-200 leading-relaxed font-sans">
+                  <p className="text-xs md:text-sm text-slate-200 leading-relaxed font-sans max-w-[75ch]">
                     {parsedOutput.incident_summary}
                   </p>
                 </div>
@@ -435,16 +448,14 @@ export function AnalysisPage({
                   <div>
                     <div className="flex justify-between text-xs font-mono mb-1">
                       <span className="text-slate-400">Evidence Trust Score:</span>
-                      <span className="text-emerald-400 font-bold">
-                        {assessmentSnapshot?.trust_score !== undefined
-                          ? `${(assessmentSnapshot.trust_score * 100).toFixed(1)}%`
-                          : 'N/A'}
+                      <span className="text-emerald-400 font-bold tabular-nums">
+                        {formatScorePercent(assessmentSnapshot?.trust_score) ?? 'Unavailable'}
                       </span>
                     </div>
                     <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-gradient-to-r from-emerald-600 to-emerald-400 transition-all duration-500"
-                        style={{ width: `${(assessmentSnapshot?.trust_score || 0) * 100}%` }}
+                        className="w-full h-full bg-emerald-400 rounded-full origin-left transition-transform duration-300 ease-out"
+                        style={{ transform: `scaleX(${Math.min(Math.max(Number(assessmentSnapshot?.trust_score) || 0, 0), 1)})` }}
                       />
                     </div>
                   </div>
@@ -453,21 +464,19 @@ export function AnalysisPage({
                   <div>
                     <div className="flex justify-between text-xs font-mono mb-1">
                       <span className="text-slate-400">Incident Severity Risk:</span>
-                      <span className="text-rose-400 font-bold">
-                        {assessmentSnapshot?.risk_score !== undefined
-                          ? `${(assessmentSnapshot.risk_score * 100).toFixed(1)}%`
-                          : 'N/A'}
+                      <span className="text-rose-400 font-bold tabular-nums">
+                        {formatScorePercent(assessmentSnapshot?.risk_score) ?? 'Unavailable'}
                       </span>
                     </div>
                     <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-gradient-to-r from-amber-500 to-rose-500 transition-all duration-500"
-                        style={{ width: `${(assessmentSnapshot?.risk_score || 0) * 100}%` }}
+                        className="w-full h-full bg-rose-500 rounded-full origin-left transition-transform duration-300 ease-out"
+                        style={{ transform: `scaleX(${Math.min(Math.max(Number(assessmentSnapshot?.risk_score) || 0, 0), 1)})` }}
                       />
                     </div>
                   </div>
 
-                  <div className="pt-2 border-t border-slate-800 space-y-2 text-xs font-mono">
+                  <div className="pt-2 border-t border-slate-800 space-y-2 text-xs font-mono tabular-nums">
                     <div className="flex justify-between text-slate-400">
                       <span>Correlated Events:</span>
                       <span className="text-white">{assessmentSnapshot?.input_snapshot?.detection_event_count ?? 'N/A'}</span>
@@ -519,7 +528,7 @@ export function AnalysisPage({
           </div>
 
           {/* Interactive Claims & Verification Graph / Matrix */}
-          <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-6">
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-6">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-slate-800">
               <div>
                 <h3 className="text-base font-semibold text-white flex items-center gap-2">
@@ -532,23 +541,29 @@ export function AnalysisPage({
               </div>
 
               {/* Tab Filters */}
-              <div className="flex items-center gap-1.5 p-1 bg-slate-900 border border-slate-800 rounded-lg text-xs font-mono">
+              <div className="flex flex-wrap items-center gap-1.5 p-1 bg-slate-900 border border-slate-800 rounded-lg text-xs font-mono tabular-nums">
                 <button
+                  type="button"
+                  aria-pressed={claimTab === 'all'}
                   onClick={() => setClaimTab('all')}
-                  className={`px-3 py-1 rounded-md transition ${claimTab === 'all' ? 'bg-cyan-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
+                  className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'all' ? 'bg-cyan-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
                 >
                   All Claims ({allCandidateClaims.length})
                 </button>
                 <button
+                  type="button"
+                  aria-pressed={claimTab === 'verified'}
                   onClick={() => setClaimTab('verified')}
-                  className={`px-3 py-1 rounded-md transition ${claimTab === 'verified' ? 'bg-emerald-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
+                  className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'verified' ? 'bg-emerald-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
                 >
                   Verified ({verifiedClaims.length})
                 </button>
                 {rejectedClaims.length > 0 && (
                   <button
+                    type="button"
+                    aria-pressed={claimTab === 'rejected'}
                     onClick={() => setClaimTab('rejected')}
-                    className={`px-3 py-1 rounded-md transition ${claimTab === 'rejected' ? 'bg-rose-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
+                    className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'rejected' ? 'bg-rose-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
                   >
                     Refuted ({rejectedClaims.length})
                   </button>
@@ -558,22 +573,25 @@ export function AnalysisPage({
 
             {/* Search Bar */}
             <div className="relative">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-2.5 pointer-events-none" />
               <input
+                id="analysis-claims-search"
+                name="claimsSearch"
                 type="text"
+                aria-label="Search claims by type, statement, or MITRE technique"
                 placeholder="Search claims by type, statement, MITRE technique (e.g. T1059)..."
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full pl-10 pr-4 py-2 text-xs bg-slate-900/80 border border-slate-800 rounded-lg text-white font-mono placeholder:text-slate-500 focus:outline-none focus:border-cyan-500 transition"
+                className="w-full pl-10 pr-4 py-2 text-xs bg-slate-900/80 border border-slate-800 rounded-lg text-white font-mono placeholder:text-slate-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
               />
             </div>
 
             {/* Claims Cards List */}
             {filteredClaims.length === 0 ? (
               <div className="p-8 text-center border border-dashed border-slate-800 rounded-xl space-y-2">
-                <ShieldAlert className="w-8 h-8 text-slate-500 mx-auto" />
+                <ShieldAlert className="w-8 h-8 text-slate-400 mx-auto" />
                 <p className="text-sm font-medium text-slate-300">No claims match the active filter</p>
-                <p className="text-xs text-slate-500">Try switching tabs or resetting the search query.</p>
+                <p className="text-xs text-slate-400">Try switching tabs or resetting the search query.</p>
               </div>
             ) : (
               <div className="space-y-4">
@@ -584,17 +602,19 @@ export function AnalysisPage({
                   return (
                     <div
                       key={claim.claim_id || idx}
-                      className="rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition overflow-hidden"
+                      className="rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition-colors overflow-hidden"
                     >
                       {/* Claim Header Row */}
-                      <div
+                      <button
+                        type="button"
+                        aria-expanded={isExpanded}
                         onClick={() => toggleClaimExpand(claim.claim_id)}
-                        className="p-4 cursor-pointer flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-slate-800/20"
+                        className="w-full text-left p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 hover:bg-slate-800/30 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                       >
                         <div className="flex items-start md:items-center gap-3">
-                          <button className="text-slate-400 hover:text-white mt-0.5 md:mt-0">
+                          <span className="text-slate-400 mt-0.5 md:mt-0 shrink-0" aria-hidden="true">
                             {isExpanded ? <ChevronDown className="w-4 h-4 text-cyan-400" /> : <ChevronRight className="w-4 h-4" />}
-                          </button>
+                          </span>
 
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="font-mono text-xs font-bold text-white">
@@ -614,32 +634,32 @@ export function AnalysisPage({
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-3 pl-7 md:pl-0">
+                        <div className="flex items-center gap-3 pl-7 md:pl-0 shrink-0">
                           <div className="text-right">
-                            <span className="text-[10px] font-mono text-slate-500 block">CONFIDENCE</span>
-                            <span className="text-xs font-mono font-bold text-cyan-300">
-                              {claim.confidence !== undefined ? `${(claim.confidence * 100).toFixed(0)}%` : 'N/A'}
+                            <span className="text-[10px] font-mono text-slate-400 block">CONFIDENCE</span>
+                            <span className="text-xs font-mono font-bold tabular-nums text-cyan-300">
+                              {formatScorePercent(claim?.confidence) ?? 'N/A'}
                             </span>
                           </div>
 
                           {statusVerdictBadge(verResult?.verification_status || claim._status || 'VERIFIED')}
                         </div>
-                      </div>
+                      </button>
 
                       {/* Claim Statement Bar */}
-                      <div className="px-4 pb-3 pl-11 text-xs text-slate-200 font-sans leading-relaxed">
+                      <div className="px-4 pb-3 pl-11 text-xs text-slate-200 font-sans leading-relaxed max-w-[75ch]">
                         {claim.statement}
                       </div>
 
                       {/* Expandable Deep Trace Details */}
                       {isExpanded && (
-                        <div className="px-4 py-4 ml-11 mr-4 mb-4 rounded-lg bg-slate-950/80 border border-slate-800 space-y-4 text-xs font-mono animate-fadeIn">
+                        <div className="px-4 py-4 ml-4 sm:ml-11 mr-4 mb-4 rounded-lg bg-slate-950/80 border border-slate-800 space-y-4 text-xs font-mono">
                           {/* Analytic Reasoning Summary */}
                           <div>
                             <span className="text-[10px] uppercase tracking-wider text-slate-400 block mb-1">
                               Analysis Agent Reasoning:
                             </span>
-                            <p className="text-slate-300 font-sans bg-slate-900/60 p-2.5 rounded border border-slate-800/60 leading-relaxed">
+                            <p className="text-slate-300 font-sans bg-slate-900/60 p-2.5 rounded border border-slate-800/60 leading-relaxed max-w-[75ch]">
                               {claim.reasoning_summary || 'No analytic summary specified.'}
                             </p>
                           </div>
@@ -647,16 +667,16 @@ export function AnalysisPage({
                           {/* Verification Cross-Examination Verdict */}
                           {verResult && (
                             <div className="p-3 rounded bg-emerald-950/10 border border-emerald-800/30 space-y-1.5">
-                              <div className="flex items-center justify-between">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="text-[10px] uppercase tracking-wider text-emerald-400 font-bold flex items-center gap-1.5">
                                   <ShieldCheck className="w-3.5 h-3.5" />
                                   Verification Agent Rationale ({verResult.verifier_agent_id})
                                 </span>
-                                <span className="text-[11px] text-emerald-300 font-bold">
+                                <span className="text-[11px] text-emerald-300 font-bold tabular-nums">
                                   Confidence: {(verResult.confidence * 100).toFixed(0)}%
                                 </span>
                               </div>
-                              <p className="text-slate-300 font-sans text-xs">
+                              <p className="text-slate-300 font-sans text-xs max-w-[75ch]">
                                 {verResult.verification_reason}
                               </p>
                             </div>
@@ -670,10 +690,12 @@ export function AnalysisPage({
                               </span>
                               <div className="flex flex-wrap gap-2">
                                 {claim.supporting_evidence.map((evId) => (
-                                  <div
+                                  <button
+                                    type="button"
                                     key={evId}
                                     onClick={() => copyToClipboard(evId, evId)}
-                                    className="px-2.5 py-1 rounded bg-slate-900 border border-cyan-900/50 hover:border-cyan-500/70 text-cyan-300 text-[11px] font-mono cursor-pointer flex items-center gap-1.5 transition"
+                                    aria-label={`Copy corroborated event ID ${evId}`}
+                                    className="px-2.5 py-1 rounded bg-slate-900 border border-cyan-900/50 hover:border-cyan-500/70 text-cyan-300 text-[11px] font-mono flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                                     title="Click to copy event ID"
                                   >
                                     <Zap className="w-3 h-3 text-cyan-400" />
@@ -681,9 +703,9 @@ export function AnalysisPage({
                                     {copiedId === evId ? (
                                       <Check className="w-3 h-3 text-emerald-400" />
                                     ) : (
-                                      <Copy className="w-3 h-3 text-slate-500" />
+                                      <Copy className="w-3 h-3 text-slate-400" />
                                     )}
-                                  </div>
+                                  </button>
                                 ))}
                               </div>
                             </div>
@@ -714,7 +736,7 @@ export function AnalysisPage({
           </div>
 
           {/* Containment & Remediation Recommendations */}
-          <div className="p-6 rounded-xl bg-soc-card border border-soc-border shadow-xl space-y-4">
+          <div className="p-6 rounded-xl bg-soc-card border border-soc-border space-y-4">
             <div className="flex items-center justify-between pb-3 border-b border-slate-800">
               <div className="flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-emerald-400" />
@@ -730,7 +752,7 @@ export function AnalysisPage({
                 {recommendations.map((rec, i) => (
                   <div
                     key={i}
-                    className="p-4 rounded-xl bg-slate-900/70 border border-indigo-800/40 space-y-2 hover:border-indigo-600/60 transition"
+                    className="p-4 rounded-xl bg-slate-900/70 border border-indigo-800/40 space-y-2 hover:border-indigo-600/60 transition-colors"
                   >
                     <div className="flex items-center justify-between">
                       <span className="px-2.5 py-0.5 rounded text-xs font-mono font-bold bg-indigo-950/80 text-indigo-300 border border-indigo-700/60">
@@ -746,10 +768,10 @@ export function AnalysisPage({
                     </p>
 
                     {rec.supporting_claims && rec.supporting_claims.length > 0 && (
-                      <div className="pt-2 border-t border-slate-800 flex items-center gap-1.5 text-[11px] font-mono text-slate-400">
+                      <div className="pt-2 border-t border-slate-800 flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-400">
                         <span>Supporting Claims:</span>
                         {rec.supporting_claims.map((clmId) => (
-                          <span key={clmId} className="px-1.5 py-0.2 rounded bg-slate-800 text-cyan-300 border border-slate-700">
+                          <span key={clmId} className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">
                             {clmId}
                           </span>
                         ))}

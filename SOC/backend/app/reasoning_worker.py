@@ -7,13 +7,12 @@ import uuid
 from datetime import datetime, timezone
 
 from app.database import get_db_connection
-from app.reasoning_provider import MockLLMProvider, LLMProviderError, get_llm_provider
+from app.reasoning_provider import LLMProviderError, get_llm_provider
 from app.evidence_validator import EvidenceValidator
 from app.reasoning_agents import AnalysisAgent, AnalysisInput, AnalysisAgentParsingError
 from app.reasoning.verification import VerificationAgent, VerificationInput, VerificationAgentParsingError
 from app.reasoning.synthesis import SynthesisAgent, SynthesisInput, SynthesisAgentParsingError
 from app.reasoning.langgraph_workflow import ReasoningWorkflowRunner
-from app.reasoning_models import Claim
 
 logger = logging.getLogger(__name__)
 
@@ -28,12 +27,19 @@ class ReasoningWorker(threading.Thread):
         self._stop_event = threading.Event()
         
         self.config_path = config_path or "app/reasoning_config.json"
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        if config_path is None:
+            full_path = os.path.join(base_dir, "reasoning_config.json")
+        elif os.path.isabs(config_path) or os.path.exists(config_path):
+            full_path = os.path.abspath(config_path)
+        else:
+            full_path = os.path.join(base_dir, config_path)
         try:
-            base_dir = os.path.dirname(__file__)
-            full_path = os.path.join(base_dir, "reasoning_config.json") if not os.path.isabs(self.config_path) else self.config_path
             with open(full_path, "r", encoding="utf-8") as f:
                 self.config = json.load(f)
         except Exception as e:
+            if config_path is not None:
+                raise ReasoningConfigError(f"Failed to load reasoning config '{full_path}': {e}") from e
             logger.error(f"Failed to load reasoning config: {e}")
             self.config = {
                 "worker": {"poll_interval_seconds": 5, "stale_processing_seconds": 3600, "max_evidence_events": 100},
@@ -62,9 +68,18 @@ class ReasoningWorker(threading.Thread):
             ollama_cfg["base_url"] = env_base_url
             self.config["ollama"] = ollama_cfg
 
-        self.poll_interval = self.config.get("worker", {}).get("poll_interval_seconds", 5)
-        self.stale_timeout = self.config.get("worker", {}).get("stale_processing_seconds", 3600)
-        self.max_evidence_events = self.config.get("worker", {}).get("max_evidence_events", 100)
+        worker_cfg = self.config.get("worker") if isinstance(self.config.get("worker"), dict) else {}
+        self.poll_interval = worker_cfg.get("poll_interval_seconds", self.config.get("poll_interval_seconds", 5))
+        self.stale_timeout = self.config.get(
+            "stale_processing_timeout_seconds",
+            worker_cfg.get("stale_processing_seconds", 3600),
+        )
+        self.max_evidence_events = self.config.get(
+            "max_evidence_events",
+            worker_cfg.get("max_evidence_events", 100),
+        )
+        self.batch_size = max(1, int(worker_cfg.get("batch_size", self.config.get("batch_size", 100))))
+        self.max_retries = max(1, int(worker_cfg.get("max_retries", self.config.get("max_retries", 3))))
 
         self.provider = get_llm_provider(self.config)
         self.evidence_validator = EvidenceValidator()
@@ -86,6 +101,9 @@ class ReasoningWorker(threading.Thread):
         
     def stop(self):
         self._stop_event.set()
+        close_fn = getattr(self.provider, "close", None)
+        if callable(close_fn):
+            close_fn()
         
     def run(self):
         logger.info("ReasoningWorker started.")
@@ -101,7 +119,7 @@ class ReasoningWorker(threading.Thread):
         with get_db_connection() as conn:
             # 1. Discover work
             now_iso = datetime.now(timezone.utc).isoformat()
-            stale_threshold = datetime.fromtimestamp(datetime.now(timezone.utc).timestamp() - self.stale_timeout, timezone.utc).isoformat()
+            stale_window = f"-{int(self.stale_timeout)} seconds"
             
             cursor = conn.execute("""
                 SELECT i.incident_id, i.latest_assessment_id, a.status as assessment_status
@@ -109,12 +127,15 @@ class ReasoningWorker(threading.Thread):
                 JOIN assessments a ON i.latest_assessment_id = a.assessment_id
                 LEFT JOIN analysis_state s ON i.incident_id = s.incident_id AND a.assessment_id = s.assessment_id
                 WHERE a.status IN ('COMPLETED', 'INSUFFICIENT_DATA')
+                  AND (s.attempts IS NULL OR s.attempts < ?)
                   AND (
                       s.status IS NULL 
                       OR s.status IN ('PENDING', 'FAILED') 
-                      OR (s.status = 'PROCESSING' AND s.updated_at < ?)
+                      OR (s.status = 'PROCESSING' AND datetime(s.updated_at) < datetime('now', ?))
                   )
-            """, (stale_threshold,))
+                ORDER BY i.updated_at ASC
+                LIMIT ?
+            """, (self.max_retries, stale_window, self.batch_size))
             
             rows = cursor.fetchall()
             for row in rows:
@@ -142,9 +163,12 @@ class ReasoningWorker(threading.Thread):
                             status = 'PROCESSING',
                             attempts = attempts + 1,
                             updated_at = ?
-                        WHERE status IN ('PENDING', 'FAILED') 
-                           OR (status = 'PROCESSING' AND updated_at < ?)
-                    """, (incident_id, assessment_id, now_iso, now_iso, stale_threshold))
+                        WHERE (
+                            status IN ('PENDING', 'FAILED')
+                            OR (status = 'PROCESSING' AND datetime(updated_at) < datetime('now', ?))
+                        )
+                          AND attempts < ?
+                    """, (incident_id, assessment_id, now_iso, now_iso, stale_window, self.max_retries))
                     
                     if claim_cursor.rowcount == 0:
                         conn.rollback()

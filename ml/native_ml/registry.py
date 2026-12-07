@@ -422,6 +422,7 @@ class NativeModelRegistry:
         if model_type == "xgboost":
             booster = xgb.Booster()
             booster.load_model(str(model_path))
+            booster.set_param({"nthread": 1})
             backend_obj = booster
         elif model_type == "isolation_forest":
             # Loaded strictly AFTER SHA-256 verification and path-containment check inside trusted dir

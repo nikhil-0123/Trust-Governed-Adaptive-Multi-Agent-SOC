@@ -228,11 +228,15 @@ def get_incident_endpoint_targets(conn, incident_id: str) -> Dict[str, Any]:
         except Exception:
             continue
 
-    # 3. If no agent_id found yet, attempt to match registered endpoints by hostname or IP
-    if not agent_ids:
-        for host in hostnames:
-            ep_row = conn.execute("SELECT agent_id FROM endpoints WHERE hostname = ? LIMIT 1", (host,)).fetchone()
-            if ep_row and ep_row["agent_id"] not in agent_ids:
+    # 3. If no agent_id found yet, attempt to match registered endpoints by hostname or IP in one batch query
+    if not agent_ids and hostnames:
+        placeholders = ",".join("?" for _ in hostnames)
+        ep_rows = conn.execute(
+            f"SELECT hostname, agent_id FROM endpoints WHERE hostname IN ({placeholders})",
+            hostnames,
+        ).fetchall()
+        for ep_row in ep_rows:
+            if ep_row["agent_id"] not in agent_ids:
                 agent_ids.append(ep_row["agent_id"])
 
     return {
@@ -263,17 +267,23 @@ def build_endpoint_command_params(
     params["dispatched_at"] = datetime.now(timezone.utc).isoformat()
 
     if norm_action in ("BLOCK_SOURCE", "BLOCK_SOURCE_IP"):
-        # Select target IP from targets
+        # Select target IP from targets; fail closed rather than targeting loopback
         target_ip = params.get("ip") or (targets["source_ips"][0] if targets["source_ips"] else None)
-        params["ip"] = target_ip or "127.0.0.1"
+        clean_ip = str(target_ip).strip() if target_ip is not None else ""
+        if not clean_ip:
+            raise ValueError(f"Missing required target IP address for {norm_action} on incident {incident_id}")
+        params["ip"] = clean_ip
         params["direction"] = params.get("direction", "inbound")
         params["action"] = "block"
 
     elif norm_action == "KILL_PROCESS":
         target_pid = params.get("process_id") or (targets["process_ids"][0] if targets["process_ids"] else None)
         target_pname = params.get("process_name") or (targets["process_names"][0] if targets["process_names"] else None)
+        clean_pname = str(target_pname).strip() if target_pname is not None else ""
+        if target_pid is None and not clean_pname:
+            raise ValueError(f"Missing required target process_id or process_name for KILL_PROCESS on incident {incident_id}")
         params["process_id"] = target_pid
-        params["process_name"] = target_pname
+        params["process_name"] = clean_pname or None
 
     elif norm_action == "ISOLATE_HOST":
         params["mode"] = params.get("mode", "network_isolation")
@@ -354,6 +364,12 @@ def check_incident_evidence_eligibility(conn, incident_id: str) -> Tuple[bool, O
     # Requirement 6: Reject incidents with zero evidence records
     if not rows:
         return False, f"incident {incident_id} has zero associated evidence records"
+
+    channel_cache: Dict[Tuple[str, str], Any] = {}
+    transition_cache: Dict[str, List[Any]] = {}
+    allocation_cache: Dict[Tuple[str, str], List[Any]] = {}
+    any_transition_cache: Dict[Tuple[str, str], bool] = {}
+    watermark_cache: Dict[Tuple[str, str], List[Any]] = {}
 
     for r in rows:
         event_id = r["detection_event_id"]
@@ -452,12 +468,14 @@ def check_incident_evidence_eligibility(conn, incident_id: str) -> Tuple[bool, O
         if isinstance(ev_source_epoch, bool):
             return False, f"evidence {event_id} has invalid boolean source_epoch"
 
-        # Query authoritative channel record
-        ch_cur = conn.execute(
-            "SELECT current_epoch, status FROM agent_channel_epochs WHERE agent_id = ? AND channel = ?",
-            (clean_agent_id, clean_channel)
-        )
-        ch_row = ch_cur.fetchone()
+        # Query authoritative channel record (memoized per (agent_id, channel))
+        ch_key = (clean_agent_id, clean_channel)
+        if ch_key not in channel_cache:
+            channel_cache[ch_key] = conn.execute(
+                "SELECT current_epoch, status FROM agent_channel_epochs WHERE agent_id = ? AND channel = ?",
+                (clean_agent_id, clean_channel)
+            ).fetchone()
+        ch_row = channel_cache[ch_key]
 
         # Requirement: Require an existing authoritative agent_channel_epochs record
         if not ch_row:
@@ -503,12 +521,13 @@ def check_incident_evidence_eligibility(conn, incident_id: str) -> Tuple[bool, O
             # Query exact transition record if transition_id is present (no broad query!)
             if ev_transition_id:
                 clean_tid = str(ev_transition_id).strip()
-                t_cur = conn.execute("""
-                    SELECT transition_id, agent_id, source_channel, target_channel, target_epoch, transition_type, payload, recovery_request_id
-                    FROM channel_transitions
-                    WHERE transition_id = ?
-                """, (clean_tid,))
-                transitions = t_cur.fetchall()
+                if clean_tid not in transition_cache:
+                    transition_cache[clean_tid] = conn.execute("""
+                        SELECT transition_id, agent_id, source_channel, target_channel, target_epoch, transition_type, payload, recovery_request_id
+                        FROM channel_transitions
+                        WHERE transition_id = ?
+                    """, (clean_tid,)).fetchall()
+                transitions = transition_cache[clean_tid]
                 if not transitions:
                     return False, f"evidence {event_id} references non-existent or mismatched transition '{clean_tid}'"
                 t_match = transitions[0]
@@ -520,19 +539,22 @@ def check_incident_evidence_eligibility(conn, incident_id: str) -> Tuple[bool, O
                 transitions = []
 
             # Query source-scoped recovery allocations for this agent and channel
-            a_cur = conn.execute("""
-                SELECT recovery_request_id, agent_id, channel, recovery_reason, allocated_epoch, allocated_at
-                FROM epoch_allocation_ledger
-                WHERE agent_id = ? AND channel = ?
-            """, (clean_agent_id, clean_channel))
-            allocations = a_cur.fetchall()
+            if ch_key not in allocation_cache:
+                allocation_cache[ch_key] = conn.execute("""
+                    SELECT recovery_request_id, agent_id, channel, recovery_reason, allocated_epoch, allocated_at
+                    FROM epoch_allocation_ledger
+                    WHERE agent_id = ? AND channel = ?
+                """, (clean_agent_id, clean_channel)).fetchall()
+            allocations = allocation_cache[ch_key]
 
             # Check if any transitions exist in the DB for this agent and channel
-            any_transitions_in_db = conn.execute("""
-                SELECT 1 FROM channel_transitions
-                WHERE agent_id = ? AND (source_channel = ? OR target_channel = ?)
-                LIMIT 1
-            """, (clean_agent_id, clean_channel, clean_channel)).fetchone() is not None
+            if ch_key not in any_transition_cache:
+                any_transition_cache[ch_key] = conn.execute("""
+                    SELECT 1 FROM channel_transitions
+                    WHERE agent_id = ? AND (source_channel = ? OR target_channel = ?)
+                    LIMIT 1
+                """, (clean_agent_id, clean_channel, clean_channel)).fetchone() is not None
+            any_transitions_in_db = any_transition_cache[ch_key]
 
             # Release provenance check: Reject if no recovery or transition records exist for (agent_id, channel)
             if not any_transitions_in_db and not allocations:
@@ -624,11 +646,12 @@ def check_incident_evidence_eligibility(conn, incident_id: str) -> Tuple[bool, O
 
             # Check channel-level watermark consistency for allocation-authorized evidence when no transition is bound
             if not parsed_transitions:
-                wm_cur = conn.execute("""
-                    SELECT transition_id, payload FROM channel_transitions
-                    WHERE agent_id = ? AND (source_channel = ? OR target_channel = ?)
-                """, (clean_agent_id, clean_channel, clean_channel))
-                for wm_row in wm_cur.fetchall():
+                if ch_key not in watermark_cache:
+                    watermark_cache[ch_key] = conn.execute("""
+                        SELECT transition_id, payload FROM channel_transitions
+                        WHERE agent_id = ? AND (source_channel = ? OR target_channel = ?)
+                    """, (clean_agent_id, clean_channel, clean_channel)).fetchall()
+                for wm_row in watermark_cache[ch_key]:
                     wm_p_raw = wm_row["payload"]
                     try:
                         wm_p = json.loads(wm_p_raw) if isinstance(wm_p_raw, str) else (wm_p_raw or {})
@@ -812,7 +835,8 @@ def dispatch_governed_response(
     recommendations: List[Dict[str, Any]],
     approved_by: str = "AUTONOMOUS_GOVERNANCE",
     target_action: Optional[str] = None,
-    custom_params: Optional[Dict[str, Any]] = None
+    custom_params: Optional[Dict[str, Any]] = None,
+    commit: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Translates approved/autonomous mitigation recommendations into actionable endpoint_commands
@@ -831,9 +855,12 @@ def dispatch_governed_response(
     # Determine which actions to dispatch
     actions_to_process = []
     if target_action:
+        norm_target = str(target_action).strip().upper()
+        if norm_target not in SUPPORTED_RESPONSE_ACTIONS:
+            raise ValueError(f"Unsupported response action '{target_action}'")
         actions_to_process.append({
-            "type": target_action.upper(),
-            "reason": f"Manually approved action '{target_action}' by {approved_by}"
+            "type": norm_target,
+            "reason": f"Manually approved action '{norm_target}' by {approved_by}"
         })
     elif recommendations:
         for rec in recommendations:
@@ -847,12 +874,17 @@ def dispatch_governed_response(
     dispatched = []
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # WP-1E Phase 5: Acquire immediate transaction lock for SQLite write reservation
-    try:
-        conn.execute("BEGIN IMMEDIATE")
-    except sqlite3.OperationalError:
-        # Connection may already be inside an active transaction or autocommit off
-        pass
+    # WP-1E Phase 5: Acquire immediate transaction lock or savepoint when caller owns transaction
+    outer_sp = None
+    if commit:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError:
+            # Connection may already be inside an active transaction or autocommit off
+            pass
+    else:
+        outer_sp = f"sp_dispatch_{uuid.uuid4().hex[:8]}"
+        conn.execute(f"SAVEPOINT {outer_sp}")
 
     try:
         for action_item in actions_to_process:
@@ -1005,13 +1037,20 @@ def dispatch_governed_response(
                         )
                         continue
 
-        conn.commit()
+        if commit:
+            conn.commit()
+        elif outer_sp:
+            conn.execute(f"RELEASE SAVEPOINT {outer_sp}")
         logger.info(f"Dispatched {len(dispatched)} response command(s) for incident {incident_id} (Approved by: {approved_by})")
         return dispatched
 
     except Exception:
         try:
-            conn.rollback()
+            if commit:
+                conn.rollback()
+            elif outer_sp:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {outer_sp}")
+                conn.execute(f"RELEASE SAVEPOINT {outer_sp}")
         except Exception:
             pass
         raise

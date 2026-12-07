@@ -4,6 +4,7 @@ import { SeverityBadge, StatusBadge, DecisionBadge, ApprovalStatusBadge } from '
 import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
+import { formatSafeDate, isAutoApprovedPolicy } from '../utils/governanceState';
 
 const PAGE_SIZE = 15;
 
@@ -27,11 +28,15 @@ export function IncidentsPage({
   const [page, setPage] = useState(1);
 
   // Filter and sort incidents
+  const safeIncidents = useMemo(() => (Array.isArray(incidents) ? incidents : []), [incidents]);
+
   const filteredIncidents = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return incidents.filter((inc) => {
+    return safeIncidents.filter((inc) => {
+      if (!inc || typeof inc !== 'object') return false;
+      const incId = String(inc.incident_id || '');
       const matchSearch = !q ||
-        inc.incident_id.toLowerCase().includes(q) ||
+        incId.toLowerCase().includes(q) ||
         (inc.max_severity || '').toLowerCase().includes(q) ||
         (inc.status || '').toLowerCase().includes(q) ||
         (inc.governance_decision || '').toLowerCase().includes(q) ||
@@ -47,7 +52,10 @@ export function IncidentsPage({
         decisionFilter === 'ALL' || (inc.governance_decision || '').toUpperCase() === decisionFilter;
 
       const matchApproval =
-        approvalFilter === 'ALL' || (inc.approval_status || '').toUpperCase() === approvalFilter;
+        approvalFilter === 'ALL' ||
+        (approvalFilter === 'AUTO_APPROVED'
+          ? isAutoApprovedPolicy(inc)
+          : (inc.approval_status || '').toUpperCase() === approvalFilter);
 
       return matchSearch && matchSeverity && matchStatus && matchDecision && matchApproval;
     }).sort((a, b) => {
@@ -57,7 +65,7 @@ export function IncidentsPage({
       if (valA > valB) return sortAsc ? 1 : -1;
       return 0;
     });
-  }, [incidents, searchTerm, severityFilter, statusFilter, decisionFilter, approvalFilter, sortField, sortAsc]);
+  }, [safeIncidents, searchTerm, severityFilter, statusFilter, decisionFilter, approvalFilter, sortField, sortAsc]);
 
   const totalPages = Math.max(1, Math.ceil(filteredIncidents.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -67,8 +75,8 @@ export function IncidentsPage({
   }, [filteredIncidents, safePage]);
 
   const selectedIncident = useMemo(() => {
-    return incidents.find(i => i.incident_id === selectedIncidentId) || null;
-  }, [incidents, selectedIncidentId]);
+    return safeIncidents.find(i => i?.incident_id === selectedIncidentId) || null;
+  }, [safeIncidents, selectedIncidentId]);
 
   const toggleSort = (field) => {
     if (sortField === field) {
@@ -82,7 +90,7 @@ export function IncidentsPage({
   if (isLoading) {
     return (
       <div className="space-y-4">
-        <div className="h-12 bg-slate-800/40 rounded-xl animate-pulse"></div>
+        <div className="h-12 bg-slate-800/40 rounded-xl animate-pulse motion-reduce:animate-none"></div>
         <LoadingSkeleton count={6} type="table" />
       </div>
     );
@@ -98,24 +106,28 @@ export function IncidentsPage({
       <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col lg:flex-row gap-3 items-stretch lg:items-center justify-between">
         {/* Search Input */}
         <div className="relative flex-1 min-w-[200px]">
-          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+          <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5 pointer-events-none" />
           <input
+            id="incidents-search"
+            name="incidentsSearch"
             type="text"
             value={searchTerm}
             onChange={(e) => { setSearchTerm(e.target.value); setPage(1); }}
             placeholder="Search incident ID, severity, status, decision..."
             aria-label="Search incidents"
-            className="w-full pl-9 pr-4 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus:outline-none focus:border-cyan-500"
+            className="w-full pl-9 pr-4 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           />
         </div>
 
         {/* Filter Dropdowns */}
         <div className="flex flex-wrap items-center gap-2">
           <select
+            id="incidents-severity-filter"
+            name="severityFilter"
             value={severityFilter}
             onChange={(e) => { setSeverityFilter(e.target.value); setPage(1); }}
             aria-label="Filter by severity"
-            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
+            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             <option value="ALL">All Severities</option>
             <option value="CRITICAL">Critical</option>
@@ -125,10 +137,12 @@ export function IncidentsPage({
           </select>
 
           <select
+            id="incidents-status-filter"
+            name="statusFilter"
             value={statusFilter}
             onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
             aria-label="Filter by status"
-            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
+            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             <option value="ALL">All Statuses</option>
             <option value="OPEN">Open</option>
@@ -137,10 +151,12 @@ export function IncidentsPage({
           </select>
 
           <select
+            id="incidents-decision-filter"
+            name="decisionFilter"
             value={decisionFilter}
             onChange={(e) => { setDecisionFilter(e.target.value); setPage(1); }}
             aria-label="Filter by governance decision"
-            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
+            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             <option value="ALL">All Decisions</option>
             <option value="HUMAN_APPROVAL">Human Approval</option>
@@ -150,10 +166,12 @@ export function IncidentsPage({
           </select>
 
           <select
+            id="incidents-approval-filter"
+            name="approvalFilter"
             value={approvalFilter}
             onChange={(e) => { setApprovalFilter(e.target.value); setPage(1); }}
             aria-label="Filter by approval status"
-            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus:outline-none focus:border-cyan-500"
+            className="px-2.5 py-2 text-xs bg-slate-900 border border-slate-700 rounded-lg text-slate-200 font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
           >
             <option value="ALL">All Approvals</option>
             <option value="PENDING">Pending Review</option>
@@ -163,8 +181,8 @@ export function IncidentsPage({
             <option value="NOT_REQUIRED">Not Required</option>
           </select>
 
-          <span className="text-xs font-mono text-slate-400 px-2">
-            {filteredIncidents.length} / {incidents.length}
+          <span className="text-xs font-mono tabular-nums text-slate-400 px-2">
+            {filteredIncidents.length} / {safeIncidents.length}
           </span>
         </div>
       </div>
@@ -177,31 +195,59 @@ export function IncidentsPage({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-900/70 text-[11px] font-mono uppercase text-slate-400">
-                  <th className="py-3 px-4 cursor-pointer hover:text-white" onClick={() => toggleSort('incident_id')}>
-                    <div className="flex items-center gap-1">
-                      Incident ID
+                  <th
+                    className="py-3 px-4 whitespace-nowrap"
+                    aria-sort={sortField === 'incident_id' ? (sortAsc ? 'ascending' : 'descending') : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('incident_id')}
+                      className={`inline-flex items-center gap-1 hover:text-white rounded px-1 py-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${sortField === 'incident_id' ? 'text-cyan-300' : ''}`}
+                    >
+                      <span>Incident ID</span>
                       <ArrowUpDown className="w-3 h-3" />
-                    </div>
+                    </button>
                   </th>
-                  <th className="py-3 px-4 cursor-pointer hover:text-white" onClick={() => toggleSort('max_severity')}>
-                    <div className="flex items-center gap-1">
-                      Severity
+                  <th
+                    className="py-3 px-4 whitespace-nowrap"
+                    aria-sort={sortField === 'max_severity' ? (sortAsc ? 'ascending' : 'descending') : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('max_severity')}
+                      className={`inline-flex items-center gap-1 hover:text-white rounded px-1 py-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${sortField === 'max_severity' ? 'text-cyan-300' : ''}`}
+                    >
+                      <span>Severity</span>
                       <ArrowUpDown className="w-3 h-3" />
-                    </div>
+                    </button>
                   </th>
-                  <th className="py-3 px-4 cursor-pointer hover:text-white" onClick={() => toggleSort('status')}>
-                    <div className="flex items-center gap-1">
-                      Status
+                  <th
+                    className="py-3 px-4 whitespace-nowrap"
+                    aria-sort={sortField === 'status' ? (sortAsc ? 'ascending' : 'descending') : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('status')}
+                      className={`inline-flex items-center gap-1 hover:text-white rounded px-1 py-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${sortField === 'status' ? 'text-cyan-300' : ''}`}
+                    >
+                      <span>Status</span>
                       <ArrowUpDown className="w-3 h-3" />
-                    </div>
+                    </button>
                   </th>
-                  <th className="py-3 px-4 cursor-pointer hover:text-white hidden sm:table-cell" onClick={() => toggleSort('last_seen')}>
-                    <div className="flex items-center gap-1">
-                      Last Seen
+                  <th
+                    className="py-3 px-4 whitespace-nowrap hidden sm:table-cell"
+                    aria-sort={sortField === 'last_seen' ? (sortAsc ? 'ascending' : 'descending') : 'none'}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('last_seen')}
+                      className={`inline-flex items-center gap-1 hover:text-white rounded px-1 py-0.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${sortField === 'last_seen' ? 'text-cyan-300' : ''}`}
+                    >
+                      <span>Last Seen</span>
                       <ArrowUpDown className="w-3 h-3" />
-                    </div>
+                    </button>
                   </th>
-                  <th className="py-3 px-4 text-right">Action</th>
+                  <th className="py-3 px-4 text-right whitespace-nowrap">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60 text-xs">
@@ -220,34 +266,43 @@ export function IncidentsPage({
                     return (
                       <tr
                         key={inc.incident_id}
+                        tabIndex={0}
                         onClick={() => onSelectIncident(inc.incident_id)}
-                        className={`cursor-pointer transition ${
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            onSelectIncident(inc.incident_id);
+                          }
+                        }}
+                        aria-label={`Select incident ${inc.incident_id}`}
+                        className={`cursor-pointer transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-cyan-400 ${
                           isSelected
                             ? 'bg-cyan-950/40 border-l-2 border-cyan-400'
                             : 'hover:bg-slate-800/40'
                         }`}
                       >
-                        <td className="py-3 px-4 font-mono font-medium text-cyan-300">
+                        <td className="py-3 px-4 font-mono font-medium text-cyan-300 whitespace-nowrap">
                           {inc.incident_id}
                         </td>
-                        <td className="py-3 px-4">
+                        <td className="py-3 px-4 whitespace-nowrap">
                           <SeverityBadge severity={inc.max_severity} />
                         </td>
-                        <td className="py-3 px-4">
+                        <td className="py-3 px-4 whitespace-nowrap">
                           <StatusBadge status={inc.status} />
                         </td>
-                        <td className="py-3 px-4 font-mono text-slate-400 text-[11px] hidden sm:table-cell">
-                          {new Date(inc.last_seen).toLocaleString()}
+                        <td className="py-3 px-4 font-mono tabular-nums text-slate-400 text-[11px] hidden sm:table-cell whitespace-nowrap">
+                          {formatSafeDate(inc.last_seen)}
                         </td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
                           <button
                             type="button"
                             aria-label={`Select incident ${inc.incident_id}`}
+                            aria-pressed={isSelected}
                             onClick={(e) => {
                               e.stopPropagation();
                               onSelectIncident(inc.incident_id);
                             }}
-                            className="p-1 rounded text-slate-400 hover:text-cyan-300 transition"
+                            className="p-1.5 rounded text-slate-400 hover:text-cyan-300 hover:bg-slate-800/70 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
                           >
                             <ChevronRight className="w-4 h-4" />
                           </button>
@@ -260,7 +315,7 @@ export function IncidentsPage({
             </table>
           </div>
           {totalPages > 1 && (
-            <div className="px-4 py-3 border-t border-slate-800 bg-slate-900/40 flex items-center justify-between text-xs font-mono text-slate-400">
+            <div className="px-4 py-3 border-t border-slate-800 bg-slate-900/40 flex items-center justify-between text-xs font-mono tabular-nums text-slate-400">
               <span>Page {safePage} of {totalPages}</span>
               <div className="flex items-center gap-2">
                 <button
@@ -268,7 +323,7 @@ export function IncidentsPage({
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
                   disabled={safePage <= 1}
                   aria-label="Previous page"
-                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 flex items-center gap-1 transition"
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                   <span>Prev</span>
@@ -278,7 +333,7 @@ export function IncidentsPage({
                   onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
                   disabled={safePage >= totalPages}
                   aria-label="Next page"
-                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 flex items-center gap-1 transition"
+                  className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
                 >
                   <span>Next</span>
                   <ChevronRight className="w-3.5 h-3.5" />
@@ -290,13 +345,10 @@ export function IncidentsPage({
 
         {/* Selected Incident Drawer */}
         {selectedIncident && (
-          <div className="p-5 rounded-xl bg-soc-card border border-soc-border shadow-xl flex flex-col space-y-4 animate-fade-in">
-            <div className="flex items-start justify-between pb-3 border-b border-slate-800">
-              <div>
-                <span className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest block">
-                  Incident Triage Card
-                </span>
-                <h3 className="text-sm font-bold font-mono text-white mt-1">
+          <div className="p-5 rounded-xl bg-soc-card border border-soc-border flex flex-col space-y-4">
+            <div className="flex items-start justify-between gap-2 pb-3 border-b border-slate-800">
+              <div className="min-w-0">
+                <h3 className="text-sm font-bold font-mono text-white truncate">
                   {selectedIncident.incident_id}
                 </h3>
               </div>
@@ -317,16 +369,19 @@ export function IncidentsPage({
               {selectedIncident.approval_status && (
                 <div className="flex items-center justify-between py-1 border-b border-slate-800/60">
                   <span className="text-slate-400">Approval State:</span>
-                  <ApprovalStatusBadge status={selectedIncident.approval_status} />
+                  <ApprovalStatusBadge
+                    status={selectedIncident.approval_status}
+                    decision={selectedIncident.governance_decision}
+                  />
                 </div>
               )}
-              <div className="flex items-center justify-between py-1 border-b border-slate-800/60 font-mono text-[11px]">
+              <div className="flex items-center justify-between py-1 border-b border-slate-800/60 font-mono tabular-nums text-[11px]">
                 <span className="text-slate-400">First Seen:</span>
-                <span className="text-slate-200">{new Date(selectedIncident.first_seen).toLocaleString()}</span>
+                <span className="text-slate-200">{formatSafeDate(selectedIncident.first_seen)}</span>
               </div>
-              <div className="flex items-center justify-between py-1 border-b border-slate-800/60 font-mono text-[11px]">
+              <div className="flex items-center justify-between py-1 border-b border-slate-800/60 font-mono tabular-nums text-[11px]">
                 <span className="text-slate-400">Last Seen:</span>
-                <span className="text-slate-200">{new Date(selectedIncident.last_seen).toLocaleString()}</span>
+                <span className="text-slate-200">{formatSafeDate(selectedIncident.last_seen)}</span>
               </div>
               <div className="flex items-center justify-between py-1 border-b border-slate-800/60 font-mono text-[11px]">
                 <span className="text-slate-400">Assessment ID:</span>
@@ -349,8 +404,9 @@ export function IncidentsPage({
               </span>
 
               <button
+                type="button"
                 onClick={() => onNavigate('investigation')}
-                className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 border border-cyan-800/60 text-xs font-medium transition"
+                className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-cyan-950/40 hover:bg-cyan-900/50 text-cyan-200 border border-cyan-800/60 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
               >
                 <div className="flex items-center gap-2">
                   <ShieldAlert className="w-3.5 h-3.5 text-cyan-400" />
@@ -360,8 +416,9 @@ export function IncidentsPage({
               </button>
 
               <button
+                type="button"
                 onClick={() => onNavigate('analysis')}
-                className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-purple-950/40 hover:bg-purple-900/50 text-purple-200 border border-purple-800/60 text-xs font-medium transition"
+                className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-purple-950/40 hover:bg-purple-900/50 text-purple-200 border border-purple-800/60 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
               >
                 <div className="flex items-center gap-2">
                   <Cpu className="w-3.5 h-3.5 text-purple-400" />
@@ -371,8 +428,9 @@ export function IncidentsPage({
               </button>
 
               <button
+                type="button"
                 onClick={() => onNavigate('governance')}
-                className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-amber-950/40 hover:bg-amber-900/50 text-amber-200 border border-amber-800/60 text-xs font-medium transition"
+                className="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-amber-950/40 hover:bg-amber-900/50 text-amber-200 border border-amber-800/60 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
               >
                 <div className="flex items-center gap-2">
                   <Scale className="w-3.5 h-3.5 text-amber-400" />
