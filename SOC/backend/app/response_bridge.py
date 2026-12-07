@@ -1,10 +1,42 @@
 import json
+import re
 import sqlite3
 import uuid
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Tuple
+
+_DECIMAL_PID_RE = re.compile(r"^[0-9]+$")
+_HEX_PID_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
+_MAX_WINDOWS_PID = 0xFFFFFFFF
+
+
+def normalize_process_id(raw_pid: Any) -> Optional[str]:
+    """
+    Validate and normalize a Windows process identifier (decimal or 0x-hex) to base-10 string.
+
+    Rejects booleans, floats, negative/zero values, ambiguous unprefixed hex, and malformed strings.
+    """
+    if raw_pid is None or isinstance(raw_pid, bool):
+        return None
+    if isinstance(raw_pid, int):
+        return str(raw_pid) if 0 < raw_pid <= _MAX_WINDOWS_PID else None
+    if not isinstance(raw_pid, str):
+        return None
+
+    cleaned = raw_pid.strip()
+    if not cleaned or cleaned == "-" or len(cleaned) > 32:
+        return None
+
+    if _DECIMAL_PID_RE.fullmatch(cleaned):
+        pid_val = int(cleaned, 10)
+    elif _HEX_PID_RE.fullmatch(cleaned):
+        pid_val = int(cleaned, 16)
+    else:
+        return None
+
+    return str(pid_val) if 0 < pid_val <= _MAX_WINDOWS_PID else None
 
 logger = logging.getLogger(__name__)
 
@@ -167,14 +199,16 @@ def get_incident_endpoint_targets(conn, incident_id: str) -> Dict[str, Any]:
     usernames = list(entities.get("username", []))
     process_ids = []
     process_names = []
+    process_targets: List[Dict[str, Any]] = []
     account_targets: List[AccountTargetRecord] = []
 
     for r in ev_cursor.fetchall():
         try:
             ev = json.loads(r["data"])
             events_data.append(ev)
-            if ev.get("agent_id") and ev["agent_id"] not in agent_ids:
-                agent_ids.append(ev["agent_id"])
+            ev_agent_id = str(ev.get("agent_id") or "").strip()
+            if ev_agent_id and ev_agent_id not in agent_ids:
+                agent_ids.append(ev_agent_id)
             if ev.get("hostname") and ev["hostname"] not in hostnames:
                 hostnames.append(ev["hostname"])
             if ev.get("source_ip") and ev["source_ip"] not in source_ips:
@@ -185,10 +219,27 @@ def get_incident_endpoint_targets(conn, incident_id: str) -> Dict[str, Any]:
             ev_evidence = ev.get("evidence") or {}
             if ev_evidence.get("source_ip") and ev_evidence["source_ip"] not in source_ips:
                 source_ips.append(ev_evidence["source_ip"])
-            if ev_evidence.get("process_id") and ev_evidence["process_id"] not in process_ids:
-                process_ids.append(str(ev_evidence["process_id"]))
-            if ev_evidence.get("process_name") and ev_evidence["process_name"] not in process_names:
-                process_names.append(ev_evidence["process_name"])
+
+            norm_pid = normalize_process_id(ev_evidence.get("process_id"))
+            norm_ppid = normalize_process_id(ev_evidence.get("parent_process_id"))
+            # Never treat parent PID equality as a valid child process target.
+            if norm_pid is not None and norm_ppid is not None and norm_pid == norm_ppid:
+                norm_pid = None
+
+            raw_pname = ev_evidence.get("process_name")
+            clean_pname = str(raw_pname).strip() if isinstance(raw_pname, str) and raw_pname.strip() else None
+
+            if norm_pid is not None and norm_pid not in process_ids:
+                process_ids.append(norm_pid)
+            if clean_pname is not None and clean_pname not in process_names:
+                process_names.append(clean_pname)
+            if norm_pid is not None or clean_pname is not None:
+                process_targets.append({
+                    "agent_id": ev_agent_id,
+                    "detection_event_id": str(ev.get("detection_event_id") or ""),
+                    "process_id": norm_pid,
+                    "process_name": clean_pname,
+                })
 
             # Account Target Record Extraction
             target_account_id = ev_evidence.get("target_account_id")
@@ -247,9 +298,41 @@ def get_incident_endpoint_targets(conn, incident_id: str) -> Dict[str, Any]:
         "usernames": usernames,
         "process_ids": process_ids,
         "process_names": process_names,
+        "process_targets": process_targets,
         "account_targets": account_targets,
         "events_count": len(events_data)
     }
+
+
+def _select_process_target(
+    targets: Dict[str, Any],
+    target_agent_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Select paired (process_id, process_name) scoped to target_agent_id without cross-agent leakage."""
+    paired_targets = targets.get("process_targets")
+    if isinstance(paired_targets, list):
+        scoped = [
+            pt for pt in paired_targets
+            if isinstance(pt, dict) and (not target_agent_id or not pt.get("agent_id") or pt.get("agent_id") == target_agent_id)
+        ]
+        for pt in scoped:
+            norm_pid = normalize_process_id(pt.get("process_id"))
+            if norm_pid is not None:
+                return norm_pid, pt.get("process_name")
+        for pt in scoped:
+            pname = pt.get("process_name")
+            if isinstance(pname, str) and pname.strip():
+                return None, pname.strip()
+        return None, None
+
+    # Fallback only for callers supplying legacy target dicts without process_targets
+    if target_agent_id and targets.get("agent_ids") and target_agent_id not in targets["agent_ids"]:
+        return None, None
+    raw_pid = targets["process_ids"][0] if targets.get("process_ids") else None
+    norm_pid = normalize_process_id(raw_pid)
+    raw_pname = targets["process_names"][0] if targets.get("process_names") else None
+    clean_pname = str(raw_pname).strip() if isinstance(raw_pname, str) and raw_pname.strip() else None
+    return norm_pid, clean_pname
 
 
 def build_endpoint_command_params(
@@ -257,7 +340,8 @@ def build_endpoint_command_params(
     targets: Dict[str, Any],
     reason: str,
     incident_id: str,
-    custom_params: Optional[Dict[str, Any]] = None
+    custom_params: Optional[Dict[str, Any]] = None,
+    target_agent_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Constructs structured command parameters for the endpoint agent."""
     norm_action = action_type.upper()
@@ -277,8 +361,22 @@ def build_endpoint_command_params(
         params["action"] = "block"
 
     elif norm_action == "KILL_PROCESS":
-        target_pid = params.get("process_id") or (targets["process_ids"][0] if targets["process_ids"] else None)
-        target_pname = params.get("process_name") or (targets["process_names"][0] if targets["process_names"] else None)
+        has_custom_pid = "process_id" in params and params["process_id"] is not None
+        has_custom_alt_pid = "pid" in params and params["pid"] is not None
+        if has_custom_pid or has_custom_alt_pid:
+            raw_custom_pid = params["process_id"] if has_custom_pid else params["pid"]
+            target_pid = normalize_process_id(raw_custom_pid)
+            if target_pid is None:
+                raise ValueError(f"Invalid process_id '{raw_custom_pid}' for KILL_PROCESS on incident {incident_id}")
+            target_pname = params.get("process_name")
+        else:
+            sel_pid, sel_pname = _select_process_target(targets, target_agent_id=target_agent_id)
+            target_pid = sel_pid
+            target_pname = params.get("process_name") or sel_pname
+
+        if target_pid is not None and int(target_pid) <= 4:
+            raise ValueError(f"Refusing protected system process_id '{target_pid}' for KILL_PROCESS on incident {incident_id}")
+
         clean_pname = str(target_pname).strip() if target_pname is not None else ""
         if target_pid is None and not clean_pname:
             raise ValueError(f"Missing required target process_id or process_name for KILL_PROCESS on incident {incident_id}")
@@ -973,7 +1071,18 @@ def dispatch_governed_response(
                     logger.warning(f"No target agent IDs identified for incident {incident_id}. Command {cmd_type} will not be dispatched.")
                     continue
 
-                for agent_id in target_agent_ids:
+                process_scoped_agents = target_agent_ids
+                if cmd_type == "KILL_PROCESS" and len(target_agent_ids) > 1 and not (
+                    custom_params and (custom_params.get("process_id") is not None or custom_params.get("pid") is not None or custom_params.get("process_name"))
+                ):
+                    eligible_proc_agents = [
+                        aid for aid in target_agent_ids
+                        if any(_select_process_target(targets, target_agent_id=aid))
+                    ]
+                    if eligible_proc_agents:
+                        process_scoped_agents = eligible_proc_agents
+
+                for agent_id in process_scoped_agents:
                     sp_name = f"sp_lease_{cmd_type}_{uuid.uuid4().hex[:8]}"
                     conn.execute(f"SAVEPOINT {sp_name}")
                     try:
@@ -1006,7 +1115,9 @@ def dispatch_governed_response(
                                 VALUES (?, ?, 'unknown', 'ONLINE', ?)
                             """, (agent_id, primary_host, now_iso))
 
-                        params = build_endpoint_command_params(cmd_type, targets, reason, incident_id, custom_params)
+                        params = build_endpoint_command_params(
+                            cmd_type, targets, reason, incident_id, custom_params, target_agent_id=agent_id
+                        )
                         params["approved_by"] = approved_by
 
                         cmd_id = str(uuid.uuid4())

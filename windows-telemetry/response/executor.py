@@ -3,8 +3,15 @@ import logging
 import os
 import re
 import subprocess
+import sys
 import urllib.parse
 from typing import Dict, Any, Optional, Set
+
+_TELEMETRY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _TELEMETRY_ROOT not in sys.path:
+    sys.path.insert(0, _TELEMETRY_ROOT)
+
+from normalizer.evidence_enhancer import parse_process_id
 
 PROTECTED_WINDOWS_PROCESSES: Set[str] = {
     "csrss.exe", "lsass.exe", "services.exe", "smss.exe",
@@ -178,11 +185,15 @@ class WindowsResponseExecutor:
         if raw_pid is None and not process_name:
             raise ValueError("Either 'process_id' or 'process_name' is required for KILL_PROCESS")
 
+        if process_name is not None and str(process_name).strip():
+            clean_name = str(process_name).strip()
+            if clean_name.lower() in PROTECTED_WINDOWS_PROCESSES:
+                raise PermissionError(f"Process '{clean_name}' is in the protected Windows process list.")
+
         # 1. PID-based termination
         if raw_pid is not None:
-            try:
-                pid = int(raw_pid)
-            except ValueError:
+            pid = parse_process_id(raw_pid)
+            if pid is None:
                 raise ValueError(f"Invalid process_id: {raw_pid}")
 
             # Safety checks
@@ -211,6 +222,8 @@ class WindowsResponseExecutor:
 
         # 2. Process Name termination
         clean_name = str(process_name).strip()
+        if not clean_name:
+            raise ValueError("Either 'process_id' or non-empty 'process_name' is required for KILL_PROCESS")
         if clean_name.lower() in PROTECTED_WINDOWS_PROCESSES:
             raise PermissionError(f"Process '{clean_name}' is in the protected Windows process list.")
 

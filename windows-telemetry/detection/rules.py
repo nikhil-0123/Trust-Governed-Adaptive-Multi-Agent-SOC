@@ -467,6 +467,7 @@ class SuspiciousPowerShellRule:
         sig = {
             "detector_name": self.detector_name,
             "patterns": pattern_specs,
+            "interpreter_switch_context": "v1",
             "technique_id": "T1059.001",
         }
         return compute_rules_digest(sig)
@@ -476,8 +477,42 @@ class SuspiciousPowerShellRule:
         if not cmd:
             return None
 
+        # Establish interpreter context before matching CLI switches.
+        evidence = normalized_event.get("evidence", {})
+        process_name = str(evidence.get("process_name") or "")
+        image = process_name.replace(chr(92), "/").rsplit("/", 1)[-1]
+        image = image.strip().strip('"').lower()
+
+        powershell_images = {
+            "powershell", "powershell.exe",
+            "pwsh", "pwsh.exe",
+            "powershell_ise", "powershell_ise.exe"
+        }
+
+        # Fall back to the leading executable if image metadata is missing.
+        if not image:
+            token = re.match(r'^\s*(?:"([^"]+)"|([^\s]+))', cmd)
+            if token:
+                candidate = token.group(1) or token.group(2)
+                candidate = candidate.replace(chr(92), "/").rsplit("/", 1)[-1].lower()
+                if candidate.endswith(".exe") or candidate in powershell_images:
+                    image = candidate
+
+        interpreter_switches = {
+            "Base64 EncodedCommand",
+            "Hidden WindowStyle",
+            "ExecutionPolicy Bypass"
+        }
+
         matched_patterns = []
         for pat, desc in self.patterns:
+            if (
+                desc in interpreter_switches
+                and image
+                and image not in powershell_images
+            ):
+                continue
+
             if re.search(pat, cmd):
                 matched_patterns.append(desc)
 

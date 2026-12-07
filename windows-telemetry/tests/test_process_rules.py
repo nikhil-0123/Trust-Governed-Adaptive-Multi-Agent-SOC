@@ -44,6 +44,51 @@ class TestWindowsProcessRules(unittest.TestCase):
         self.assertIn("WebClient Download Cradle", res.evidence["matched_patterns"])
         self.assertIn("Invoke-Expression (IEX) Dynamic Execution", res.evidence["matched_patterns"])
 
+
+    def test_git_regex_flag_not_powershell_encoded_command(self):
+        event = {
+            "event_id": "test-git-false-positive",
+            "evidence": {
+                "process_name": "git.exe",
+                "command_line": "git.exe grep -n -E SynthesisAgentParsingError"
+            }
+        }
+        self.assertIsNone(self.ps_rule.evaluate(event))
+
+    def test_git_without_process_metadata(self):
+        event = {
+            "event_id": "test-git-no-image",
+            "evidence": {
+                "command_line": "git.exe grep -n -E SynthesisAgentParsingError"
+            }
+        }
+        self.assertIsNone(self.ps_rule.evaluate(event))
+
+    def test_encoded_command_detection_preserved(self):
+        event = {
+            "event_id": "test-ps-context",
+            "evidence": {
+                "process_name": "powershell.exe",
+                "command_line": "powershell.exe -enc VABlAHMAdAA="
+            }
+        }
+        result = self.ps_rule.evaluate(event)
+        self.assertIsNotNone(result)
+        self.assertIn(
+            "Base64 EncodedCommand",
+            result.evidence["matched_patterns"]
+        )
+
+    def test_powershell_core_detection_preserved(self):
+        event = {
+            "event_id": "test-pwsh-context",
+            "evidence": {
+                "process_name": "pwsh.exe",
+                "command_line": "pwsh.exe -enc VABlAHMAdAA="
+            }
+        }
+        self.assertIsNotNone(self.ps_rule.evaluate(event))
+
     def test_powershell_benign_ignored(self):
         event = {
             "event_id": "test-ps-03",

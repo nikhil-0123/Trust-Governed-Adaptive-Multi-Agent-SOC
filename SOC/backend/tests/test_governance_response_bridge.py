@@ -738,6 +738,85 @@ class TestGovernanceResponseBridge(unittest.TestCase):
                 )
             self.assertIn("Contradictory identity", str(ctx.exception))
 
+    def test_kill_process_target_normalization_scoping_and_validation(self):
+        inc_id = str(uuid.uuid4())
+        agent_net = str(uuid.uuid4())
+        agent_proc = str(uuid.uuid4())
+        det_bad = str(uuid.uuid4())
+        det_net = str(uuid.uuid4())
+        det_good = str(uuid.uuid4())
+        now_str = datetime.now(timezone.utc).isoformat()
+
+        with get_db_connection() as conn:
+            conn.execute("INSERT INTO incidents (incident_id, status, max_severity, first_seen, last_seen, created_at, updated_at) VALUES (?, 'OPEN', 'HIGH', ?, ?, ?, ?)", (inc_id, now_str, now_str, now_str, now_str))
+            conn.execute("INSERT INTO endpoints (agent_id, hostname, os, status, last_heartbeat) VALUES (?, 'WIN-NET', 'windows', 'ONLINE', ?)", (agent_net, now_str))
+            conn.execute("INSERT INTO endpoints (agent_id, hostname, os, status, last_heartbeat) VALUES (?, 'WIN-PROC', 'windows', 'ONLINE', ?)", (agent_proc, now_str))
+            conn.execute("INSERT INTO incident_entities (incident_id, entity_type, entity_value) VALUES (?, 'agent_id', ?)", (inc_id, agent_net))
+            conn.execute("INSERT INTO incident_entities (incident_id, entity_type, entity_value) VALUES (?, 'agent_id', ?)", (inc_id, agent_proc))
+
+            for aid in (agent_net, agent_proc):
+                conn.execute(
+                    "INSERT OR REPLACE INTO agent_channel_epochs (agent_id, channel, current_epoch, status, updated_at) VALUES (?, 'Security', 1, 'ACTIVE', ?)",
+                    (aid, now_str),
+                )
+
+            # Event 1 on agent_net: network brute force with no child process_id (parent_process_id only)
+            ev_net = {
+                "detection_event_id": det_net,
+                "agent_id": agent_net,
+                "hostname": "WIN-NET",
+                "evidence": {"source_ip": "198.51.100.44", "parent_process_id": "8804"},
+            }
+            # Event 2 on agent_proc: malformed/parent-equal PID must be ignored
+            ev_bad = {
+                "detection_event_id": det_bad,
+                "agent_id": agent_proc,
+                "hostname": "WIN-PROC",
+                "evidence": {"process_id": "0x0", "parent_process_id": "8804"},
+            }
+            # Event 3 on agent_proc: valid hex child PID and distinct parent PID
+            ev_good = {
+                "detection_event_id": det_good,
+                "agent_id": agent_proc,
+                "hostname": "WIN-PROC",
+                "evidence": {
+                    "process_id": "0x1668",
+                    "parent_process_id": "8804",
+                    "process_name": "whoami.exe",
+                },
+            }
+            for det_id, aid, payload in ((det_net, agent_net, ev_net), (det_bad, agent_proc, ev_bad), (det_good, agent_proc, ev_good)):
+                conn.execute(
+                    "INSERT INTO events (detection_event_id, agent_id, channel, channel_epoch, quarantine_status, data) VALUES (?, ?, 'Security', 1, 'ACTIVE_VERIFIED', ?)",
+                    (det_id, aid, json.dumps(payload)),
+                )
+                conn.execute("INSERT INTO incident_evidence (incident_id, detection_event_id) VALUES (?, ?)", (inc_id, det_id))
+            conn.commit()
+
+            targets = get_incident_endpoint_targets(conn, inc_id)
+            self.assertEqual(targets["process_ids"], ["5736"])
+
+            # Multi-agent dispatch must scope KILL_PROCESS only to agent_proc, not leak PID to agent_net
+            dispatched = dispatch_governed_response(
+                conn,
+                inc_id,
+                recommendations=[{"type": "KILL_PROCESS", "reason": "Terminate child process"}],
+                approved_by="UNIT_TEST_RUNNER",
+            )
+            self.assertEqual(len(dispatched), 1)
+            self.assertEqual(dispatched[0]["agent_id"], agent_proc)
+            self.assertEqual(dispatched[0]["parameters"]["process_id"], "5736")
+            self.assertEqual(dispatched[0]["parameters"]["process_name"], "whoami.exe")
+
+            # Custom invalid or protected PIDs must fail closed
+            for bad_custom in ("-1", "0", "0x0", "0x4", "deadbeef", True):
+                with self.assertRaises(ValueError):
+                    build_endpoint_command_params(
+                        "KILL_PROCESS", targets, "bad custom pid", inc_id,
+                        custom_params={"process_id": bad_custom},
+                        target_agent_id=agent_proc,
+                    )
+
 
 if __name__ == '__main__':
     unittest.main()

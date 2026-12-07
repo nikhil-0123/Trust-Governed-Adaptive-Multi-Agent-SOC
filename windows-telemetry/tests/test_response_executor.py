@@ -234,3 +234,53 @@ def test_demo_heartbeat_forces_simulation_and_rejects_unknown(monkeypatch):
         worker._handle_command({"command_id": "demo", "command_type": "UNKNOWN"})
         assert ack.call_args.args[1] == "REJECTED"
         operating_system.assert_not_called()
+
+
+def test_kill_process_normalizes_hex_and_rejects_unsafe_inputs():
+    logger = logging.getLogger("TestKillProcHardening")
+    executor = WindowsResponseExecutor(logger=logger, simulation_mode=True)
+
+    with patch("subprocess.run") as mock_run:
+        res_hex = executor.kill_process({"process_id": "0x1668"})
+        assert res_hex["simulated"] is True
+        assert res_hex["target_pid"] == 5736
+        assert res_hex["command"] == "taskkill /F /PID 5736"
+
+        res_dec = executor.kill_process({"process_id": "5736"})
+        assert res_dec["target_pid"] == 5736
+        mock_run.assert_not_called()
+
+    # Protected PIDs in hex and protected names alongside numeric PIDs
+    for protected_params in (
+        {"process_id": "0x4"},
+        {"process_id": "0x1"},
+        {"process_id": 5736, "process_name": "lsass.exe"},
+        {"process_id": 5736, "process_name": "csrss.exe"},
+    ):
+        try:
+            executor.kill_process(protected_params)
+            raise AssertionError(f"Expected PermissionError for {protected_params}")
+        except PermissionError:
+            pass
+
+    # Missing, empty, bool, zero, negative, malformed, or ambiguous unprefixed hex
+    for invalid_pid in ("", "   ", "-5", "0", "0x0", "-0x5", "deadbeef", "123;calc", True, False, 12.5):
+        try:
+            executor.kill_process({"process_id": invalid_pid})
+            raise AssertionError(f"Expected ValueError for {invalid_pid!r}")
+        except ValueError:
+            pass
+
+
+def test_heartbeat_kill_process_hex_pid_simulated_only():
+    logger = logging.getLogger("TestHeartbeatHexKill")
+    worker = HeartbeatWorker("demo-win", "windows", "http://127.0.0.1:8000", "fixture-tok", logger)
+    with patch("subprocess.run") as mock_run, patch.object(worker, "_report_command_result") as ack:
+        worker._handle_command({
+            "command_id": "cmd-hex-kill",
+            "command_type": "KILL_PROCESS",
+            "parameters": {"process_id": "0x1668", "simulate": True},
+        })
+        assert ack.call_args.args[1] == "SIMULATED"
+        assert ack.call_args.args[2]["target_pid"] == 5736
+        mock_run.assert_not_called()

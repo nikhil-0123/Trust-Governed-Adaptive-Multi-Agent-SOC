@@ -15,6 +15,7 @@ from .mailbox import TransitionMailbox
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 from canonical import generate_source_event_id_v2, validate_epoch
+from normalizer.evidence_enhancer import normalize_process_id
 
 
 class UnverifiedDiscontinuityError(Exception):
@@ -1944,13 +1945,33 @@ class WindowsEventCollector:
                 if parent_proc and parent_proc.strip() and parent_proc.strip() != "-":
                     event_data["parent_process_name"] = parent_proc.strip()
 
-                proc_id = data_dict.get("ProcessId")
-                if proc_id and proc_id.strip() and proc_id.strip() != "-":
-                    event_data["process_id"] = proc_id.strip()
+                if event_data.get("event_id") == 4688:
+                    # Security Event 4688: NewProcessId is the detected child process;
+                    # ProcessId is the creator/parent process. Never fall back to ProcessId
+                    # as the child process when NewProcessId is missing or invalid.
+                    raw_proc_id = data_dict.get("NewProcessId")
+                    raw_parent_proc_id = data_dict.get("ParentProcessId") or data_dict.get("ProcessId")
+                else:
+                    raw_proc_id = data_dict.get("ProcessId")
+                    raw_parent_proc_id = data_dict.get("ParentProcessId")
 
-                parent_proc_id = data_dict.get("ParentProcessId")
-                if parent_proc_id and parent_proc_id.strip() and parent_proc_id.strip() != "-":
-                    event_data["parent_process_id"] = parent_proc_id.strip()
+                if raw_proc_id is not None and str(raw_proc_id).strip() not in ("", "-"):
+                    norm_pid = normalize_process_id(raw_proc_id)
+                    if norm_pid is not None:
+                        event_data["process_id"] = norm_pid
+                    else:
+                        self.logger.warning(
+                            f"Ignoring invalid process_id '{raw_proc_id}' on {self.log_name} event {event_data.get('event_id')}"
+                        )
+
+                if raw_parent_proc_id is not None and str(raw_parent_proc_id).strip() not in ("", "-"):
+                    norm_ppid = normalize_process_id(raw_parent_proc_id)
+                    if norm_ppid is not None:
+                        event_data["parent_process_id"] = norm_ppid
+                    else:
+                        self.logger.warning(
+                            f"Ignoring invalid parent_process_id '{raw_parent_proc_id}' on {self.log_name} event {event_data.get('event_id')}"
+                        )
 
                 parent_cmd = data_dict.get("ParentCommandLine")
                 if parent_cmd and parent_cmd.strip() and parent_cmd.strip() != "-":

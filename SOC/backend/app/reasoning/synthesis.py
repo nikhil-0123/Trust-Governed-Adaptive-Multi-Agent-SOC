@@ -42,6 +42,59 @@ class SynthesisAgentConfigurationError(Exception):
     pass
 
 
+def restrict_supporting_claim_ids(
+    schema: Dict[str, Any],
+    allowed_ids: List[str],
+) -> Dict[str, Any]:
+    """Constrain recommendation references to existing claim IDs."""
+
+    allowed_ids = sorted(set(allowed_ids))
+    matched = 0
+
+    def visit(node):
+        nonlocal matched
+
+        if isinstance(node, dict):
+            properties = node.get("properties", {})
+            field = properties.get("supporting_claims")
+
+            if isinstance(field, dict):
+                items = field.get("items")
+
+                if not isinstance(items, dict):
+                    raise SynthesisAgentConfigurationError(
+                        "Unexpected supporting_claims schema"
+                    )
+
+                if items.get("type") != "string":
+                    raise SynthesisAgentConfigurationError(
+                        "Expected string claim IDs"
+                    )
+
+                if allowed_ids:
+                    items["enum"] = allowed_ids
+                else:
+                    field["maxItems"] = 0
+
+                matched += 1
+
+            for value in node.values():
+                visit(value)
+
+        elif isinstance(node, list):
+            for value in node:
+                visit(value)
+
+    visit(schema)
+
+    if matched == 0:
+        raise SynthesisAgentConfigurationError(
+            "supporting_claims field not found in schema"
+        )
+
+    return schema
+
+
 class SynthesisAgent:
     """
     Step 10E: Synthesis Agent.
@@ -65,6 +118,25 @@ class SynthesisAgent:
             raise SynthesisAgentConfigurationError(f"Configured prompt version '{safe_version}' not found at {prompt_path}.")
 
         user_prompt = input_data.model_dump_json()
+
+        allowed_ids = sorted(
+            {c.claim_id for c in input_data.candidate_claims}
+            | {c.claim_id for c in input_data.rejected_claims}
+        )
+
+        if isinstance(self.provider, OllamaLLMProvider):
+            system_prompt += (
+                "\n\nSTRICT RECOMMENDATION REFERENCE RULES:\n"
+                "supporting_claims must contain exact claim IDs, "
+                "never claim statements or descriptive text.\n"
+                "Allowed claim IDs: "
+                + json.dumps(allowed_ids)
+                + "\n"
+                "Use verified evidence to justify recommendations.\n"
+                "Do not invent IDs or force unsupported actions.\n"
+                "Return no recommendation when evidence is insufficient.\n"
+            )
+
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
 
@@ -77,8 +149,25 @@ class SynthesisAgent:
                 "timeout_seconds": timeout,
             }
             if supports_response_format(self.provider):
-                schema_cls = SynthesisCompactOutputSchema if isinstance(self.provider, OllamaLLMProvider) else SynthesisOutputSchema
-                gen_kwargs["response_format"] = schema_cls.model_json_schema()
+                is_ollama = isinstance(
+                    self.provider, OllamaLLMProvider
+                )
+
+                schema_cls = (
+                    SynthesisCompactOutputSchema
+                    if is_ollama
+                    else SynthesisOutputSchema
+                )
+
+                response_schema = schema_cls.model_json_schema()
+
+                if is_ollama:
+                    response_schema = restrict_supporting_claim_ids(
+                        response_schema,
+                        allowed_ids,
+                    )
+
+                gen_kwargs["response_format"] = response_schema
             response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error

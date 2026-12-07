@@ -14,6 +14,7 @@ from .evidence_enhancer import (
     validate_network_port,
     extract_dns_features,
     validate_process_hashes,
+    normalize_process_id,
 )
 
 class WindowsEventNormalizer:
@@ -172,8 +173,15 @@ class WindowsEventNormalizer:
         if "parent_process_name" in raw_event and raw_event["parent_process_name"]:
             evidence["parent_process_name"] = raw_event["parent_process_name"]
 
-        if "process_id" in raw_event and raw_event["process_id"]:
-            evidence["process_id"] = raw_event["process_id"]
+        if "process_id" in raw_event and raw_event["process_id"] is not None:
+            norm_pid = normalize_process_id(raw_event["process_id"])
+            if norm_pid is not None:
+                evidence["process_id"] = norm_pid
+
+        if "parent_process_id" in raw_event and raw_event["parent_process_id"] is not None:
+            norm_ppid = normalize_process_id(raw_event["parent_process_id"])
+            if norm_ppid is not None:
+                evidence["parent_process_id"] = norm_ppid
 
         if "raw_xml" in raw_event:
             evidence["raw_xml"] = raw_event["raw_xml"]
@@ -191,7 +199,7 @@ class WindowsEventNormalizer:
         # Copy Sysmon/Process/Network/DNS baseline evidence fields if present
         for fld in (
             "parent_command_line", "parent_user", "process_guid", "parent_process_guid",
-            "parent_process_id", "integrity_level", "current_directory", "user",
+            "integrity_level", "current_directory", "user",
             "hashes", "hashes_parsed", "sha256", "md5", "sha1", "imphash",
             "original_file_name", "file_version", "description", "product", "company",
             "terminal_session_id", "logon_guid", "logon_id", "utc_time",

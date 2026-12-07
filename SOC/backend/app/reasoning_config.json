@@ -2,7 +2,7 @@
   "provider": "mock",
   "model": "test-model",
   "timeout_seconds": 120,
-  "max_evidence_events": 100,
+  "max_evidence_events": 2,
   "stale_processing_timeout_seconds": 300,
   "prompt_versions": {
     "analysis": "analysis_v1",
@@ -24,6 +24,6 @@
     "graph_version": "langgraph_v1",
     "recursion_limit": 10,
     "max_node_retries": 1,
-    "max_claims_to_verify": 25
+    "max_claims_to_verify": 5
   }
 }

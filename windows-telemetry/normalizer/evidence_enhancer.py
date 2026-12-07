@@ -9,6 +9,7 @@ and process hash validation conforming to Normalized Event Contract v1.
 from collections import Counter
 import ipaddress
 import math
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 SAFE_MAX_INPUT_LENGTH = 2048
@@ -403,3 +404,42 @@ def validate_process_hashes(
     result["is_valid"] = valid_count > 0
 
     return result
+
+
+_DECIMAL_PID_RE = re.compile(r"^[0-9]+$")
+_HEX_PID_RE = re.compile(r"^0[xX][0-9a-fA-F]+$")
+MAX_WINDOWS_PID = 0xFFFFFFFF
+
+
+def parse_process_id(raw_pid: Any) -> Optional[int]:
+    """
+    Parse a positive Windows process identifier from decimal or 0x-prefixed hex.
+
+    Rejects booleans, floats, negative/zero values, ambiguous unprefixed hex,
+    and malformed strings.
+    """
+    if raw_pid is None or isinstance(raw_pid, bool):
+        return None
+    if isinstance(raw_pid, int):
+        return raw_pid if 0 < raw_pid <= MAX_WINDOWS_PID else None
+    if not isinstance(raw_pid, str):
+        return None
+
+    cleaned = raw_pid.strip()
+    if not cleaned or cleaned == "-" or len(cleaned) > 32:
+        return None
+
+    if _DECIMAL_PID_RE.fullmatch(cleaned):
+        pid_val = int(cleaned, 10)
+    elif _HEX_PID_RE.fullmatch(cleaned):
+        pid_val = int(cleaned, 16)
+    else:
+        return None
+
+    return pid_val if 0 < pid_val <= MAX_WINDOWS_PID else None
+
+
+def normalize_process_id(raw_pid: Any) -> Optional[str]:
+    """Return canonical base-10 string representation of a valid Windows PID, or None."""
+    parsed = parse_process_id(raw_pid)
+    return str(parsed) if parsed is not None else None

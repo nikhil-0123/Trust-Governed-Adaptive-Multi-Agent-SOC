@@ -587,5 +587,118 @@ class TestSysmonPipelineMultichannel(unittest.TestCase):
         self.assertEqual(len(caps_initialized), len(set(caps_initialized)))
 
 
+class TestProcessIdentityExtraction(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.logger = logging.getLogger("TestProcId")
+        cls.temp_dir = tempfile.TemporaryDirectory()
+        cls.identity = AgentIdentity(data_dir=cls.temp_dir.name)
+        schema_path = os.path.join(
+            os.path.dirname(__file__),
+            "..", "..", "docs", "contracts", "normalized_event_contract_v1.schema.json"
+        )
+        with open(schema_path, "r", encoding="utf-8") as f:
+            cls.schema = json.load(f)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp_dir.cleanup()
+
+    def setUp(self):
+        self.sec_collector = WindowsEventCollector(self.logger, log_name="Security")
+        self.sys_collector = WindowsEventCollector(self.logger, log_name="Microsoft-Windows-Sysmon/Operational")
+        self.normalizer = WindowsEventNormalizer(self.identity, self.logger)
+
+    def test_security_4688_extracts_new_process_id_and_preserves_parent_pid(self):
+        xml = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Security-Auditing"/>
+    <EventID>4688</EventID>
+    <EventRecordID>4098407</EventRecordID>
+    <TimeCreated SystemTime="2026-12-07T09:38:37.0380245Z"/>
+    <Channel>Security</Channel>
+    <Computer>NIKHIL</Computer>
+  </System>
+  <EventData>
+    <Data Name="SubjectUserName">nikhi</Data>
+    <Data Name="SubjectDomainName">NIKHIL</Data>
+    <Data Name="NewProcessId">0x1668</Data>
+    <Data Name="NewProcessName">C:\\Windows\\System32\\whoami.exe</Data>
+    <Data Name="ProcessId">0x2264</Data>
+    <Data Name="CommandLine">whoami /priv</Data>
+    <Data Name="ParentProcessName">C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe</Data>
+  </EventData>
+</Event>"""
+        events = self.sec_collector._parse_wevtutil_xml(xml)
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertEqual(ev["process_id"], "5736")
+        self.assertEqual(ev["parent_process_id"], "8804")
+
+        norm = self.normalizer.normalize(ev, log_name="Security", epoch=1)
+        jsonschema.validate(instance=norm, schema=self.schema)
+        self.assertEqual(norm["evidence"]["process_id"], "5736")
+        self.assertEqual(norm["evidence"]["parent_process_id"], "8804")
+        self.assertEqual(norm["evidence"]["schema_version"], "2.0")
+
+        # Source event identity depends only on agent/channel/epoch/host/record_id
+        norm_no_pid = self.normalizer.normalize({k: v for k, v in ev.items() if k != "process_id"}, log_name="Security", epoch=1)
+        self.assertEqual(norm["event_id"], norm_no_pid["event_id"])
+
+    def test_security_4688_missing_new_process_id_does_not_fallback_to_parent(self):
+        xml = """<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Security-Auditing"/>
+    <EventID>4688</EventID>
+    <EventRecordID>4098408</EventRecordID>
+    <TimeCreated SystemTime="2026-12-07T09:38:38.0Z"/>
+    <Channel>Security</Channel>
+    <Computer>NIKHIL</Computer>
+  </System>
+  <EventData>
+    <Data Name="NewProcessName">C:\\Windows\\System32\\whoami.exe</Data>
+    <Data Name="ProcessId">0x2264</Data>
+    <Data Name="CommandLine">whoami /priv</Data>
+  </EventData>
+</Event>"""
+        events = self.sec_collector._parse_wevtutil_xml(xml)
+        self.assertEqual(len(events), 1)
+        ev = events[0]
+        self.assertNotIn("process_id", ev)
+        self.assertEqual(ev["parent_process_id"], "8804")
+
+    def test_malformed_zero_negative_process_ids_rejected(self):
+        for bad_pid in ("0", "0x0", "-5", "deadbeef", "123;calc", "NaN"):
+            xml = f"""<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
+  <System>
+    <Provider Name="Microsoft-Windows-Security-Auditing"/>
+    <EventID>4688</EventID>
+    <EventRecordID>4098409</EventRecordID>
+    <TimeCreated SystemTime="2026-12-07T09:38:39.0Z"/>
+    <Channel>Security</Channel>
+    <Computer>NIKHIL</Computer>
+  </System>
+  <EventData>
+    <Data Name="NewProcessId">{bad_pid}</Data>
+    <Data Name="ProcessId">0x2264</Data>
+  </EventData>
+</Event>"""
+            events = self.sec_collector._parse_wevtutil_xml(xml)
+            self.assertEqual(len(events), 1)
+            self.assertNotIn("process_id", events[0], msg=f"Bad PID {bad_pid} should be rejected")
+            self.assertEqual(events[0]["parent_process_id"], "8804")
+
+    def test_sysmon_event1_preserves_decimal_and_normalizes_hex_process_id(self):
+        xml_hex = SYSMON_EVENT_1_XML.replace(
+            '<Data Name="ProcessId">4560</Data>', '<Data Name="ProcessId">0x11d0</Data>'
+        ).replace(
+            '<Data Name="ParentProcessId">1024</Data>', '<Data Name="ParentProcessId">0x400</Data>'
+        )
+        events = self.sys_collector._parse_wevtutil_xml(xml_hex)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["process_id"], "4560")
+        self.assertEqual(events[0]["parent_process_id"], "1024")
+
+
 if __name__ == "__main__":
     unittest.main()
