@@ -119,19 +119,40 @@ class SynthesisAgent:
 
         user_prompt = input_data.model_dump_json()
 
-        allowed_ids = sorted(
-            {c.claim_id for c in input_data.candidate_claims}
-            | {c.claim_id for c in input_data.rejected_claims}
-        )
+        rejected_ids = {
+            c.claim_id for c in input_data.rejected_claims
+        }
+
+        accepted_ids = {
+            c.claim_id for c in input_data.candidate_claims
+        }
+
+        verified_ids = {
+            vr.claim_id
+            for vr in input_data.verification_results
+            if vr.verification_status in (
+                "VERIFIED", "PARTIALLY_VERIFIED"
+            )
+        }
+
+        eligible_claim_ids = (
+            accepted_ids & verified_ids
+        ) - rejected_ids
+
+        allowed_ids = sorted(eligible_claim_ids)
 
         if isinstance(self.provider, OllamaLLMProvider):
             system_prompt += (
                 "\n\nSTRICT RECOMMENDATION REFERENCE RULES:\n"
                 "supporting_claims must contain exact claim IDs, "
                 "never claim statements or descriptive text.\n"
-                "Allowed claim IDs: "
+                "Allowed verified supporting claim IDs: "
                 + json.dumps(allowed_ids)
                 + "\n"
+                "Every recommendation requires at least one allowed claim ID.\n"
+                "Rejected and unverified claims cannot support recommendations.\n"
+                "Do not confuse suspected behaviour with a confirmed attack.\n"
+                "Use exact event channels from supplied telemetry.\n"
                 "Use verified evidence to justify recommendations.\n"
                 "Do not invent IDs or force unsupported actions.\n"
                 "Return no recommendation when evidence is insufficient.\n"
@@ -166,6 +187,11 @@ class SynthesisAgent:
                         response_schema,
                         allowed_ids,
                     )
+
+                    if not allowed_ids:
+                        response_schema["properties"][
+                            "recommendations"
+                        ]["maxItems"] = 0
 
                 gen_kwargs["response_format"] = response_schema
             response = self.provider.generate(**gen_kwargs)
@@ -271,6 +297,7 @@ class SynthesisAgent:
 
         # Check recommendations
         recommendations = []
+        invalid_support_found = False
         raw_recs = parsed.get("recommendations", [])
         if isinstance(raw_recs, list):
             for raw_rec in raw_recs:
@@ -282,9 +309,22 @@ class SynthesisAgent:
                     for c_id in r.supporting_claims:
                         if c_id not in allowed_claim_ids:
                             raise SynthesisAgentParsingError(f"Model invented claim ID in recommendation: {c_id}")
+                    if (
+                        not r.supporting_claims
+                        or not set(r.supporting_claims).issubset(
+                            eligible_claim_ids
+                        )
+                    ):
+                        invalid_support_found = True
+                        continue
+
                     recommendations.append(r)
                 except ValidationError:
                     pass
+
+        # Fail closed for the entire recommendation batch.
+        if invalid_support_found:
+            recommendations = []
 
         # Uncertainty handling
         uncertainty = parsed.get("uncertainty", {})

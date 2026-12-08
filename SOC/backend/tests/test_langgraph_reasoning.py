@@ -310,6 +310,23 @@ class TestLangGraphReasoningIntegration(unittest.TestCase):
         self.assertEqual(parsed["reasoning_provenance"]["evidence_validation_outcome"]["accepted_claims"], 0)
         self.assertEqual(parsed["reasoning_provenance"]["evidence_validation_outcome"]["rejected_claims"], 1)
 
+        provenance = parsed["reasoning_provenance"]
+        verification = provenance["node_provenance"]["verification_node"]
+
+        self.assertTrue(verification["skipped"])
+        self.assertFalse(verification["real_local_inference"])
+        self.assertEqual(
+            verification["skip_reason"],
+            "NO_ACCEPTED_CLAIMS"
+        )
+        self.assertEqual(
+            verification["request_id"],
+            "no-claims-skipped"
+        )
+        self.assertTrue(provenance["real_local_inference"])
+        self.assertFalse(provenance["fallback_used"])
+
+
     def test_ollama_unavailable_triggers_honest_mock_fallback_provenance(self):
         inc_id = self._seed_and_fuse_incident("lg-fb-ev-001")
         # Bind unused ephemeral port cleanly to guarantee immediate connection refused

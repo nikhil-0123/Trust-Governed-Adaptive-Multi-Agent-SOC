@@ -99,6 +99,29 @@ class TestReasoningWorker(unittest.TestCase):
             row = conn.execute("SELECT * FROM analysis_state WHERE incident_id = 'inc2'").fetchone()
             self.assertIsNone(row)
 
+    def test_runtime_evidence_limit_override(self):
+        import os
+        from unittest.mock import patch
+
+        with patch.dict(os.environ, {
+            "TGAM_MAX_EVIDENCE_EVENTS": "2"
+        }):
+            worker = ReasoningWorker()
+            self.assertEqual(worker.max_evidence_events, 2)
+            self.assertEqual(worker.config["max_evidence_events"], 2)
+
+    def test_invalid_runtime_evidence_limit_rejected(self):
+        import os
+        from unittest.mock import patch
+
+        for value in ("0", "-1", "101", "abc", ""):
+            with self.subTest(value=value):
+                with patch.dict(os.environ, {
+                    "TGAM_MAX_EVIDENCE_EVENTS": value
+                }):
+                    with self.assertRaises(ValueError):
+                        ReasoningWorker()
+
     def test_evidence_severity_ordering(self):
         self._setup_incident(incident_id="inc_sev")
         now_iso = datetime.now(timezone.utc).isoformat()

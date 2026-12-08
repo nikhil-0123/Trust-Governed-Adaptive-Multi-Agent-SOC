@@ -167,16 +167,20 @@ class ReasoningWorkflowRunner:
             timings = dict(state.get("node_timings_ms") or {})
             timings["verification_node"] = round((time.perf_counter() - t0) * 1000.0, 2)
             node_prov = dict(state.get("node_provenance") or {})
-            v_meta = dict(getattr(verification_agent, "last_call_metadata", None) or {})
-            if not v_meta and not accepted_models:
-                # Deterministic pass-through when 0 claims needed LLM verification inherits primary node check
-                an_prov = node_prov.get("analysis_node") or {}
+            if not accepted_models:
                 v_meta = {
-                    "provider": an_prov.get("provider"),
-                    "model": an_prov.get("model"),
+                    "provider": None,
+                    "model": None,
                     "request_id": "no-claims-skipped",
-                    "real_local_inference": bool(an_prov.get("real_local_inference", False)),
+                    "real_local_inference": False,
+                    "skipped": True,
+                    "skip_reason": "NO_ACCEPTED_CLAIMS",
                 }
+            else:
+                v_meta = dict(
+                    getattr(verification_agent, "last_call_metadata", None)
+                    or {}
+                )
             node_prov["verification_node"] = v_meta
             pv = dict(state.get("prompt_versions") or {})
             pv["verification"] = (verification_agent.config.get("prompt_versions") or {}).get("verification", "verification_v1")
@@ -368,11 +372,19 @@ class ReasoningWorkflowRunner:
             "unverified_or_contradicted_claims": len(ver_results) - verified_count,
         }
         node_provenance = out_state.get("node_provenance") or {}
+        inference_nodes = [
+            n for n in ("analysis_node", "verification_node", "synthesis_node")
+            if not (
+                n == "verification_node"
+                and node_provenance.get(n, {}).get("skipped") is True
+                and node_provenance.get(n, {}).get("request_id") == "no-claims-skipped"
+            )
+        ]
         node_real_flags = [
             bool(node_provenance.get(n, {}).get("real_local_inference"))
-            for n in ("analysis_node", "verification_node", "synthesis_node")
+            for n in inference_nodes
         ]
-        all_nodes_real = len(node_real_flags) == 3 and all(node_real_flags)
+        all_nodes_real = bool(node_real_flags) and all(node_real_flags)
         any_node_real = any(node_real_flags)
         if fallback_used:
             real_local_inference = False

@@ -2,10 +2,10 @@
   "provider": "mock",
   "model": "test-model",
   "timeout_seconds": 120,
-  "max_evidence_events": 2,
+  "max_evidence_events": 100,
   "stale_processing_timeout_seconds": 300,
   "prompt_versions": {
-    "analysis": "analysis_v1",
+    "analysis": "analysis_v2",
     "verification": "verification_v1",
     "synthesis": "synthesis_v1"
   },

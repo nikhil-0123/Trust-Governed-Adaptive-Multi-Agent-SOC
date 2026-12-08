@@ -292,6 +292,58 @@ class TestAnalysisAgent(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.agent.generate_candidate_claims(input_data, self.conn)
 
+    def test_placeholder_claim_rejected(self):
+        payload = {
+            "claims": [{
+                "claim_id": "string",
+                "incident_id": "inc_1",
+                "claim_type": "string",
+                "statement": "string",
+                "reasoning_summary": "string",
+                "supporting_evidence": ["ev_1"],
+                "mitre_techniques": [],
+                "confidence": 0.95,
+                "status": "CANDIDATE",
+                "agent_id": "string"
+            }]
+        }
+        self._set_mock_response(json.dumps(payload))
+        result = self.agent.generate_candidate_claims(
+            self._build_input(), self.conn
+        )
+        self.assertEqual(len(result.accepted_claims), 0)
+        self.assertEqual(len(result.rejected_claims), 1)
+        self.assertIn(
+            "PLACEHOLDER_CLAIM",
+            result.rejected_claims[0].reasons
+        )
+
+    def test_persisted_evidence_outside_supplied_context_rejected(self):
+        payload = {
+            "claims": [{
+                "claim_id": "c-context",
+                "incident_id": "inc_1",
+                "claim_type": "PROCESS",
+                "statement": "Observed process activity",
+                "reasoning_summary": "Based on endpoint telemetry",
+                "supporting_evidence": ["ev_2"],
+                "mitre_techniques": [],
+                "confidence": 0.9,
+                "status": "CANDIDATE",
+                "agent_id": "AnalysisAgent"
+            }]
+        }
+        self._set_mock_response(json.dumps(payload))
+        result = self.agent.generate_candidate_claims(
+            self._build_input(evidence_count=1), self.conn
+        )
+        self.assertEqual(len(result.accepted_claims), 0)
+        self.assertEqual(len(result.rejected_claims), 1)
+        self.assertIn(
+            "EVIDENCE_OUTSIDE_SUPPLIED_CONTEXT",
+            result.rejected_claims[0].reasons
+        )
+
     def test_database_and_network_access(self):
         # 28. no database access from AnalysisAgent
         # 29. no network access

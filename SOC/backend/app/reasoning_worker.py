@@ -74,6 +74,24 @@ class ReasoningWorker(threading.Thread):
             "stale_processing_timeout_seconds",
             worker_cfg.get("stale_processing_seconds", 3600),
         )
+        # Optional runtime evidence limit for constrained deployments.
+        evidence_override = os.environ.get("TGAM_MAX_EVIDENCE_EVENTS")
+
+        if evidence_override is not None:
+            try:
+                evidence_limit = int(evidence_override)
+            except ValueError as exc:
+                raise ValueError(
+                    "TGAM_MAX_EVIDENCE_EVENTS must be an integer"
+                ) from exc
+
+            if not 1 <= evidence_limit <= 100:
+                raise ValueError(
+                    "TGAM_MAX_EVIDENCE_EVENTS must be between 1 and 100"
+                )
+
+            self.config["max_evidence_events"] = evidence_limit
+
         self.max_evidence_events = self.config.get(
             "max_evidence_events",
             worker_cfg.get("max_evidence_events", 100),

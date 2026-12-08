@@ -9,6 +9,7 @@ from app.reasoning_models import AnalysisOutputSchema, Claim
 from app.reasoning_provider import (
     LLMProvider,
     LLMProviderError,
+    OllamaLLMProvider,
     load_prompt_cached,
     supports_response_format,
 )
@@ -79,6 +80,21 @@ class AnalysisAgent:
             raise AnalysisAgentConfigurationError(f"Configured prompt version '{safe_version}' not found at {prompt_path}.")
 
         user_prompt = input_data.model_dump_json()
+
+        allowed_evidence_ids = {
+            ev["detection_event_id"]
+            for ev in input_data.evidence
+            if isinstance(ev.get("detection_event_id"), str)
+            and ev["detection_event_id"].strip()
+        }
+
+        if isinstance(self.provider, OllamaLLMProvider):
+            system_prompt += (
+                "\nExact incident ID: " + input_data.incident_id
+                + "\nAllowed evidence IDs: "
+                + json.dumps(sorted(allowed_evidence_ids))
+                + "\nDo not copy schema placeholders."
+            )
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
 
@@ -91,7 +107,21 @@ class AnalysisAgent:
                 "timeout_seconds": timeout,
             }
             if supports_response_format(self.provider):
-                gen_kwargs["response_format"] = AnalysisOutputSchema.model_json_schema()
+                schema = AnalysisOutputSchema.model_json_schema()
+
+                if isinstance(self.provider, OllamaLLMProvider):
+                    props = schema["$defs"]["Claim"]["properties"]
+                    props["incident_id"]["enum"] = [input_data.incident_id]
+
+                    if allowed_evidence_ids:
+                        props["supporting_evidence"]["items"]["enum"] = sorted(
+                            allowed_evidence_ids
+                        )
+                        props["supporting_evidence"]["minItems"] = 1
+                    else:
+                        schema["properties"]["claims"]["maxItems"] = 0
+
+                gen_kwargs["response_format"] = schema
             response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error without fabricating claims
@@ -142,6 +172,25 @@ class AnalysisAgent:
                 rejected.append(RejectedClaim(raw_claim=raw, reasons=["CLAIM_INCIDENT_MISMATCH"]))
                 continue
 
+            # Reject schema placeholders before evidence validation.
+            claim_fields = (
+                claim.claim_id,
+                claim.claim_type,
+                claim.statement,
+                claim.reasoning_summary,
+                claim.agent_id,
+            )
+            if any(
+                not value.strip() or value.strip().lower() == "string"
+                for value in claim_fields
+            ):
+                raw["status"] = "UNSUPPORTED"
+                rejected.append(RejectedClaim(
+                    raw_claim=raw,
+                    reasons=["PLACEHOLDER_CLAIM"]
+                ))
+                continue
+
             # Deterministic Evidence Validation
             val_res = self.validator.validate_claim(claim, input_data.incident_id, conn)
             
@@ -151,6 +200,16 @@ class AnalysisAgent:
                 raw["status"] = "UNSUPPORTED"
                 rejected.append(RejectedClaim(raw_claim=raw, reasons=val_res.validation_errors))
             else:
+                if not set(claim.supporting_evidence).issubset(
+                    allowed_evidence_ids
+                ):
+                    raw["status"] = "UNSUPPORTED"
+                    rejected.append(RejectedClaim(
+                        raw_claim=raw,
+                        reasons=["EVIDENCE_OUTSIDE_SUPPLIED_CONTEXT"]
+                    ))
+                    continue
+
                 accepted.append(claim)
 
         return AnalysisResult(

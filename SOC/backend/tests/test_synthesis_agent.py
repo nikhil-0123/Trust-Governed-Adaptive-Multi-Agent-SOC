@@ -162,6 +162,78 @@ class TestSynthesisAgent(unittest.TestCase):
             self.agent.synthesize(inp)
         self.assertIn("EXECUTED", str(context.exception))
 
+    def test_unsupported_recommendation_batch_blocked(self):
+        inp = self._build_input()
+
+        rejected = inp.candidate_claims[0].model_copy(
+            update={"claim_id": "c-rejected", "status": "UNSUPPORTED"}
+        )
+        inp.rejected_claims.append(rejected)
+
+        for refs in [
+            ["c-rejected"],
+            ["c2"],
+            ["c3"],
+            [],
+            ["c1", "c-rejected"],
+        ]:
+            with self.subTest(refs=refs):
+                self._set_mock_response(json.dumps({
+                    "incident_summary": "Test summary",
+                    "recommendations": [
+                        {
+                            "type": "ACTION",
+                            "status": "RECOMMENDED",
+                            "reason": "Valid supporting claim",
+                            "supporting_claims": ["c1"]
+                        },
+                        {
+                            "type": "ACTION",
+                            "status": "RECOMMENDED",
+                            "reason": "Invalid supporting claim",
+                            "supporting_claims": refs
+                        }
+                    ]
+                }))
+
+                result = self.agent.synthesize(inp)
+                self.assertEqual(result.recommendations, [])
+
+    def test_invented_recommendation_reference_rejected(self):
+        inp = self._build_input()
+
+        self._set_mock_response(json.dumps({
+            "recommendations": [{
+                "type": "ACTION",
+                "status": "RECOMMENDED",
+                "reason": "Invalid reference",
+                "supporting_claims": ["c-nonexistent"]
+            }]
+        }))
+
+        with self.assertRaises(SynthesisAgentParsingError):
+            self.agent.synthesize(inp)
+
+    def test_verified_recommendation_preserved(self):
+        inp = self._build_input()
+
+        self._set_mock_response(json.dumps({
+            "recommendations": [{
+                "type": "ACTION",
+                "status": "RECOMMENDED",
+                "reason": "Verified supporting evidence",
+                "supporting_claims": ["c1"]
+            }]
+        }))
+
+        result = self.agent.synthesize(inp)
+
+        self.assertEqual(len(result.recommendations), 1)
+        self.assertEqual(
+            result.recommendations[0].supporting_claims,
+            ["c1"]
+        )
+
     def test_malformed_json_rejected(self):
         inp = self._build_input()
         self._set_mock_response("bad json")
