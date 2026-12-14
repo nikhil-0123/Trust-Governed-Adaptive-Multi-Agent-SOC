@@ -1,5 +1,5 @@
 {
-  "catalog_version": "1.0",
+  "catalog_version": "1.1",
   "mitre_version": "v15.0",
   "mappings": [
     {
@@ -22,6 +22,13 @@
       "technique_id": "T1110",
       "technique_name": "Brute Force",
       "tactic": "Credential Access"
+    },
+    {
+      "mapping_rule_id": "rule_process_ubuntu",
+      "detection_type": "suspicious_process_execution",
+      "technique_id": "T1059.004",
+      "technique_name": "Command and Scripting Interpreter: Unix Shell",
+      "tactic": "Execution"
     },
     {
       "mapping_rule_id": "rule_phishing",
@@ -100,6 +107,31 @@
       "technique_name": "Impair Defenses: Disable or Modify Tools",
       "tactic": "Defense Evasion"
     }
+  ],
+  "techniques": [
+    {
+      "mapping_rule_id": "tech_account_discovery_t1087",
+      "technique_id": "T1087",
+      "technique_name": "Account Discovery",
+      "tactic": "Discovery"
+    },
+    {
+      "mapping_rule_id": "tech_remote_system_discovery_t1018",
+      "technique_id": "T1018",
+      "technique_name": "Remote System Discovery",
+      "tactic": "Discovery"
+    },
+    {
+      "mapping_rule_id": "tech_clear_event_logs_t1070_001",
+      "technique_id": "T1070.001",
+      "technique_name": "Indicator Removal: Clear Windows Event Logs",
+      "tactic": "Defense Evasion"
+    },
+    {
+      "mapping_rule_id": "tech_inhibit_system_recovery_t1490",
+      "technique_id": "T1490",
+      "technique_name": "Inhibit System Recovery",
+      "tactic": "Impact"
+    }
   ]
 }
-

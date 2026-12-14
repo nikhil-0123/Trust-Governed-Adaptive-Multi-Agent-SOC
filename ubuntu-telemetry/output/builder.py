@@ -41,12 +41,26 @@ class DetectionEventBuilder:
             or evidence.get("rules_digest")
             or hashlib.sha256((result.detection_type or result.detector_name).encode("utf-8")).hexdigest()
         )
+        raw_thresholds = getattr(result, "thresholds", None)
+        thresholds = raw_thresholds if isinstance(raw_thresholds, dict) else (
+            evidence.get("thresholds") if isinstance(evidence.get("thresholds"), dict) else {}
+        )
+        raw_config = getattr(result, "detector_config", None)
+        detector_config = raw_config if isinstance(raw_config, dict) else (
+            evidence.get("detector_config") if isinstance(evidence.get("detector_config"), dict) else {}
+        )
+        model_digest = str(
+            getattr(result, "model_artifact_digest", None)
+            or evidence.get("model_artifact_digest")
+            or ""
+        )
         manifest = build_detector_revision_manifest(
             detector_name=result.detector_name,
             detector_version=det_version,
             rules_digest=rules_digest,
-            thresholds=evidence.get("thresholds") if isinstance(evidence.get("thresholds"), dict) else {},
-            detector_config=evidence.get("detector_config") if isinstance(evidence.get("detector_config"), dict) else {},
+            thresholds=thresholds,
+            detector_config=detector_config,
+            model_artifact_digest=model_digest,
         )
         detector_revision = compute_detector_revision_hash(manifest)
 

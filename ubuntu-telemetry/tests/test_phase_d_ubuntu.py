@@ -133,7 +133,12 @@ class TestUbuntuPhaseD(unittest.TestCase):
         ).hexdigest()
         self.assertEqual(det1.detection_event_id, expected_v2)
 
-        norm_legacy = normalizer.normalize(dict(raw_epoch1, epoch=None), source_name="auth.log", epoch=None)
+        # Legacy v1 path: 5 distinct records (record_id 1..5) without epoch -> legacy pipe detection ID
+        norm_legacy = normalizer.normalize(
+            dict(raw_epoch1, epoch=None, record_id=5, timestamp="2026-11-29T10:00:05+00:00"),
+            source_name="auth.log",
+            epoch=None,
+        )
         engine_legacy = DetectionEngine(self.logger)
         for rid in range(1, 5):
             r = dict(raw_epoch1, epoch=None, record_id=rid, timestamp=f"2026-11-29T10:00:0{rid}+00:00")

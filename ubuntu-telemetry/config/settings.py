@@ -113,6 +113,13 @@ class Settings:
         self.soc_agent_api_token = os.getenv("SOC_AGENT_API_TOKEN", "").strip()
         self.outbox_max_pending_records = int(os.getenv("OUTBOX_MAX_PENDING_RECORDS", "10000"))
         self.medium_confidence_threshold = float(os.getenv("MEDIUM_CONFIDENCE_THRESHOLD", "0.8"))
+        self.ubuntu_detection_max_state_keys = int(os.getenv("UBUNTU_DETECTION_MAX_STATE_KEYS", "10000"))
+        self.ubuntu_detection_max_events_per_group = int(os.getenv("UBUNTU_DETECTION_MAX_EVENTS_PER_GROUP", "256"))
+        self.ubuntu_detection_max_total_events = int(os.getenv("UBUNTU_DETECTION_MAX_TOTAL_EVENTS", "50000"))
+        self.ubuntu_detection_max_seen_event_ids = int(os.getenv("UBUNTU_DETECTION_MAX_SEEN_EVENT_IDS", "10000"))
+        self.ubuntu_detection_max_alerted_keys = int(os.getenv("UBUNTU_DETECTION_MAX_ALERTED_KEYS", "10000"))
+        self.ubuntu_detection_cleanup_interval_seconds = float(os.getenv("UBUNTU_DETECTION_CLEANUP_INTERVAL_SECONDS", "5.0"))
+        self.ubuntu_detection_max_future_skew_seconds = float(os.getenv("UBUNTU_DETECTION_MAX_FUTURE_SKEW_SECONDS", "300.0"))
 
     @property
     def checkpoint_dir(self) -> str:

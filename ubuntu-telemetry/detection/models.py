@@ -10,3 +10,9 @@ class DetectionResult:
     detector_name: Optional[str] = None
     source_event_id: Optional[str] = None
     evidence: Dict[str, Any] = field(default_factory=dict)
+    detector_version: Optional[str] = None
+    rules_digest: Optional[str] = None
+    thresholds: Optional[Dict[str, Any]] = None
+    detector_config: Optional[Dict[str, Any]] = None
+    model_artifact_digest: Optional[str] = None
+    detector_manifest: Optional[Dict[str, Any]] = None
