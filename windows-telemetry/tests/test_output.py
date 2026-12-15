@@ -735,3 +735,129 @@ class TestPipelineIntegration(unittest.TestCase):
             s_module.config.detection_output_dir = orig_out
             s_module.config.outbox_db_path = orig_outbox
             eval_temp_dir.cleanup()
+
+
+class TestNormalizedObservationExporterResilience(unittest.TestCase):
+    def setUp(self):
+        import logging
+        self.logger = logging.getLogger("TestNormalizedExporterResilience")
+        self.logger.setLevel(logging.CRITICAL)
+        self.temp_dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    @staticmethod
+    def _sample_event(idx: int) -> Dict[str, Any]:
+        return {
+            "event_id": f"src-{idx}",
+            "timestamp": f"2026-12-15T10:00:{idx % 60:02d}Z",
+            "agent_id": "agent-win-1",
+            "hostname": "TEST-WIN",
+            "os": "Windows",
+            "event_type": "windows_security_event",
+            "source_ip": None,
+            "username": "user1",
+            "severity": "low",
+            "detection_type": None,
+            "confidence": None,
+            "evidence": {
+                "log_name": "Security",
+                "windows_event_id": 4624,
+                "record_id": 100 + idx,
+            },
+        }
+
+    def test_transient_permission_error_retries_without_recording_failure(self):
+        from unittest.mock import patch
+        from output.writer import NormalizedObservationExporter
+
+        exporter = NormalizedObservationExporter(
+            self.temp_dir.name,
+            self.logger,
+            enabled=True,
+            replace_retry_attempts=4,
+            replace_retry_base_delay_seconds=0.0,
+        )
+        real_replace = os.replace
+        calls = {"count": 0}
+
+        def flaky_replace(src, dst):
+            calls["count"] += 1
+            if calls["count"] <= 2 and dst.endswith("normalized_capture_metadata.json"):
+                raise PermissionError(13, "Access is denied")
+            return real_replace(src, dst)
+
+        with patch("output.writer.os.replace", side_effect=flaky_replace):
+            ok = exporter.export_observation(self._sample_event(1))
+
+        self.assertTrue(ok)
+        self.assertGreaterEqual(calls["count"], 3)
+        self.assertTrue(exporter.finalize_metadata())
+        with open(exporter.metadata_file, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        self.assertEqual(meta["exporter_write_attempts"], 1)
+        self.assertEqual(meta["exporter_write_failures"], 0)
+        self.assertEqual(meta["exported_observations_total"], 1)
+        self.assertIsNone(meta["last_exporter_error"])
+        self.assertFalse(os.path.exists(f"{exporter.metadata_file}.tmp"))
+
+    def test_persistent_permission_error_fails_closed_after_retries(self):
+        from unittest.mock import patch
+        from output.writer import NormalizedObservationExporter
+
+        exporter = NormalizedObservationExporter(
+            self.temp_dir.name,
+            self.logger,
+            enabled=True,
+            replace_retry_attempts=3,
+            replace_retry_base_delay_seconds=0.0,
+        )
+        real_replace = os.replace
+        meta_attempts = {"count": 0}
+
+        def locked_replace(src, dst):
+            if dst.endswith("normalized_capture_metadata.json"):
+                meta_attempts["count"] += 1
+                raise PermissionError(13, "Persistent lock")
+            return real_replace(src, dst)
+
+        with patch("output.writer.os.replace", side_effect=locked_replace):
+            ok = exporter.export_observation(self._sample_event(1))
+
+        self.assertFalse(ok)
+        self.assertEqual(meta_attempts["count"], 6)
+        self.assertEqual(exporter._stats["exporter_write_failures"], 1)
+        self.assertIn("Persistent lock", exporter._stats["last_exporter_error"] or "")
+        self.assertFalse(os.path.exists(f"{exporter.metadata_file}.tmp"))
+
+    def test_metadata_throttling_flushes_on_first_rotation_and_finalize(self):
+        from unittest.mock import patch
+        from output.writer import NormalizedObservationExporter
+
+        exporter = NormalizedObservationExporter(
+            self.temp_dir.name,
+            self.logger,
+            enabled=True,
+            max_file_bytes=4096,
+            max_retained_files=3,
+            max_total_bytes=16384,
+            metadata_flush_interval_seconds=60.0,
+            metadata_flush_interval_events=100,
+        )
+        with patch.object(exporter, "_write_metadata", wraps=exporter._write_metadata) as spy_meta:
+            for i in range(10):
+                ev = self._sample_event(i)
+                ev["evidence"]["padding"] = "x" * 600
+                self.assertTrue(exporter.export_observation(ev))
+
+            # First observation + rotation(s) flush metadata, throttling intermediate events
+            self.assertLess(spy_meta.call_count, 10)
+            self.assertTrue(exporter.finalize_metadata())
+
+        with open(exporter.metadata_file, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        self.assertEqual(meta["exported_observations_total"], 10)
+        self.assertEqual(meta["exporter_write_failures"], 0)
+        self.assertGreaterEqual(meta["rotation_count"], 1)
+

@@ -5,6 +5,7 @@ import json
 import os
 import dataclasses
 import logging
+import time
 from typing import Any, Dict, List
 from detection.native_features import redact_sensitive_cli
 from .models import DetectionEvent
@@ -67,6 +68,10 @@ class NormalizedObservationExporter:
         max_file_bytes: int = 5 * 1024 * 1024,
         max_retained_files: int = 5,
         max_total_bytes: int = 20 * 1024 * 1024,
+        metadata_flush_interval_seconds: float = 2.0,
+        metadata_flush_interval_events: int = 25,
+        replace_retry_attempts: int = 8,
+        replace_retry_base_delay_seconds: float = 0.01,
     ):
         self.output_dir = output_dir
         self.logger = logger
@@ -82,6 +87,13 @@ class NormalizedObservationExporter:
         self.max_file_bytes = max(4096, int(max_file_bytes))
         self.max_retained_files = max(1, int(max_retained_files))
         self.max_total_bytes = max(self.max_file_bytes, int(max_total_bytes))
+        self.metadata_flush_interval_seconds = max(0.0, float(metadata_flush_interval_seconds))
+        self.metadata_flush_interval_events = max(1, int(metadata_flush_interval_events))
+        self.replace_retry_attempts = max(1, int(replace_retry_attempts))
+        self.replace_retry_base_delay_seconds = max(0.0, float(replace_retry_base_delay_seconds))
+        self._last_meta_flush_mono = 0.0
+        self._events_since_meta_flush = 0
+        self._metadata_written = False
         self._error_logged = False
         self._stats: Dict[str, Any] = {
             "schema_version": "normalized_capture_metadata_v1",
@@ -177,6 +189,20 @@ class NormalizedObservationExporter:
                 entries.append({"filename": os.path.basename(p), "byte_size": os.path.getsize(p)})
         return entries
 
+    def _replace_with_retry(self, src: str, dst: str) -> None:
+        """Retry transient Windows sharing locks (`PermissionError` / WinError 5) during atomic replace."""
+        attempts = self.replace_retry_attempts
+        for attempt in range(attempts):
+            try:
+                os.replace(src, dst)
+                return
+            except PermissionError:
+                if attempt + 1 >= attempts:
+                    raise
+                delay = min(0.05, self.replace_retry_base_delay_seconds * (attempt + 1))
+                if delay > 0:
+                    time.sleep(delay)
+
     def _write_metadata(self, include_hashes: bool = True, force_hashes: bool = False) -> None:
         os.makedirs(self.output_dir, exist_ok=True)
         total_retained = 0
@@ -190,10 +216,21 @@ class NormalizedObservationExporter:
         self._stats["retained_files"] = self._collect_retained_files(include_hashes=do_hash)
         self._stats["updated_at_utc"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         tmp_meta = f"{self.metadata_file}.tmp"
-        with open(tmp_meta, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(self._stats, f, indent=2, sort_keys=True)
-            f.write("\n")
-        os.replace(tmp_meta, self.metadata_file)
+        try:
+            with open(tmp_meta, "w", encoding="utf-8", newline="\n") as f:
+                json.dump(self._stats, f, indent=2, sort_keys=True)
+                f.write("\n")
+            self._replace_with_retry(tmp_meta, self.metadata_file)
+            self._last_meta_flush_mono = time.monotonic()
+            self._events_since_meta_flush = 0
+            self._metadata_written = True
+        except Exception:
+            try:
+                if os.path.exists(tmp_meta):
+                    os.remove(tmp_meta)
+            except OSError:
+                pass
+            raise
 
     def _rotate_and_prune(self) -> bool:
         rotated = False
@@ -208,8 +245,8 @@ class NormalizedObservationExporter:
                 src = f"{self.output_file}.{idx}"
                 dst = f"{self.output_file}.{idx + 1}"
                 if os.path.exists(src):
-                    os.replace(src, dst)
-            os.replace(self.output_file, f"{self.output_file}.1")
+                    self._replace_with_retry(src, dst)
+            self._replace_with_retry(self.output_file, f"{self.output_file}.1")
             self._stats["rotation_count"] += 1
             rotated = True
 
@@ -321,8 +358,18 @@ class NormalizedObservationExporter:
                 if ch not in ch_set:
                     ch_set.add(ch)
                     self._stats["observed_channels"] = sorted(ch_set)
-            total_retained_bytes = os.path.getsize(self.output_file)
-            self._write_metadata(include_hashes=rotated or total_retained_bytes <= 2 * 1024 * 1024)
+            self._events_since_meta_flush += 1
+            now_mono = time.monotonic()
+            should_flush_meta = (
+                rotated
+                or not self._metadata_written
+                or not os.path.exists(self.metadata_file)
+                or self._events_since_meta_flush >= self.metadata_flush_interval_events
+                or (now_mono - self._last_meta_flush_mono) >= self.metadata_flush_interval_seconds
+            )
+            if should_flush_meta:
+                total_retained_bytes = os.path.getsize(self.output_file)
+                self._write_metadata(include_hashes=rotated or total_retained_bytes <= 2 * 1024 * 1024)
             return True
         except Exception as e:
             self._stats["exporter_write_failures"] += 1
