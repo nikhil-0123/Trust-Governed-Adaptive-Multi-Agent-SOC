@@ -290,6 +290,11 @@ class ShadowMLScorer:
         for model in models:
             t0 = time.perf_counter()
             try:
+                if model.feature_schema != vec.feature_schema_version:
+                    raise ValueError(
+                        f"Schema mismatch: model '{model.model_id}' expects '{model.feature_schema}', "
+                        f"extractor produced '{vec.feature_schema_version}'"
+                    )
                 score, pred, missing, contribs = model.score_feature_dict(ordered_dict)
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 4)
                 if self.timeout_ms > 0 and latency_ms > self.timeout_ms:
@@ -651,31 +656,81 @@ def record_analyst_feedback(
     }
 
 
+def _resolve_schema_feature_count(os_name: Any, schema_version: Any, features_mod: Any) -> Optional[int]:
+    """
+    Resolve predictor feature count exclusively from canonical OS/schema specs.
+    Returns None when schema metadata is missing, unknown, or inconsistent with OS.
+    """
+    norm_os = _normalize_os_key(os_name)
+    raw_schema = str(schema_version or "").strip()
+    if not norm_os or not raw_schema:
+        return None
+    try:
+        expected_schema, ordered_cols = features_mod.get_schema_spec(norm_os)
+    except Exception:
+        return None
+    if raw_schema != expected_schema or not ordered_cols:
+        return None
+    return len(ordered_cols)
+
+
 def compute_soc_drift_summary(
     conn: sqlite3.Connection,
     os_name: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute monitoring and drift summary across stored shadow scores cleanly."""
     query = (
-        "SELECT model_score, predicted_anomaly, rule_triggered, missing_feature_count "
+        "SELECT os, feature_schema_version, model_score, predicted_anomaly, rule_triggered, missing_feature_count "
         "FROM ml_shadow_scores WHERE status = 'SCORED'"
     )
     params: List[Any] = []
-    if os_name:
-        norm = _normalize_os_key(os_name)
+    norm_filter: Optional[str] = None
+    if os_name is not None:
+        norm_filter = _normalize_os_key(os_name)
+        if norm_filter is None:
+            raise ValueError(f"Unsupported os_name filter '{os_name}'; expected 'windows' or 'ubuntu'")
         query += " AND os = ?"
-        params.append(norm or os_name)
+        params.append(norm_filter)
 
     rows = [dict(r) for r in conn.execute(query, params).fetchall()]
-    for r in rows:
-        total_cols = 53  # canonical windows/ubuntu schema predictor count
-        r["missing_feature_ratio"] = float(r.get("missing_feature_count", 0)) / float(total_cols)
-
     _ensure_repo_ml_on_path()
+    from ml.native_ml import features as native_features_mod
     from ml.native_ml.registry import evaluate_drift_and_review_gate
 
+    schema_feature_counts: Dict[str, int] = {}
+    unknown_schemas: set[str] = set()
+    unknown_schema_count = 0
+    valid_schema_count = 0
+
+    for r in rows:
+        schema_ver = str(r.get("feature_schema_version") or "").strip()
+        total_cols = _resolve_schema_feature_count(r.get("os"), schema_ver, native_features_mod)
+        if total_cols is None or total_cols <= 0:
+            r["missing_feature_ratio"] = None
+            unknown_schema_count += 1
+            unknown_schemas.add(schema_ver or "<missing>")
+        else:
+            valid_schema_count += 1
+            schema_feature_counts[schema_ver] = total_cols
+            miss_cnt = r.get("missing_feature_count", 0)
+            r["missing_feature_ratio"] = float(miss_cnt if miss_cnt is not None else 0) / float(total_cols)
+
     summary = evaluate_drift_and_review_gate(rows)
-    summary["os_filter"] = os_name or "all"
+    summary["os_filter"] = norm_filter or "all"
+    summary["schema_feature_counts"] = dict(sorted(schema_feature_counts.items()))
+    summary["unknown_schema_count"] = unknown_schema_count
+    summary["unknown_schemas"] = sorted(unknown_schemas)
+    summary["schema_metadata_valid"] = unknown_schema_count == 0
+    if rows and valid_schema_count == 0:
+        summary["missing_rate"] = None
+        summary["missing_shift"] = None
+    if unknown_schema_count > 0:
+        reasons = list(summary.get("trigger_reasons") or [])
+        if "unknown_schema_metadata" not in reasons:
+            reasons.append("unknown_schema_metadata")
+        summary["trigger_reasons"] = reasons
+        summary["review_triggered"] = True
+        summary["drift_status"] = "REVIEW_REQUIRED"
     feedback_count = conn.execute("SELECT COUNT(*) FROM ml_analyst_feedback").fetchone()[0]
     summary["analyst_feedback_count"] = int(feedback_count)
     return summary

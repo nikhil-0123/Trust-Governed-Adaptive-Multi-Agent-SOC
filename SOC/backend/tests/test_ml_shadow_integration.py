@@ -513,3 +513,263 @@ class TestSOCShadowMLIntegration(unittest.TestCase):
                 self.assertTrue(any(s["detection_event_id"] == "evt-live-shadow-1" and s["status"] == "SCORED" for s in found))
         finally:
             ml_shadow_mod.SHADOW_POLL_INTERVAL_SECONDS = orig_poll
+
+    def test_w1c_schema_parity_threshold_parity_drift_and_isolation(self):
+        from ml.native_ml.features import WindowsNativeFeatureExtractor
+        from ml.native_ml.models_iforest import _atomic_write_json
+        from ml.native_ml.registry import ArtifactIntegrityError
+
+        # 1. Registry rejects legacy 17-column auth_anomaly_features_v1 manifest cleanly
+        legacy_man = self.tmp_path / "legacy_17_manifest.json"
+        _atomic_write_json(
+            legacy_man,
+            {
+                "os": "windows",
+                "detection_domain": "windows_auth",
+                "model_id": "xgboost_auth_anomaly",
+                "model_type": "xgboost",
+                "model_version": "1.0.0",
+                "feature_schema": "auth_anomaly_features_v1",
+                "feature_columns": [f"f{i}" for i in range(17)],
+                "dependency_versions": {"python": "3.12"},
+                "random_seed": 42,
+                "evaluation_report": {"val_distribution": {"count": 100, "alert_count": 1, "alert_rate": 0.01}},
+                "threshold_policy": {"threshold_id": "t", "threshold_value": 0.5},
+                "validation_status": "QUALIFIED",
+                "artifact_hash": "0" * 64,
+                "model_file": "missing.ubj",
+                "permitted_execution_mode": "shadow",
+            },
+        )
+        reg = NativeModelRegistry(self.registry_dir)
+        with self.assertRaises(ArtifactIntegrityError):
+            reg.register_model(legacy_man)
+
+        # 2. Offline vs central runtime feature & threshold decision parity over mixed Windows families
+        t_base = 1_700_900_000.0
+        seq = [
+            {
+                "detection_event_id": "par-0",
+                "source_event_id": "src-par-0",
+                "event_id": "src-par-0",
+                "timestamp": _iso(t_base),
+                "agent_id": "agt-par-01",
+                "hostname": "HOST-PAR-01",
+                "os": "Windows",
+                "event_type": "windows_security_event",
+                "source_ip": "198.51.100.20",
+                "username": "alice",
+                "severity": "medium",
+                "detection_type": "windows_bruteforce_rule",
+                "detector_name": "windows_bruteforce_rule",
+                "confidence": 0.85,
+                "evidence": {"windows_event_id": 4624, "record_id": 1, "log_name": "Security", "logon_type": 3, "channel_epoch": 1},
+            },
+            {
+                "detection_event_id": "par-1",
+                "source_event_id": "src-par-1",
+                "event_id": "src-par-1",
+                "timestamp": _iso(t_base + 960.0),
+                "agent_id": "agt-par-01",
+                "hostname": "HOST-PAR-01",
+                "os": "Windows",
+                "event_type": "windows_security_event",
+                "source_ip": "198.51.100.20",
+                "username": "alice",
+                "severity": "medium",
+                "detection_type": "windows_privilege_escalation",
+                "detector_name": "windows_privilege_rule",
+                "confidence": 0.85,
+                "evidence": {"windows_event_id": 4672, "record_id": 2, "log_name": "Security", "channel_epoch": 1},
+            },
+            {
+                "detection_event_id": "par-2",
+                "source_event_id": "src-par-2",
+                "event_id": "src-par-2",
+                "timestamp": _iso(t_base + 965.0),
+                "agent_id": "agt-par-01",
+                "hostname": "HOST-PAR-01",
+                "os": "Windows",
+                "event_type": "windows_process_event",
+                "source_ip": None,
+                "username": "alice",
+                "severity": "medium",
+                "detection_type": "windows_powershell_rule",
+                "detector_name": "windows_powershell_rule",
+                "confidence": 0.9,
+                "evidence": {
+                    "windows_event_id": 1,
+                    "sysmon_event_id": 1,
+                    "record_id": 3,
+                    "log_name": "Microsoft-Windows-Sysmon/Operational",
+                    "process_name": r"C:\Windows\System32\powershell.exe",
+                    "command_line": "powershell.exe -enc AAAA",
+                    "channel_epoch": 1,
+                },
+            },
+            {
+                "detection_event_id": "par-3",
+                "source_event_id": "src-par-3",
+                "event_id": "src-par-3",
+                "timestamp": _iso(t_base + 970.0),
+                "agent_id": "agt-par-01",
+                "hostname": "HOST-PAR-01",
+                "os": "Windows",
+                "event_type": "windows_network_event",
+                "source_ip": "10.0.0.10",
+                "username": "alice",
+                "severity": "medium",
+                "detection_type": "windows_lolbins_download_rule",
+                "detector_name": "windows_lolbins_download_rule",
+                "confidence": 0.9,
+                "evidence": {
+                    "windows_event_id": 3,
+                    "sysmon_event_id": 3,
+                    "record_id": 4,
+                    "log_name": "Microsoft-Windows-Sysmon/Operational",
+                    "destination_ip": "198.51.100.77",
+                    "destination_port": 443,
+                    "channel_epoch": 1,
+                },
+            },
+            {
+                "detection_event_id": "par-4",
+                "source_event_id": "src-par-4",
+                "event_id": "src-par-4",
+                "timestamp": _iso(t_base + 975.0),
+                "agent_id": "agt-par-01",
+                "hostname": "HOST-PAR-01",
+                "os": "Windows",
+                "event_type": "windows_dns_event",
+                "source_ip": None,
+                "username": "alice",
+                "severity": "medium",
+                "detection_type": "windows_dns_beacon_rule",
+                "detector_name": "windows_dns_beacon_rule",
+                "confidence": 0.9,
+                "evidence": {
+                    "windows_event_id": 22,
+                    "sysmon_event_id": 22,
+                    "record_id": 5,
+                    "log_name": "Microsoft-Windows-Sysmon/Operational",
+                    "dns_max_label_entropy": 3.9,
+                    "channel_epoch": 1,
+                },
+            },
+            {
+                "detection_event_id": "par-5",
+                "source_event_id": "src-par-5",
+                "event_id": "src-par-5",
+                "timestamp": _iso(t_base + 980.0),
+                "agent_id": "agt-par-01",
+                "hostname": "HOST-PAR-01",
+                "os": "Windows",
+                "event_type": "windows_security_event",
+                "source_ip": "203.0.113.99",
+                "username": "bob",
+                "severity": "high",
+                "detection_type": "windows_bruteforce_rule",
+                "detector_name": "windows_bruteforce_rule",
+                "confidence": 0.95,
+                "evidence": {"windows_event_id": 4625, "record_id": 6, "log_name": "Security", "logon_type": 3, "channel_epoch": 1},
+            },
+        ]
+
+        off_ext = WindowsNativeFeatureExtractor()
+        off_vecs = [off_ext.process_event(ev) for ev in seq]
+
+        with get_db_connection() as conn:
+            for ev in seq:
+                eid = ev["detection_event_id"]
+                conn.execute(
+                    """
+                    INSERT INTO events (detection_event_id, data, payload_hash, quarantine_status, agent_id, channel, channel_epoch)
+                    VALUES (?, ?, ?, 'ACTIVE_VERIFIED', ?, ?, 1)
+                    """,
+                    (eid, json.dumps(ev), hashlib.sha256(eid.encode()).hexdigest(), ev["agent_id"], ev["evidence"]["log_name"]),
+                )
+            conn.commit()
+
+        worker = ShadowMLWorker(registry_dir=str(self.registry_dir))
+        rt_model = worker.scorer.models_by_os["windows"][0]
+        # Verify offline == central threshold decisions under model's exact threshold comparison
+        self.assertEqual(worker.process_batch(), len(seq))
+
+        with get_db_connection() as conn:
+            # Verify offline feature vectors yield exact identical runtime predictions & zero operational side effects
+            for ev, vec in zip(seq, off_vecs):
+                row = conn.execute(
+                    "SELECT model_score, predicted_anomaly, missing_feature_count, feature_schema_version, status "
+                    "FROM ml_shadow_scores WHERE detection_event_id = ?",
+                    (ev["detection_event_id"],),
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual(row["status"], "SCORED")
+                self.assertEqual(row["feature_schema_version"], "windows_native_features_v1")
+                off_score, off_pred, off_missing, _ = rt_model.score_feature_dict(vec.to_ordered_feature_dict())
+                self.assertEqual(row["model_score"], off_score)
+                self.assertEqual(bool(row["predicted_anomaly"]), off_pred)
+                self.assertEqual(row["missing_feature_count"], len(off_missing))
+
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM incidents").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM assessments").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM endpoint_commands").fetchone()[0], 0)
+
+        # 3. Runtime model schema mismatch caught fail-closed inside ShadowMLScorer
+        worker.scorer.models_by_os["windows"][0].feature_schema = "auth_anomaly_features_v1"
+        self._insert_verified_event("evt-runtime-schema-err", "Windows")
+        worker.process_batch()
+        with get_db_connection() as conn:
+            err_row = conn.execute(
+                "SELECT status, error_detail FROM ml_shadow_scores WHERE detection_event_id='evt-runtime-schema-err'"
+            ).fetchone()
+            self.assertEqual(err_row["status"], "ERROR")
+            self.assertIn("Schema mismatch", err_row["error_detail"])
+
+        # 4. Schema-derived drift metadata & unknown schema rejection
+        client = TestClient(app)
+        admin_headers = {"Authorization": f"Bearer {os.environ['SOC_ADMIN_API_TOKEN']}"}
+        r_valid = client.get("/api/v1/ml/drift-summary?os_name=windows", headers=admin_headers)
+        self.assertEqual(r_valid.status_code, 200)
+        d_valid = r_valid.json()
+        self.assertTrue(d_valid["schema_metadata_valid"])
+        self.assertEqual(d_valid["unknown_schema_count"], 0)
+        self.assertEqual(d_valid["schema_feature_counts"], {"windows_native_features_v1": 53})
+
+        r_bad_os = client.get("/api/v1/ml/drift-summary?os_name=bogus_os", headers=admin_headers)
+        self.assertEqual(r_bad_os.status_code, 422)
+
+        # Insert Ubuntu valid row + unknown schema row -> no dimension guessing for unknown schema
+        with get_db_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO ml_shadow_scores (
+                    shadow_id, detection_event_id, source_event_id, agent_id, hostname, os,
+                    feature_schema_version, model_id, model_version, model_type,
+                    model_score, predicted_anomaly, threshold_id, threshold_value,
+                    qualification_state, lifecycle_state, scoring_latency_ms,
+                    missing_feature_count, missing_features_json, feature_contributions_json,
+                    rule_triggered, status, error_detail, created_at
+                ) VALUES
+                ('sh-ubu-1', 'e-ubu-1', 's-ubu-1', 'a-u', 'ubu-1', 'ubuntu', 'ubuntu_native_features_v1',
+                 'ubu-m', '1.0.0', 'isolation_forest', 0.1, 0, 't1', 0.5, 'QUALIFIED', 'SHADOW', 1.0,
+                 10, '[]', '{}', 1, 'SCORED', NULL, '2026-12-01T10:10:00Z'),
+                ('sh-unk-1', 'e-unk-1', 's-unk-1', 'a-w', 'win-1', 'windows', 'auth_anomaly_features_v1',
+                 'unk-m', '1.0.0', 'xgboost', 0.2, 0, 't1', 0.5, 'QUALIFIED', 'SHADOW', 1.0,
+                 5, '[]', '{}', 1, 'SCORED', NULL, '2026-12-01T10:11:00Z')
+                """
+            )
+            conn.commit()
+            ubu_summary = ml_shadow_mod.compute_soc_drift_summary(conn, os_name="ubuntu")
+            self.assertTrue(ubu_summary["schema_metadata_valid"])
+            self.assertEqual(ubu_summary["schema_feature_counts"], {"ubuntu_native_features_v1": 53})
+            self.assertAlmostEqual(ubu_summary["missing_rate"], 10.0 / 53.0, places=5)
+
+            unk_summary = ml_shadow_mod.compute_soc_drift_summary(conn, os_name="windows")
+            self.assertFalse(unk_summary["schema_metadata_valid"])
+            self.assertEqual(unk_summary["unknown_schema_count"], 1)
+            self.assertEqual(unk_summary["unknown_schemas"], ["auth_anomaly_features_v1"])
+            self.assertTrue(unk_summary["review_triggered"])
+            self.assertEqual(unk_summary["drift_status"], "REVIEW_REQUIRED")
+            self.assertIn("unknown_schema_metadata", unk_summary["trigger_reasons"])

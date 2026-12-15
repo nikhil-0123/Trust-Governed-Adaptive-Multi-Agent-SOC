@@ -37,6 +37,15 @@ from .manifest import build_detector_revision_manifest, compute_detector_revisio
 from .models import DetectionResult
 
 EXPECTED_SCHEMA_VERSION = "auth_anomaly_features_v1"
+HYBRID_ELIGIBILITY_VALUES = frozenset({"hybrid_approved", "production_approved"})
+SHADOW_ONLY_ELIGIBILITY_VALUES = frozenset(
+    {
+        "shadow_only_synthetic_or_simulated_fixture",
+        "shadow_candidate_genuine_or_lab",
+    }
+)
+ALLOWED_DEPLOYMENT_ELIGIBILITIES = HYBRID_ELIGIBILITY_VALUES | SHADOW_ONLY_ELIGIBILITY_VALUES
+_SYNTHETIC_ORIGIN_TOKENS = frozenset({"simulated_test_fixture", "synthetic", "mock"})
 EXPECTED_MODEL_INPUT_COLUMNS: Tuple[str, ...] = (
     "f1_failed_logins_1m",
     "f2_failed_logins_5m",
@@ -62,6 +71,150 @@ class ModelNotAvailableError(Exception):
     """Raised when the requested XGBoost model cannot be verified or loaded."""
 
     pass
+
+
+def _validate_legacy_schema_and_columns(manifest_data: Mapping[str, Any]) -> None:
+    """Enforce exact legacy 17-column auth schema and reject native 53-column manifests."""
+    raw_feature_schema = manifest_data.get("feature_schema")
+    if raw_feature_schema is not None:
+        if not isinstance(raw_feature_schema, str) or raw_feature_schema.strip() != EXPECTED_SCHEMA_VERSION:
+            raise ModelNotAvailableError(
+                f"Incompatible feature_schema '{raw_feature_schema}'; "
+                f"XGBoostDetector accepts only '{EXPECTED_SCHEMA_VERSION}'"
+            )
+
+    raw_model_type = manifest_data.get("model_type")
+    if raw_model_type is not None:
+        if not isinstance(raw_model_type, str) or raw_model_type.strip().lower() != "xgboost":
+            raise ModelNotAvailableError(
+                f"Unsupported model_type '{raw_model_type}'; XGBoostDetector supports only 'xgboost'"
+            )
+
+    raw_schema_ver = manifest_data.get("schema_version")
+    if not isinstance(raw_schema_ver, str) or raw_schema_ver.strip() != EXPECTED_SCHEMA_VERSION:
+        raise ModelNotAvailableError(
+            f"Incompatible schema_version '{raw_schema_ver}', expected '{EXPECTED_SCHEMA_VERSION}'"
+        )
+
+    raw_cols = manifest_data.get("feature_columns")
+    if not isinstance(raw_cols, list) or not all(isinstance(col, str) for col in raw_cols):
+        raise ModelNotAvailableError("Manifest feature_columns must be a list of column name strings")
+    if len(raw_cols) != len(EXPECTED_MODEL_INPUT_COLUMNS) or tuple(raw_cols) != EXPECTED_MODEL_INPUT_COLUMNS:
+        raise ModelNotAvailableError(
+            "Manifest feature_columns mismatch or wrong column ordering"
+        )
+
+
+def _validate_legacy_eligibility(manifest_data: Mapping[str, Any], ml_mode: str) -> None:
+    """
+    Validate deployment eligibility, synthetic-origin flags, and lifecycle consistency.
+    Preserves legacy shadow compatibility while failing closed in operational hybrid mode.
+    """
+    permitted_present = "permitted_execution_mode" in manifest_data
+    permitted_mode: Optional[str] = None
+    if permitted_present:
+        raw_perm = manifest_data.get("permitted_execution_mode")
+        if not isinstance(raw_perm, str) or not raw_perm.strip():
+            raise ModelNotAvailableError("Invalid permitted_execution_mode in manifest")
+        permitted_mode = raw_perm.strip().lower()
+        if permitted_mode == "disabled":
+            raise ModelNotAvailableError("Manifest permitted_execution_mode is 'disabled'")
+        if ml_mode == "hybrid" and permitted_mode not in ("hybrid", "production"):
+            raise ModelNotAvailableError(
+                f"Manifest permitted_execution_mode '{permitted_mode}' is not authorized for hybrid mode"
+            )
+
+    if "validation_status" in manifest_data:
+        raw_val = manifest_data.get("validation_status")
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            raise ModelNotAvailableError("Invalid validation_status in manifest")
+        if raw_val.strip() != "QUALIFIED":
+            raise ModelNotAvailableError(
+                f"Model validation_status '{raw_val}' is not QUALIFIED for execution"
+            )
+
+    if "lifecycle_state" in manifest_data:
+        raw_state = manifest_data.get("lifecycle_state")
+        if not isinstance(raw_state, str) or not raw_state.strip():
+            raise ModelNotAvailableError("Invalid lifecycle_state in manifest")
+        norm_state = raw_state.strip().upper()
+        if norm_state in ("EXPERIMENTAL", "REVIEW_REQUIRED"):
+            raise ModelNotAvailableError(
+                f"Model lifecycle_state '{norm_state}' blocks runtime execution"
+            )
+        if ml_mode == "hybrid" and norm_state != "APPROVED":
+            raise ModelNotAvailableError(
+                f"Operational hybrid mode requires lifecycle_state='APPROVED', got '{norm_state}'"
+            )
+
+    synth_present = "contains_synthetic_or_simulated" in manifest_data
+    synth_flag: Optional[bool] = None
+    if synth_present:
+        raw_synth = manifest_data.get("contains_synthetic_or_simulated")
+        if not isinstance(raw_synth, bool):
+            raise ModelNotAvailableError(
+                "Manifest contains_synthetic_or_simulated must be a boolean"
+            )
+        synth_flag = raw_synth
+
+    origins_has_synthetic = False
+    if "telemetry_origins" in manifest_data:
+        raw_origins = manifest_data.get("telemetry_origins")
+        if not isinstance(raw_origins, list) or not all(
+            isinstance(item, str) and item.strip() for item in raw_origins
+        ):
+            raise ModelNotAvailableError("Manifest telemetry_origins must be a list of non-empty strings")
+        origins_has_synthetic = any(
+            item.strip().lower() in _SYNTHETIC_ORIGIN_TOKENS for item in raw_origins
+        )
+
+    elig_present = "deployment_eligibility" in manifest_data
+    elig_value: Optional[str] = None
+    if elig_present:
+        raw_elig = manifest_data.get("deployment_eligibility")
+        if not isinstance(raw_elig, str) or not raw_elig.strip():
+            raise ModelNotAvailableError("Manifest deployment_eligibility must be a non-empty string")
+        elig_value = raw_elig.strip()
+        if elig_value not in ALLOWED_DEPLOYMENT_ELIGIBILITIES:
+            raise ModelNotAvailableError(
+                f"Invalid deployment_eligibility '{elig_value}' in manifest"
+            )
+
+    # Reject contradictory provenance/eligibility assertions in all active modes
+    if synth_flag is False and origins_has_synthetic:
+        raise ModelNotAvailableError(
+            "Contradictory manifest: contains_synthetic_or_simulated=False conflicts with telemetry_origins"
+        )
+    if synth_flag is True and elig_value is not None and elig_value != "shadow_only_synthetic_or_simulated_fixture":
+        raise ModelNotAvailableError(
+            f"Contradictory manifest: synthetic/simulated model cannot declare deployment_eligibility='{elig_value}'"
+        )
+    if elig_value == "shadow_only_synthetic_or_simulated_fixture" and synth_flag is False:
+        raise ModelNotAvailableError(
+            "Contradictory manifest: shadow_only_synthetic_or_simulated_fixture conflicts with contains_synthetic_or_simulated=False"
+        )
+    if origins_has_synthetic and elig_value in HYBRID_ELIGIBILITY_VALUES:
+        raise ModelNotAvailableError(
+            "Contradictory manifest: synthetic/simulated telemetry_origins cannot declare operational eligibility"
+        )
+
+    if ml_mode == "hybrid":
+        if not elig_present or elig_value is None:
+            raise ModelNotAvailableError(
+                "Operational hybrid mode requires explicit deployment_eligibility metadata"
+            )
+        if not synth_present or synth_flag is None:
+            raise ModelNotAvailableError(
+                "Operational hybrid mode requires explicit contains_synthetic_or_simulated metadata"
+            )
+        if synth_flag or origins_has_synthetic:
+            raise ModelNotAvailableError(
+                "Synthetic or simulated models are prohibited in operational hybrid mode"
+            )
+        if elig_value in SHADOW_ONLY_ELIGIBILITY_VALUES or elig_value not in HYBRID_ELIGIBILITY_VALUES:
+            raise ModelNotAvailableError(
+                f"Shadow-only deployment_eligibility '{elig_value}' is prohibited in operational hybrid mode"
+            )
 
 
 def _compute_file_sha256(path: Path) -> str:
@@ -271,17 +424,8 @@ class XGBoostDetector:
             if not isinstance(manifest_data, dict):
                 raise ModelNotAvailableError("model_manifest.json must be a JSON object")
 
-            if manifest_data.get("schema_version") != EXPECTED_SCHEMA_VERSION:
-                raise ModelNotAvailableError(
-                    f"Incompatible schema_version '{manifest_data.get('schema_version')}', "
-                    f"expected '{EXPECTED_SCHEMA_VERSION}'"
-                )
-
-            feature_cols = tuple(manifest_data.get("feature_columns") or ())
-            if feature_cols != EXPECTED_MODEL_INPUT_COLUMNS:
-                raise ModelNotAvailableError(
-                    "Manifest feature_columns mismatch or wrong column ordering"
-                )
+            _validate_legacy_schema_and_columns(manifest_data)
+            _validate_legacy_eligibility(manifest_data, self.ml_mode)
 
             # Verify BusinessHoursConfig parity between training manifest and endpoint runtime
             bh_meta = manifest_data.get("business_hours_config")
@@ -324,9 +468,19 @@ class XGBoostDetector:
             thresholds = manifest_data.get("thresholds")
             if not isinstance(thresholds, dict) or "anomaly_threshold" not in thresholds:
                 raise ModelNotAvailableError("Manifest missing thresholds.anomaly_threshold")
-            anom_thr = float(thresholds["anomaly_threshold"])
-            if not (0.0 < anom_thr < 1.0):
+            raw_anom = thresholds["anomaly_threshold"]
+            if isinstance(raw_anom, bool) or not isinstance(raw_anom, (int, float)):
+                raise ModelNotAvailableError(f"Invalid anomaly_threshold in manifest: {raw_anom!r}")
+            anom_thr = float(raw_anom)
+            if not math.isfinite(anom_thr) or not (0.0 < anom_thr < 1.0):
                 raise ModelNotAvailableError(f"Invalid anomaly_threshold in manifest: {anom_thr}")
+            if "high_severity_threshold" in thresholds and thresholds["high_severity_threshold"] is not None:
+                raw_high = thresholds["high_severity_threshold"]
+                if isinstance(raw_high, bool) or not isinstance(raw_high, (int, float)):
+                    raise ModelNotAvailableError(f"Invalid high_severity_threshold in manifest: {raw_high!r}")
+                high_thr_chk = float(raw_high)
+                if not math.isfinite(high_thr_chk) or not (anom_thr <= high_thr_chk <= 1.0):
+                    raise ModelNotAvailableError(f"Invalid high_severity_threshold in manifest: {high_thr_chk}")
 
             try:
                 import xgboost as xgb
@@ -456,6 +610,7 @@ class XGBoostDetector:
             "windows_event_id": 4624 if canon.event_type == "AUTHENTICATION_SUCCESS" else 4625,
             "can_predict": True,
             "predicted_anomaly": prob >= anom_thr,
+            "predicted_high_severity": prob >= high_thr,
             "probability": round(prob, 6),
             "raw_probability": round(raw_prob, 6),
             "anomaly_threshold": anom_thr,
@@ -478,7 +633,7 @@ class XGBoostDetector:
 
         prob = float(scored["probability"])
         high_thr = float(scored["high_severity_threshold"])
-        severity = "high" if prob >= high_thr else "medium"
+        severity = "high" if bool(scored.get("predicted_high_severity", prob >= high_thr)) else "medium"
         norm_evidence = normalized_event.get("evidence") or {}
         schema_version = norm_evidence.get("schema_version") or "1.0"
 

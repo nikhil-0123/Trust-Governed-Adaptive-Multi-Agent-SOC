@@ -1644,7 +1644,10 @@ def get_ml_drift_summary(
     token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    return compute_soc_drift_summary(db, os_name=os_name)
+    try:
+        return compute_soc_drift_summary(db, os_name=os_name)
+    except ValueError as ve:
+        raise HTTPException(status_code=422, detail=str(ve))
 
 
 @app.post("/api/v1/ml/feedback", status_code=status.HTTP_201_CREATED)

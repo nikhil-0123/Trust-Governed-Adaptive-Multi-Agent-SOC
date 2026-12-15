@@ -33,6 +33,9 @@ def _sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+_OMIT = object()
+
+
 def _create_verified_test_bundle(
     target_dir: Path,
     *,
@@ -41,6 +44,14 @@ def _create_verified_test_bundle(
     feature_columns=None,
     schema_version: str = EXPECTED_SCHEMA_VERSION,
     business_hours: BusinessHoursConfig = BusinessHoursConfig("Asia/Kolkata", (0, 1, 2, 3, 4), 8, 18),
+    contains_synthetic_or_simulated: Any = False,
+    deployment_eligibility: Any = "hybrid_approved",
+    telemetry_origins: Any = _OMIT,
+    feature_schema: Any = _OMIT,
+    model_type: Any = _OMIT,
+    validation_status: Any = _OMIT,
+    lifecycle_state: Any = _OMIT,
+    permitted_execution_mode: Any = _OMIT,
 ):
     """Build a valid tiny deterministic XGBoost Booster + signed manifest for runtime tests."""
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +116,22 @@ def _create_verified_test_bundle(
         "calibration": {"method": "none", "coef": None, "intercept": None},
         "detector_config": detector_cfg,
     }
+    if contains_synthetic_or_simulated is not _OMIT:
+        manifest["contains_synthetic_or_simulated"] = contains_synthetic_or_simulated
+    if deployment_eligibility is not _OMIT:
+        manifest["deployment_eligibility"] = deployment_eligibility
+    if telemetry_origins is not _OMIT:
+        manifest["telemetry_origins"] = telemetry_origins
+    if feature_schema is not _OMIT:
+        manifest["feature_schema"] = feature_schema
+    if model_type is not _OMIT:
+        manifest["model_type"] = model_type
+    if validation_status is not _OMIT:
+        manifest["validation_status"] = validation_status
+    if lifecycle_state is not _OMIT:
+        manifest["lifecycle_state"] = lifecycle_state
+    if permitted_execution_mode is not _OMIT:
+        manifest["permitted_execution_mode"] = permitted_execution_mode
     manifest_path = target_dir / "model_manifest.json"
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return model_path, manifest_path, manifest
@@ -297,3 +324,177 @@ class TestShadowAndHybridModes:
         assert built_event.detection_type == "windows_auth_anomaly"
         assert built_event.evidence["detector_revision"] == manifest["detector_revision"]
         assert built_event.evidence["model_artifact_source"] == "verified_local_manifest"
+
+
+class TestW1CSchemaAndEligibilityHardening:
+    def test_rejects_native_53_feature_schema_and_non_xgb_model_type(self, tmp_path):
+        logger = logging.getLogger("test_w1c_native_reject")
+
+        # 1. Explicit native feature_schema even when schema_version is spoofed
+        m_nat, man_nat, _ = _create_verified_test_bundle(
+            tmp_path / "native_spoof",
+            feature_schema="windows_native_features_v1",
+        )
+        det_nat = XGBoostDetector(logger, model_path=str(m_nat), manifest_path=str(man_nat), ml_mode="shadow")
+        assert det_nat.status == "model_unavailable"
+        assert "windows_native_features_v1" in (det_nat.unavailable_reason or "")
+
+        # 2. 53-col native feature list without feature_schema
+        from detection.native_features import WINDOWS_NATIVE_MODEL_INPUT_COLUMNS
+
+        m_53, man_53, _ = _create_verified_test_bundle(
+            tmp_path / "native_53",
+            feature_columns=list(WINDOWS_NATIVE_MODEL_INPUT_COLUMNS),
+        )
+        det_53 = XGBoostDetector(logger, model_path=str(m_53), manifest_path=str(man_53), ml_mode="shadow")
+        assert det_53.status == "model_unavailable"
+        assert "feature_columns" in (det_53.unavailable_reason or "")
+
+        # 3. Same count (17) but substituted feature name -> fails exact column validation
+        renamed_cols = list(EXPECTED_MODEL_INPUT_COLUMNS)
+        renamed_cols[-1] = "renamed_logon_type"
+        m_ren, man_ren, _ = _create_verified_test_bundle(tmp_path / "renamed_17", feature_columns=renamed_cols)
+        det_ren = XGBoostDetector(logger, model_path=str(m_ren), manifest_path=str(man_ren), ml_mode="hybrid")
+        assert det_ren.status == "model_unavailable"
+        assert "feature_columns" in (det_ren.unavailable_reason or "")
+
+        # 4. Non-xgboost model_type (e.g. isolation_forest) rejected
+        m_if, man_if, _ = _create_verified_test_bundle(tmp_path / "if_type", model_type="isolation_forest")
+        det_if = XGBoostDetector(logger, model_path=str(m_if), manifest_path=str(man_if), ml_mode="shadow")
+        assert det_if.status == "model_unavailable"
+        assert "isolation_forest" in (det_if.unavailable_reason or "")
+
+    def test_rejects_synthetic_shadow_only_missing_and_contradictory_eligibility_in_hybrid(self, tmp_path):
+        logger = logging.getLogger("test_w1c_eligibility")
+
+        bad_hybrid_cases = [
+            (
+                "synthetic_fixture",
+                dict(
+                    contains_synthetic_or_simulated=True,
+                    deployment_eligibility="shadow_only_synthetic_or_simulated_fixture",
+                ),
+                "synthetic or simulated",
+            ),
+            (
+                "shadow_candidate_lab",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility="shadow_candidate_genuine_or_lab",
+                ),
+                "prohibited",
+            ),
+            (
+                "missing_eligibility",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility=_OMIT,
+                ),
+                "deployment_eligibility",
+            ),
+            (
+                "missing_synthetic_flag",
+                dict(
+                    contains_synthetic_or_simulated=_OMIT,
+                    deployment_eligibility="hybrid_approved",
+                ),
+                "contains_synthetic_or_simulated",
+            ),
+            (
+                "invalid_eligibility",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility="unrecognized_mode",
+                ),
+                "Invalid deployment_eligibility",
+            ),
+            (
+                "contradictory_origins",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility="hybrid_approved",
+                    telemetry_origins=["simulated_test_fixture"],
+                ),
+                "Contradictory",
+            ),
+            (
+                "contradictory_synth_vs_elig",
+                dict(
+                    contains_synthetic_or_simulated=True,
+                    deployment_eligibility="hybrid_approved",
+                ),
+                "Contradictory",
+            ),
+            (
+                "not_qualified_status",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility="hybrid_approved",
+                    validation_status="NOT_QUALIFIED",
+                ),
+                "NOT_QUALIFIED",
+            ),
+            (
+                "shadow_lifecycle",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility="hybrid_approved",
+                    lifecycle_state="SHADOW",
+                ),
+                "APPROVED",
+            ),
+            (
+                "shadow_permitted_mode",
+                dict(
+                    contains_synthetic_or_simulated=False,
+                    deployment_eligibility="hybrid_approved",
+                    permitted_execution_mode="shadow",
+                ),
+                "not authorized for hybrid",
+            ),
+        ]
+
+        for name, overrides, expected_substr in bad_hybrid_cases:
+            m_p, man_p, _ = _create_verified_test_bundle(tmp_path / name, **overrides)
+            engine = DetectionEngine(
+                logger,
+                detector_version="1.1.0",
+                ml_mode="hybrid",
+                ml_model_path=str(m_p),
+                ml_manifest_path=str(man_p),
+            )
+            assert engine.ml_health_status()["status"] == "model_unavailable", name
+            assert expected_substr.lower() in (engine.ml_health_status()["unavailable_reason"] or "").lower(), name
+
+            # Rule-based detection continues functioning safely when ML rejects unsafe manifest
+            base = datetime(2026, 11, 1, 20, 0, 0, tzinfo=timezone.utc)
+            final_res = []
+            for i in range(5):
+                ev = _auth_contract_event(f"{name}_bf_{i}", i + 1, base + timedelta(seconds=i), 4625)
+                final_res = engine.process_event(ev)
+            assert any(r.detection_type == "windows_bruteforce_rule" for r in final_res), name
+            assert all(r.detection_type != "windows_auth_anomaly" for r in final_res), name
+
+    def test_legacy_compatibility_in_shadow_without_permitting_hybrid_activation(self, tmp_path):
+        logger = logging.getLogger("test_w1c_legacy_compat")
+
+        # Legacy pre-eligibility 17-col manifest AND shadow_candidate_genuine_or_lab both work in shadow only
+        for name, overrides in (
+            ("pre_elig_legacy", dict(contains_synthetic_or_simulated=_OMIT, deployment_eligibility=_OMIT)),
+            ("shadow_candidate", dict(contains_synthetic_or_simulated=False, deployment_eligibility="shadow_candidate_genuine_or_lab")),
+        ):
+            m_p, man_p, _ = _create_verified_test_bundle(tmp_path / name, **overrides)
+            shadow_det = XGBoostDetector(logger, model_path=str(m_p), manifest_path=str(man_p), ml_mode="shadow")
+            assert shadow_det.status == "ready", name
+
+            hybrid_det = XGBoostDetector(logger, model_path=str(m_p), manifest_path=str(man_p), ml_mode="hybrid")
+            assert hybrid_det.status == "model_unavailable", name
+
+        # Contradictory metadata stays rejected even in shadow mode
+        m_bad, man_bad, _ = _create_verified_test_bundle(
+            tmp_path / "shadow_contradict",
+            contains_synthetic_or_simulated=False,
+            deployment_eligibility="shadow_only_synthetic_or_simulated_fixture",
+        )
+        bad_shadow = XGBoostDetector(logger, model_path=str(m_bad), manifest_path=str(man_bad), ml_mode="shadow")
+        assert bad_shadow.status == "model_unavailable"
