@@ -469,7 +469,9 @@ class TestPhase22MultichannelResilience(unittest.TestCase):
 
     # 15. Scoped IPv6 backend entity isolation
     def test_15_scoped_ipv6_backend_entity_isolation(self):
-        backend_dir = os.path.abspath("SOC/backend")
+        backend_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "SOC", "backend")
+        )
         if backend_dir not in sys.path:
             sys.path.insert(0, backend_dir)
         import sqlite3
@@ -541,28 +543,63 @@ class TestPhase22MultichannelResilience(unittest.TestCase):
 
     # 16. Heartbeat delivery to backend and GET_HEALTH verification
     def test_16_heartbeat_delivery_backend_compatibility(self):
-        backend_dir = os.path.abspath("SOC/backend")
+        backend_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "SOC", "backend")
+        )
         if backend_dir not in sys.path:
             sys.path.insert(0, backend_dir)
-        import sqlite3
         import app.database as backend_db
         from app.main import app
         from starlette.testclient import TestClient
 
+        test_shared_token = "test-hb-shared-credential-01"
+        test_agent_token = "test-hb-agent-credential-01"
+        test_agent_tokens_map = json.dumps({"AGT-WIN-01": test_agent_token})
+
         test_db_fd, test_db_path = tempfile.mkstemp(suffix=".db")
         os.close(test_db_fd)
         orig_db_path = getattr(backend_db, "DB_PATH", None)
-        backend_db.DB_PATH = test_db_path
-        backend_db.init_db()
+        orig_soc_api_token = config.soc_api_token
+        orig_soc_agent_token = getattr(config, "soc_agent_api_token", "")
+        orig_exec_mode = config.execution_mode
+
+        env_keys = (
+            "EXECUTION_MODE",
+            "TGAM_EXECUTION_MODE",
+            "ENVIRONMENT",
+            "SOC_API_TOKEN",
+            "SOC_ADMIN_API_TOKEN",
+            "SOC_AGENT_API_TOKENS",
+            "SOC_ENDPOINT_API_TOKEN",
+            "SOC_AGENT_API_TOKEN",
+        )
+        saved_env = {k: os.environ.get(k) for k in env_keys}
+        pipeline = None
 
         try:
+            os.environ["EXECUTION_MODE"] = "TEST"
+            os.environ.pop("TGAM_EXECUTION_MODE", None)
+            os.environ["ENVIRONMENT"] = "development"
+            os.environ["SOC_API_TOKEN"] = test_shared_token
+            os.environ["SOC_AGENT_API_TOKENS"] = test_agent_tokens_map
+            os.environ.pop("SOC_ADMIN_API_TOKEN", None)
+            os.environ.pop("SOC_ENDPOINT_API_TOKEN", None)
+            os.environ.pop("SOC_AGENT_API_TOKEN", None)
+
+            config.execution_mode = "TEST"
+            config.soc_api_token = test_shared_token
+            config.soc_agent_api_token = test_agent_token
+
+            backend_db.DB_PATH = test_db_path
+            backend_db.init_db()
+
             client = TestClient(app)
 
             pipeline = WindowsDetectionPipeline(self.logger)
             pipeline.initialize()
             health_summaries = pipeline.get_channel_health_summaries()
 
-            # Send heartbeat with channel metrics to Central SOC
+            # Send heartbeat with channel metrics to Central SOC using scoped test credential
             hb_payload = {
                 "agent_id": "AGT-WIN-01",
                 "hostname": "WORKSTATION-01",
@@ -575,7 +612,7 @@ class TestPhase22MultichannelResilience(unittest.TestCase):
             resp = client.post(
                 "/api/v1/endpoints/heartbeat",
                 json=hb_payload,
-                headers={"Authorization": "Bearer dev-token-123"}
+                headers={"Authorization": f"Bearer {test_agent_token}"},
             )
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
@@ -593,11 +630,23 @@ class TestPhase22MultichannelResilience(unittest.TestCase):
                 self.assertIn("channels", result_arg)
                 # Ensure no credentials leaked
                 result_str = json.dumps(result_arg)
-                self.assertNotIn("dev-token", result_str)
+                self.assertNotIn(test_shared_token, result_str)
+                self.assertNotIn(test_agent_token, result_str)
                 self.assertNotIn("password", result_str.lower())
-
-            pipeline.shutdown()
         finally:
+            if pipeline is not None:
+                try:
+                    pipeline.shutdown()
+                except Exception:
+                    pass
+            config.soc_api_token = orig_soc_api_token
+            config.soc_agent_api_token = orig_soc_agent_token
+            config.execution_mode = orig_exec_mode
+            for k, orig_val in saved_env.items():
+                if orig_val is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig_val
             if orig_db_path:
                 backend_db.DB_PATH = orig_db_path
             try:
@@ -615,7 +664,9 @@ class TestPhase22MultichannelResilience(unittest.TestCase):
             self.assertEqual(engine_stale.detector_version, "1.0.0")
 
         # Numerical risk assessment
-        backend_dir = os.path.abspath("SOC/backend")
+        backend_dir = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), "..", "..", "SOC", "backend")
+        )
         if backend_dir not in sys.path:
             sys.path.insert(0, backend_dir)
         import sqlite3
