@@ -17,7 +17,7 @@ import os
 from pathlib import Path
 import platform
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import sklearn
@@ -30,6 +30,7 @@ from ml.auth_anomaly.models import (
     select_threshold_on_validation,
 )
 
+from .export_adapter import resolve_export_dataset_provenance
 from .features import get_schema_spec
 from .metrics_util import get_process_memory_mb, measure_inference_profile
 from .qualification import (
@@ -155,6 +156,9 @@ def train_native_xgboost(
     dataset_sha256: Optional[str] = None,
     dataset_manifest_sha256: Optional[str] = None,
     code_revision: str = "working_tree",
+    dataset_sha256_scope: Optional[str] = None,
+    dataset_fingerprint_algorithm: Optional[str] = None,
+    export_metadata: Optional[Mapping[str, Any]] = None,
 ) -> NativeXGBoostTrainResult:
     """
     Train & evaluate a separate native Windows or Ubuntu XGBoost model with deterministic
@@ -164,12 +168,22 @@ def train_native_xgboost(
     schema_version, feature_cols = get_schema_spec(os_name)
     model_id = config.model_id or f"{os_name}_xgboost_v1"
 
+    prov = resolve_export_dataset_provenance(
+        dataset_sha256=dataset_sha256,
+        dataset_sha256_scope=dataset_sha256_scope,
+        dataset_fingerprint_algorithm=dataset_fingerprint_algorithm,
+        export_metadata=export_metadata,
+    )
+    resolved_sha = prov["dataset_sha256"]
+    resolved_scope = prov["dataset_sha256_scope"]
+    resolved_algo = prov["dataset_fingerprint_algorithm"]
+
     qual = qualify_native_dataset(
         records,
         os_name=os_name,
         task_type="supervised",
         policy=qualification_policy,
-        data_sha256=dataset_sha256,
+        data_sha256=resolved_sha,
     )
 
     out_dir = Path(output_dir)
@@ -183,7 +197,7 @@ def train_native_xgboost(
     )
 
     if qual.status != QualificationStatus.QUALIFIED.value:
-        report_manifest = {
+        report_manifest: Dict[str, Any] = {
             "manifest_version": "1.0",
             "os": os_name,
             "detection_domain": f"{os_name}_native_multi_source",
@@ -192,6 +206,8 @@ def train_native_xgboost(
             "model_version": config.model_version,
             "feature_schema": schema_version,
             "feature_columns": list(feature_cols),
+            "dataset_sha256": resolved_sha,
+            "dataset_manifest_sha256": dataset_manifest_sha256,
             "validation_status": QualificationStatus.NOT_QUALIFIED.value,
             "permitted_execution_mode": "disabled",
             "telemetry_origins": telemetry_origins,
@@ -201,6 +217,14 @@ def train_native_xgboost(
             "qualification_report": qual.to_dict(),
             "created_at_utc": now_utc,
         }
+        if resolved_scope:
+            report_manifest["dataset_sha256_scope"] = resolved_scope
+        if resolved_algo:
+            report_manifest["dataset_fingerprint_algorithm"] = resolved_algo
+        if prov["active_file_sha256"]:
+            report_manifest["active_file_sha256"] = prov["active_file_sha256"]
+        if prov["dataset_shard_count"] is not None:
+            report_manifest["dataset_shard_count"] = prov["dataset_shard_count"]
         man_path = out_dir / "model_manifest.json"
         _atomic_write_json(man_path, report_manifest)
         return NativeXGBoostTrainResult(
@@ -355,7 +379,7 @@ def train_native_xgboost(
         "model_version": config.model_version,
         "feature_schema": schema_version,
         "feature_columns": list(feature_cols),
-        "dataset_sha256": dataset_sha256,
+        "dataset_sha256": resolved_sha,
         "dataset_manifest_sha256": dataset_manifest_sha256,
         "code_revision": code_revision,
         "dependency_versions": {
@@ -385,6 +409,14 @@ def train_native_xgboost(
         "artifact_size_bytes": artifact_size_bytes,
         "created_at_utc": now_utc,
     }
+    if resolved_scope:
+        manifest["dataset_sha256_scope"] = resolved_scope
+    if resolved_algo:
+        manifest["dataset_fingerprint_algorithm"] = resolved_algo
+    if prov["active_file_sha256"]:
+        manifest["active_file_sha256"] = prov["active_file_sha256"]
+    if prov["dataset_shard_count"] is not None:
+        manifest["dataset_shard_count"] = prov["dataset_shard_count"]
     man_path = out_dir / "model_manifest.json"
     _atomic_write_json(man_path, manifest)
 
@@ -394,4 +426,57 @@ def train_native_xgboost(
         model_path=model_path,
         manifest_path=man_path,
         manifest=manifest,
+    )
+
+
+def train_native_xgboost_from_export(
+    events_jsonl_path: Path,
+    *,
+    output_dir: Path,
+    config: NativeXGBoostConfig,
+    sessions_json_path: Optional[Path] = None,
+    source_format: str = "auto",
+    qualification_policy: Optional[QualificationPolicy] = None,
+    code_revision: Optional[str] = None,
+) -> NativeXGBoostTrainResult:
+    """
+    End-to-end export-adapter training entry point for native XGBoost:
+    reads rotated/active endpoint exports, enforces capture completeness gates, and
+    propagates full multi-shard dataset provenance through qualification into manifests.
+    """
+    from .capture_workflow import prepare_export_for_native_training
+
+    os_name = config.os_name.strip().lower()
+    prep = prepare_export_for_native_training(
+        os_name=os_name,
+        events_jsonl_path=events_jsonl_path,
+        sessions_json_path=sessions_json_path,
+        source_format=source_format,
+        qualification_policy=qualification_policy,
+        code_revision=code_revision,
+        task_type="supervised",
+        model_id=config.model_id or f"{os_name}_xgboost_v1",
+        model_type="xgboost",
+        model_version=config.model_version,
+        output_dir=output_dir,
+    )
+    if prep["fail_manifest"] is not None:
+        fail_m = dict(prep["fail_manifest"])
+        man_path = Path(fail_m.pop("_written_manifest_path"))
+        return NativeXGBoostTrainResult(
+            status=QualificationStatus.NOT_QUALIFIED.value,
+            qualification_report=prep["fail_qual"],
+            model_path=None,
+            manifest_path=man_path,
+            manifest=fail_m,
+        )
+
+    return train_native_xgboost(
+        prep["records"],
+        output_dir=output_dir,
+        config=config,
+        qualification_policy=qualification_policy,
+        dataset_manifest_sha256=prep["sessions_sha"],
+        code_revision=prep["code_revision"],
+        export_metadata=prep["export_meta"],
     )

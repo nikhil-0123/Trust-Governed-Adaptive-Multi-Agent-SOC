@@ -33,6 +33,7 @@ from .qualification import (
     LabelCategory,
     NativeScenarioLabel,
     QualificationPolicy,
+    QualificationStatus,
     build_native_dataset,
     qualify_native_dataset,
 )
@@ -615,6 +616,87 @@ def run_physical_capture_workflow(
         _atomic_write_json(output_manifest_path, manifest)
 
     return manifest
+
+
+def prepare_export_for_native_training(
+    *,
+    os_name: str,
+    events_jsonl_path: Path,
+    sessions_json_path: Optional[Path] = None,
+    source_format: str = "auto",
+    qualification_policy: Optional[QualificationPolicy] = None,
+    code_revision: Optional[str] = None,
+    task_type: str = "baseline_unsupervised",
+    model_id: str,
+    model_type: str,
+    model_version: str,
+    output_dir: Path,
+) -> Dict[str, Any]:
+    """Load, verify completeness, qualify, and build records + provenance for native trainers."""
+    from .export_adapter import resolve_export_dataset_provenance
+
+    norm_os = os_name.strip().lower()
+    acceptance = run_physical_capture_workflow(
+        os_name=norm_os,
+        events_jsonl_path=events_jsonl_path,
+        sessions_json_path=sessions_json_path,
+        qualification_policy=qualification_policy,
+        source_format=source_format,
+        code_revision=code_revision,
+    )
+    export_meta = acceptance["input_provenance"]
+    events, _ = load_endpoint_exports_readonly(events_jsonl_path, expected_os=norm_os, source_format=source_format)
+    sessions: List[PhysicalSessionSpec] = []
+    sessions_sha = export_meta.get("sessions_json_sha256")
+    if sessions_json_path is not None:
+        sessions, sessions_sha = load_physical_sessions(sessions_json_path, expected_os=norm_os)
+    records = build_native_dataset(norm_os, events, scenarios=_sessions_to_scenarios(sessions))
+    prov = resolve_export_dataset_provenance(export_metadata=export_meta)
+    comp_status = str(acceptance["capture_completeness"]["interval_completeness_status"])
+
+    fail_manifest: Optional[Dict[str, Any]] = None
+    fail_qual: Optional[Any] = None
+    if comp_status != "COMPLETE":
+        q_key = "qualification_baseline" if task_type == "baseline_unsupervised" else "qualification_supervised"
+        qual_dict = acceptance[q_key]
+        fail_qual = qualify_native_dataset(
+            records, os_name=norm_os, task_type=task_type, policy=qualification_policy, data_sha256=prov["dataset_sha256"]
+        )
+        man_out = Path(output_dir)
+        man_out.mkdir(parents=True, exist_ok=True)
+        fail_manifest = {
+            "manifest_version": "1.0",
+            "os": norm_os,
+            "detection_domain": f"{norm_os}_native_multi_source",
+            "model_id": model_id,
+            "model_type": model_type,
+            "model_version": model_version,
+            "feature_schema": fail_qual.feature_schema_version,
+            "feature_columns": list(get_schema_spec(norm_os)[1]),
+            "dataset_sha256": prov["dataset_sha256"],
+            "dataset_manifest_sha256": sessions_sha,
+            "dataset_sha256_scope": prov["dataset_sha256_scope"],
+            "dataset_fingerprint_algorithm": prov["dataset_fingerprint_algorithm"],
+            "active_file_sha256": prov["active_file_sha256"],
+            "dataset_shard_count": prov["dataset_shard_count"],
+            "validation_status": QualificationStatus.NOT_QUALIFIED.value,
+            "permitted_execution_mode": "disabled",
+            "deficiencies": list(qual_dict.get("deficiencies") or []),
+            "qualification_report": qual_dict,
+            "created_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        fail_man_path = man_out / "model_manifest.json"
+        _atomic_write_json(fail_man_path, fail_manifest)
+        fail_manifest["_written_manifest_path"] = str(fail_man_path)
+
+    return {
+        "records": records,
+        "export_meta": export_meta,
+        "sessions_sha": sessions_sha,
+        "code_revision": str(acceptance["source_provenance"]["effective_source_revision"]),
+        "fail_manifest": fail_manifest,
+        "fail_qual": fail_qual,
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

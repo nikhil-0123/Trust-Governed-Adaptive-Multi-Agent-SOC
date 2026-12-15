@@ -13,11 +13,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import joblib
 import numpy as np
@@ -27,6 +28,7 @@ from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from .export_adapter import load_endpoint_exports_readonly, resolve_export_dataset_provenance
 from .features import get_schema_spec
 from .metrics_util import get_process_memory_mb, measure_inference_profile
 from .qualification import (
@@ -42,6 +44,10 @@ from .qualification import (
 )
 
 
+ALLOWED_THRESHOLD_COMPARISONS = (">=", ">")
+DEFAULT_EXCESS_TOLERANCE = 0.01
+
+
 @dataclass(frozen=True)
 class IsolationForestConfig:
     os_name: str  # "windows" | "ubuntu"
@@ -52,6 +58,8 @@ class IsolationForestConfig:
     max_samples: Any = "auto"
     contamination: float = 0.02
     threshold_quantile: float = 0.98
+    threshold_excess_tolerance: float = DEFAULT_EXCESS_TOLERANCE
+    max_val_alert_rate: Optional[float] = None
     allow_unqualified_experimental: bool = False
 
     def __post_init__(self):
@@ -62,6 +70,20 @@ class IsolationForestConfig:
             raise ValueError(f"contamination must be in (0, 0.5], got {self.contamination}")
         if not (0.5 < self.threshold_quantile < 1.0):
             raise ValueError(f"threshold_quantile must be in (0.5, 1.0), got {self.threshold_quantile}")
+        if not math.isfinite(self.threshold_excess_tolerance) or not (0.0 <= self.threshold_excess_tolerance <= 0.25):
+            raise ValueError(
+                f"threshold_excess_tolerance must be finite in [0.0, 0.25], got {self.threshold_excess_tolerance}"
+            )
+        target_rate = 1.0 - float(self.threshold_quantile)
+        if self.max_val_alert_rate is not None:
+            if not math.isfinite(self.max_val_alert_rate) or not (0.0 < self.max_val_alert_rate <= 0.5):
+                raise ValueError(
+                    f"max_val_alert_rate must be finite in (0.0, 0.5], got {self.max_val_alert_rate}"
+                )
+            if self.max_val_alert_rate + 1e-12 < target_rate:
+                raise ValueError(
+                    f"max_val_alert_rate ({self.max_val_alert_rate}) cannot be below target alert rate ({target_rate})"
+                )
 
 
 @dataclass(frozen=True)
@@ -93,7 +115,108 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
-def _score_distribution(scores: np.ndarray, threshold: float, duration_hours: float) -> Dict[str, Any]:
+def _apply_threshold_comparison(scores: np.ndarray, threshold: float, comparison: str = ">=") -> np.ndarray:
+    if comparison not in ALLOWED_THRESHOLD_COMPARISONS:
+        raise ValueError(f"Unsupported threshold comparison operator {comparison!r}")
+    if not math.isfinite(float(threshold)):
+        raise ValueError(f"Threshold must be finite, got {threshold!r}")
+    thr = float(threshold)
+    return (scores > thr) if comparison == ">" else (scores >= thr)
+
+
+def _calibrate_validation_threshold(
+    val_scores: np.ndarray,
+    *,
+    quantile: float,
+    excess_tolerance: float,
+    max_val_alert_rate: Optional[float] = None,
+) -> Tuple[float, Dict[str, Any]]:
+    """
+    Calibrate anomaly threshold strictly on validation scores with tie-saturation protection.
+    Never uses test data and never approves '>' merely because switching reduces alerts to zero.
+    """
+    scores = np.asarray(val_scores, dtype=np.float64)
+    if len(scores) == 0:
+        raise ValueError("Cannot calibrate threshold on empty validation scores")
+    if not np.all(np.isfinite(scores)):
+        raise ValueError("Validation scores contain non-finite values")
+
+    n_val = int(len(scores))
+    unique_count = int(len(np.unique(scores)))
+    raw_q = float(np.quantile(scores, float(quantile)))
+
+    # Eliminate IEEE-754 linear interpolation drift across tied validation scores.
+    sorted_scores = np.sort(scores)
+    near_matches = sorted_scores[np.isclose(sorted_scores, raw_q, rtol=0.0, atol=1e-12)]
+    if len(near_matches) > 0 and float(np.max(near_matches) - np.min(near_matches)) <= 1e-15:
+        threshold = float(near_matches[0])
+    else:
+        threshold = raw_q
+
+    if not math.isfinite(threshold):
+        raise ValueError(f"Non-finite calibrated threshold: {threshold!r}")
+
+    eq_count = int(np.sum(scores == threshold))
+    tie_count = eq_count if eq_count >= 2 else 0
+    tie_rate = float(tie_count / n_val)
+    ge_count = int(np.sum(scores >= threshold))
+    gt_count = int(np.sum(scores > threshold))
+    ge_rate = float(ge_count / n_val)
+    gt_rate = float(gt_count / n_val)
+
+    target_alert_rate = round(1.0 - float(quantile), 12)
+    allowed_alert_rate = (
+        float(max_val_alert_rate)
+        if max_val_alert_rate is not None
+        else round(min(0.5, target_alert_rate + float(excess_tolerance)), 12)
+    )
+
+    if ge_rate <= allowed_alert_rate + 1e-12:
+        comparison = ">="
+        observed_alert_count = ge_count
+        observed_alert_rate = ge_rate
+        calibration_status = "CALIBRATED"
+        calibration_qualified = True
+    elif gt_count > 0 and gt_rate <= allowed_alert_rate + 1e-12:
+        comparison = ">"
+        observed_alert_count = gt_count
+        observed_alert_rate = gt_rate
+        calibration_status = "CALIBRATED_STRICT_GT"
+        calibration_qualified = True
+    else:
+        comparison = ">="
+        observed_alert_count = ge_count
+        observed_alert_rate = ge_rate
+        calibration_status = "TIE_SATURATED_REVIEW_REQUIRED"
+        calibration_qualified = False
+
+    diagnostics = {
+        "val_sample_count": n_val,
+        "val_unique_score_count": unique_count,
+        "val_unique_score_ratio": round(unique_count / n_val, 6),
+        "val_tie_count_at_threshold": tie_count,
+        "val_tie_rate_at_threshold": round(tie_rate, 6),
+        "val_equal_to_threshold_count": eq_count,
+        "val_strictly_above_count": gt_count,
+        "val_ge_count": ge_count,
+        "target_benign_alert_rate": target_alert_rate,
+        "excess_tolerance": float(excess_tolerance),
+        "max_acceptable_val_alert_rate": allowed_alert_rate,
+        "val_observed_alert_count": observed_alert_count,
+        "val_observed_alert_rate": round(observed_alert_rate, 6),
+        "threshold_comparison": comparison,
+        "threshold_calibration_status": calibration_status,
+        "calibration_qualified": calibration_qualified,
+    }
+    return threshold, diagnostics
+
+
+def _score_distribution(
+    scores: np.ndarray,
+    threshold: float,
+    duration_hours: float,
+    comparison: str = ">=",
+) -> Dict[str, Any]:
     if len(scores) == 0:
         return {
             "count": 0,
@@ -107,7 +230,7 @@ def _score_distribution(scores: np.ndarray, threshold: float, duration_hours: fl
             "alert_rate": 0.0,
             "alerts_per_hour": 0.0,
         }
-    alerts = int(np.sum(scores >= threshold))
+    alerts = int(np.sum(_apply_threshold_comparison(scores, threshold, comparison)))
     hrs = max(duration_hours, 1.0 / 60.0)
     return {
         "count": int(len(scores)),
@@ -138,6 +261,9 @@ def train_native_isolation_forest(
     dataset_sha256: Optional[str] = None,
     dataset_manifest_sha256: Optional[str] = None,
     code_revision: str = "working_tree",
+    dataset_sha256_scope: Optional[str] = None,
+    dataset_fingerprint_algorithm: Optional[str] = None,
+    export_metadata: Optional[Mapping[str, Any]] = None,
 ) -> IsolationForestTrainResult:
     """
     Train & evaluate a separate native IsolationForest baseline model for Windows or Ubuntu.
@@ -148,12 +274,22 @@ def train_native_isolation_forest(
     schema_version, feature_cols = get_schema_spec(os_name)
     model_id = config.model_id or f"{os_name}_isolation_forest_v1"
 
+    prov = resolve_export_dataset_provenance(
+        dataset_sha256=dataset_sha256,
+        dataset_sha256_scope=dataset_sha256_scope,
+        dataset_fingerprint_algorithm=dataset_fingerprint_algorithm,
+        export_metadata=export_metadata,
+    )
+    resolved_sha = prov["dataset_sha256"]
+    resolved_scope = prov["dataset_sha256_scope"]
+    resolved_algo = prov["dataset_fingerprint_algorithm"]
+
     qual = qualify_native_dataset(
         records,
         os_name=os_name,
         task_type="baseline_unsupervised",
         policy=qualification_policy,
-        data_sha256=dataset_sha256,
+        data_sha256=resolved_sha,
     )
 
     out_dir = Path(output_dir)
@@ -167,7 +303,7 @@ def train_native_isolation_forest(
     )
 
     if qual.status != QualificationStatus.QUALIFIED.value:
-        report_manifest = {
+        report_manifest: Dict[str, Any] = {
             "manifest_version": "1.0",
             "os": os_name,
             "detection_domain": f"{os_name}_native_multi_source",
@@ -176,6 +312,8 @@ def train_native_isolation_forest(
             "model_version": config.model_version,
             "feature_schema": schema_version,
             "feature_columns": list(feature_cols),
+            "dataset_sha256": resolved_sha,
+            "dataset_manifest_sha256": dataset_manifest_sha256,
             "validation_status": QualificationStatus.NOT_QUALIFIED.value,
             "permitted_execution_mode": "disabled",
             "telemetry_origins": telemetry_origins,
@@ -185,6 +323,14 @@ def train_native_isolation_forest(
             "qualification_report": qual.to_dict(),
             "created_at_utc": now_utc,
         }
+        if resolved_scope:
+            report_manifest["dataset_sha256_scope"] = resolved_scope
+        if resolved_algo:
+            report_manifest["dataset_fingerprint_algorithm"] = resolved_algo
+        if prov["active_file_sha256"]:
+            report_manifest["active_file_sha256"] = prov["active_file_sha256"]
+        if prov["dataset_shard_count"] is not None:
+            report_manifest["dataset_shard_count"] = prov["dataset_shard_count"]
         man_path = out_dir / "model_manifest.json"
         _atomic_write_json(man_path, report_manifest)
         return IsolationForestTrainResult(
@@ -250,7 +396,16 @@ def train_native_isolation_forest(
     val_scores = _anomaly_scores(X_val)
     test_scores = _anomaly_scores(X_test)
 
-    threshold = float(np.quantile(val_scores, config.threshold_quantile)) if len(val_scores) > 0 else 0.0
+    threshold, cal_diag = _calibrate_validation_threshold(
+        val_scores,
+        quantile=config.threshold_quantile,
+        excess_tolerance=config.threshold_excess_tolerance,
+        max_val_alert_rate=config.max_val_alert_rate,
+    )
+    comparison = str(cal_diag["threshold_comparison"])
+    calibration_status = str(cal_diag["threshold_calibration_status"])
+    calibration_qualified = bool(cal_diag["calibration_qualified"])
+
     stability_mean_shift = (
         abs(float(np.mean(test_scores)) - float(np.mean(train_scores)))
         if len(test_scores) > 0 and len(train_scores) > 0
@@ -259,10 +414,11 @@ def train_native_isolation_forest(
 
     validation_status = (
         QualificationStatus.QUALIFIED.value
-        if qual.status == QualificationStatus.QUALIFIED.value
+        if (qual.status == QualificationStatus.QUALIFIED.value and calibration_qualified)
         else QualificationStatus.NOT_QUALIFIED.value
     )
-    lifecycle_state = "SHADOW" if validation_status == "QUALIFIED" else "EXPERIMENTAL"
+    lifecycle_state = "SHADOW" if validation_status == QualificationStatus.QUALIFIED.value else "EXPERIMENTAL"
+    permitted_execution_mode = "shadow" if validation_status == QualificationStatus.QUALIFIED.value else "disabled"
 
     model_filename = f"{model_id}_v{config.model_version}.joblib"
     model_path = out_dir / model_filename
@@ -287,11 +443,15 @@ def train_native_isolation_forest(
 
     evaluation_report = {
         "note": "Contamination is a model bound only, never interpreted as attack prevalence or accuracy.",
-        "threshold_value": round(threshold, 6),
+        "threshold_value": float(threshold),
+        "threshold_value_display": round(float(threshold), 6),
+        "threshold_comparison": comparison,
+        "threshold_calibration_status": calibration_status,
         "threshold_provenance": f"validation_quantile_{config.threshold_quantile}",
-        "train_distribution": _score_distribution(train_scores, threshold, _span_hours(train_recs)),
-        "val_distribution": _score_distribution(val_scores, threshold, _span_hours(val_recs)),
-        "test_distribution": _score_distribution(test_scores, threshold, _span_hours(test_recs)),
+        "calibration_diagnostics": cal_diag,
+        "train_distribution": _score_distribution(train_scores, threshold, _span_hours(train_recs), comparison),
+        "val_distribution": _score_distribution(val_scores, threshold, _span_hours(val_recs), comparison),
+        "test_distribution": _score_distribution(test_scores, threshold, _span_hours(test_recs), comparison),
         "stability_mean_score_shift": round(stability_mean_shift, 6),
         "fit_seconds": round(fit_sec, 6),
         "fit_cpu_seconds": round(fit_cpu_sec, 6),
@@ -308,7 +468,7 @@ def train_native_isolation_forest(
         for r in records
     )
 
-    manifest = {
+    manifest: Dict[str, Any] = {
         "manifest_version": "1.0",
         "os": os_name,
         "detection_domain": f"{os_name}_native_multi_source",
@@ -324,7 +484,7 @@ def train_native_isolation_forest(
             "missingness_handling": "explicit_mask_columns_plus_train_median",
         },
         "training_period_utc": list(qual.time_range_utc),
-        "dataset_sha256": dataset_sha256,
+        "dataset_sha256": resolved_sha,
         "dataset_manifest_sha256": dataset_manifest_sha256,
         "code_revision": code_revision,
         "dependency_versions": {
@@ -335,9 +495,16 @@ def train_native_isolation_forest(
         },
         "random_seed": config.random_state,
         "score_orientation": "higher_is_more_anomalous (-decision_function)",
+        "threshold_calibration_status": calibration_status,
         "threshold_policy": {
-            "threshold_id": f"iforest_q{int(config.threshold_quantile * 100)}",
-            "threshold_value": round(threshold, 6),
+            "threshold_id": f"iforest_q{int(round(config.threshold_quantile * 100))}",
+            "threshold_value": float(threshold),
+            "threshold_value_display": round(float(threshold), 6),
+            "threshold_comparison": comparison,
+            "threshold_calibration_status": calibration_status,
+            "target_benign_alert_rate": cal_diag["target_benign_alert_rate"],
+            "max_acceptable_val_alert_rate": cal_diag["max_acceptable_val_alert_rate"],
+            "excess_tolerance": cal_diag["excess_tolerance"],
             "contamination_param": config.contamination,
             "selection_source": "validation_split_quantile",
         },
@@ -348,12 +515,22 @@ def train_native_isolation_forest(
         "authenticity_boundary": "local_sha256_integrity_only_not_signed_PKI",
         "validation_status": validation_status,
         "lifecycle_state": lifecycle_state,
-        "permitted_execution_mode": "shadow" if validation_status == "QUALIFIED" else "disabled",
+        "permitted_execution_mode": permitted_execution_mode,
         "model_file": model_filename,
         "artifact_hash": artifact_sha,
         "artifact_size_bytes": artifact_size_bytes,
         "created_at_utc": now_utc,
     }
+    if resolved_scope:
+        manifest["dataset_sha256_scope"] = resolved_scope
+    if resolved_algo:
+        manifest["dataset_fingerprint_algorithm"] = resolved_algo
+    if prov["active_file_sha256"]:
+        manifest["active_file_sha256"] = prov["active_file_sha256"]
+    if prov["dataset_shard_count"] is not None:
+        manifest["dataset_shard_count"] = prov["dataset_shard_count"]
+    if not calibration_qualified:
+        manifest["deficiencies"] = list(qual.deficiencies) + [f"threshold_calibration_failed:{calibration_status}"]
     man_path = out_dir / "model_manifest.json"
     _atomic_write_json(man_path, manifest)
 
@@ -363,4 +540,57 @@ def train_native_isolation_forest(
         model_path=model_path,
         manifest_path=man_path,
         manifest=manifest,
+    )
+
+
+def train_native_isolation_forest_from_export(
+    events_jsonl_path: Path,
+    *,
+    output_dir: Path,
+    config: IsolationForestConfig,
+    sessions_json_path: Optional[Path] = None,
+    source_format: str = "auto",
+    qualification_policy: Optional[QualificationPolicy] = None,
+    code_revision: Optional[str] = None,
+) -> IsolationForestTrainResult:
+    """
+    End-to-end export-adapter training entry point for native IsolationForest:
+    reads rotated/active endpoint exports, enforces capture completeness gates, and
+    propagates full multi-shard dataset provenance through qualification into manifests.
+    """
+    from .capture_workflow import prepare_export_for_native_training
+
+    os_name = config.os_name.strip().lower()
+    prep = prepare_export_for_native_training(
+        os_name=os_name,
+        events_jsonl_path=events_jsonl_path,
+        sessions_json_path=sessions_json_path,
+        source_format=source_format,
+        qualification_policy=qualification_policy,
+        code_revision=code_revision,
+        task_type="baseline_unsupervised",
+        model_id=config.model_id or f"{os_name}_isolation_forest_v1",
+        model_type="isolation_forest",
+        model_version=config.model_version,
+        output_dir=output_dir,
+    )
+    if prep["fail_manifest"] is not None:
+        fail_m = dict(prep["fail_manifest"])
+        man_path = Path(fail_m.pop("_written_manifest_path"))
+        return IsolationForestTrainResult(
+            status=QualificationStatus.NOT_QUALIFIED.value,
+            qualification_report=prep["fail_qual"],
+            model_path=None,
+            manifest_path=man_path,
+            manifest=fail_m,
+        )
+
+    return train_native_isolation_forest(
+        prep["records"],
+        output_dir=output_dir,
+        config=config,
+        qualification_policy=qualification_policy,
+        dataset_manifest_sha256=prep["sessions_sha"],
+        code_revision=prep["code_revision"],
+        export_metadata=prep["export_meta"],
     )

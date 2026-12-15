@@ -71,53 +71,85 @@ class TestSOCShadowMLIntegration(unittest.TestCase):
 
         # Train a verified Windows IsolationForest model and register it in SHADOW mode
         t0 = 1_700_800_000.0
-        win_events = []
-        for block in range(3):
-            for i in range(5):
-                record_id = block * 5 + i + 1
-                win_events.append(
-                    {
-                        "event_id": f"train-w-{record_id}",
-                        "timestamp": _iso(t0 + block * 800.0 + i * 100.0),
-                        "agent_id": "agt-win-shadow-01",
-                        "hostname": "WIN-SHADOW-01",
-                        "os": "Windows",
-                        "event_type": "windows_security_event",
-                        "source_ip": "198.51.100.10",
-                        "username": "alice",
-                        "severity": "low",
-                        "detection_type": None,
-                        "confidence": None,
-                        "evidence": {"windows_event_id": 4624, "record_id": record_id, "log_name": "Security", "channel_epoch": 1},
-                    }
-                )
-        win_events.append(
+        win_events = [
             {
-                "event_id": "train-w-process",
-                "timestamp": _iso(t0 + 250.0),
+                "event_id": "train-w-warmup-0",
+                "timestamp": _iso(t0 - 950.0),
                 "agent_id": "agt-win-shadow-01",
                 "hostname": "WIN-SHADOW-01",
                 "os": "Windows",
-                "event_type": "windows_process_event",
-                "source_ip": None,
-                "username": "alice",
+                "event_type": "windows_security_event",
+                "source_ip": "198.51.100.10",
+                "username": "alice_0",
                 "severity": "low",
                 "detection_type": None,
                 "confidence": None,
                 "evidence": {
-                    "windows_event_id": 1,
-                    "record_id": 99,
-                    "log_name": "Sysmon",
+                    "windows_event_id": 4624,
+                    "record_id": 1,
+                    "log_name": "Security",
+                    "logon_type": 2,
                     "channel_epoch": 1,
-                    "process_name": "C:\\Windows\\System32\\svchost.exe",
-                    "command_line": "svchost.exe -k netsvcs",
                 },
             }
-        )
+        ]
+        counts_per_block = (80, 40, 20)
+        for block, n_in_block in enumerate(counts_per_block):
+            b_base = t0 + block * 1400.0
+            for i in range(n_in_block):
+                record_id = block * 100 + i + 2
+                ts = b_base + i * 5.0
+                if i % 7 == 3:
+                    win_events.append(
+                        {
+                            "event_id": f"train-w-proc-{record_id}",
+                            "timestamp": _iso(ts),
+                            "agent_id": "agt-win-shadow-01",
+                            "hostname": "WIN-SHADOW-01",
+                            "os": "Windows",
+                            "event_type": "windows_process_event",
+                            "source_ip": None,
+                            "username": f"alice_{i % 3}",
+                            "severity": "low",
+                            "detection_type": None,
+                            "confidence": None,
+                            "evidence": {
+                                "windows_event_id": 1,
+                                "record_id": record_id,
+                                "log_name": "Sysmon",
+                                "channel_epoch": 1,
+                                "process_name": f"C:\\Windows\\System32\\svc_{i % 5}.exe",
+                                "command_line": f"svc_{i % 5}.exe -k netsvcs",
+                            },
+                        }
+                    )
+                else:
+                    win_events.append(
+                        {
+                            "event_id": f"train-w-{record_id}",
+                            "timestamp": _iso(ts),
+                            "agent_id": "agt-win-shadow-01",
+                            "hostname": "WIN-SHADOW-01",
+                            "os": "Windows",
+                            "event_type": "windows_security_event",
+                            "source_ip": f"198.51.100.{10 + (i % 9)}",
+                            "username": f"alice_{i % 4}",
+                            "severity": "low",
+                            "detection_type": None,
+                            "confidence": None,
+                            "evidence": {
+                                "windows_event_id": 4624,
+                                "record_id": record_id,
+                                "log_name": "Security",
+                                "logon_type": (2, 3, 10)[i % 3],
+                                "channel_epoch": 1,
+                            },
+                        }
+                    )
         win_events.append(
             {
                 "event_id": "train-w-fail",
-                "timestamp": _iso(t0 + 2400.0),
+                "timestamp": _iso(t0 + 4200.0),
                 "agent_id": "agt-win-shadow-01",
                 "hostname": "WIN-SHADOW-01",
                 "os": "Windows",
@@ -127,15 +159,15 @@ class TestSOCShadowMLIntegration(unittest.TestCase):
                 "severity": "medium",
                 "detection_type": None,
                 "confidence": None,
-                "evidence": {"windows_event_id": 4625, "record_id": 99, "log_name": "Security", "channel_epoch": 1},
+                "evidence": {"windows_event_id": 4625, "record_id": 999, "log_name": "Security", "channel_epoch": 1},
             }
         )
         scenarios = [
             NativeScenarioLabel(
                 scenario_id=f"sc_baseline_ok_{block}",
                 os_name="windows",
-                start_epoch=t0 + block * 800.0 - 1.0,
-                end_epoch=t0 + block * 800.0 + 450.0,
+                start_epoch=(t0 - 960.0) if block == 0 else (t0 + block * 1400.0 - 1.0),
+                end_epoch=t0 + block * 1400.0 + 450.0,
                 label_category=LabelCategory.VERIFIED_BENIGN,
                 label_source="controlled_baseline",
                 telemetry_origin="authorized_controlled_test",
@@ -146,8 +178,8 @@ class TestSOCShadowMLIntegration(unittest.TestCase):
             NativeScenarioLabel(
                 scenario_id="sc_attack",
                 os_name="windows",
-                start_epoch=t0 + 2399.0,
-                end_epoch=t0 + 2401.0,
+                start_epoch=t0 + 4199.0,
+                end_epoch=t0 + 4201.0,
                 label_category=LabelCategory.VERIFIED_POSITIVE,
                 label_source="controlled_red_team_test",
                 telemetry_origin="authorized_controlled_test",

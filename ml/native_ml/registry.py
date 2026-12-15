@@ -114,6 +114,171 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+ALLOWED_THRESHOLD_COMPARISONS = (">=", ">")
+ALLOWED_CALIBRATION_STATUSES = ("CALIBRATED", "CALIBRATED_STRICT_GT", "TIE_SATURATED_REVIEW_REQUIRED")
+EXECUTABLE_CALIBRATION_STATUSES = ("CALIBRATED", "CALIBRATED_STRICT_GT")
+DEFAULT_MAX_LEGACY_VAL_ALERT_RATE = 0.03
+
+
+def _validate_threshold_and_calibration(
+    manifest: Mapping[str, Any],
+) -> Tuple[float, str, Optional[str]]:
+    """
+    Validate finite threshold_value, comparison operator, and calibration status consistency.
+    Preserves legacy pre-W1-A manifests lacking threshold_comparison/threshold_calibration_status
+    by defaulting comparison to '>=' while rejecting invalid, null, or non-finite metadata.
+    """
+    thr_pol = manifest.get("threshold_policy")
+    if not isinstance(thr_pol, Mapping):
+        raise ArtifactIntegrityError("Manifest threshold_policy must be a JSON object")
+    if not thr_pol.get("threshold_id"):
+        raise ArtifactIntegrityError("Manifest threshold_policy missing threshold_id")
+
+    if "threshold_value" not in thr_pol:
+        raise ArtifactIntegrityError("Manifest threshold_policy missing threshold_value")
+    raw_thr = thr_pol["threshold_value"]
+    if raw_thr is None or isinstance(raw_thr, (bool, str)) or not isinstance(raw_thr, (int, float)):
+        raise ArtifactIntegrityError(f"Invalid non-numeric threshold_value: {raw_thr!r}")
+    thr_val = float(raw_thr)
+    if not math.isfinite(thr_val):
+        raise ArtifactIntegrityError(f"Non-finite threshold_value: {raw_thr!r}")
+
+    eval_rep = manifest.get("evaluation_report")
+    eval_comp_present = isinstance(eval_rep, Mapping) and ("threshold_comparison" in eval_rep)
+    pol_comp_present = "threshold_comparison" in thr_pol
+
+    if pol_comp_present:
+        comp = thr_pol.get("threshold_comparison")
+        if not isinstance(comp, str) or comp not in ALLOWED_THRESHOLD_COMPARISONS:
+            raise ArtifactIntegrityError(f"Unsupported threshold_comparison in threshold_policy: {comp!r}")
+    elif eval_comp_present:
+        comp = eval_rep.get("threshold_comparison")
+        if not isinstance(comp, str) or comp not in ALLOWED_THRESHOLD_COMPARISONS:
+            raise ArtifactIntegrityError(f"Unsupported threshold_comparison in evaluation_report: {comp!r}")
+    else:
+        comp = ">="
+
+    if pol_comp_present and eval_comp_present:
+        eval_comp = eval_rep.get("threshold_comparison")
+        if eval_comp != comp:
+            raise ArtifactIntegrityError(
+                f"Mismatched threshold_comparison: policy={comp!r} vs evaluation_report={eval_comp!r}"
+            )
+
+    cal_status: Optional[str] = None
+    if "threshold_calibration_status" in thr_pol:
+        cal_status = thr_pol.get("threshold_calibration_status")  # type: ignore[assignment]
+        if not isinstance(cal_status, str) or cal_status not in ALLOWED_CALIBRATION_STATUSES:
+            raise ArtifactIntegrityError(
+                f"Unsupported threshold_calibration_status in threshold_policy: {cal_status!r}"
+            )
+    elif "threshold_calibration_status" in manifest:
+        cal_status = manifest.get("threshold_calibration_status")  # type: ignore[assignment]
+        if not isinstance(cal_status, str) or cal_status not in ALLOWED_CALIBRATION_STATUSES:
+            raise ArtifactIntegrityError(
+                f"Unsupported threshold_calibration_status in manifest: {cal_status!r}"
+            )
+
+    eval_cal_status = eval_rep.get("threshold_calibration_status") if isinstance(eval_rep, Mapping) else None
+    cal_diag = eval_rep.get("calibration_diagnostics") if isinstance(eval_rep, Mapping) else None
+    if isinstance(eval_rep, Mapping) and "threshold_calibration_status" in eval_rep:
+        if not isinstance(eval_cal_status, str) or eval_cal_status not in ALLOWED_CALIBRATION_STATUSES:
+            raise ArtifactIntegrityError(
+                f"Unsupported threshold_calibration_status in evaluation_report: {eval_cal_status!r}"
+            )
+        if cal_status is None:
+            cal_status = eval_cal_status
+        elif eval_cal_status != cal_status:
+            raise ArtifactIntegrityError(
+                f"Mismatched threshold_calibration_status: {cal_status!r} vs evaluation_report={eval_cal_status!r}"
+            )
+
+    if isinstance(cal_diag, Mapping):
+        diag_status = cal_diag.get("threshold_calibration_status")
+        if diag_status is not None:
+            if not isinstance(diag_status, str) or diag_status not in ALLOWED_CALIBRATION_STATUSES:
+                raise ArtifactIntegrityError(
+                    f"Unsupported threshold_calibration_status in calibration_diagnostics: {diag_status!r}"
+                )
+            if cal_status is None:
+                cal_status = diag_status
+            elif diag_status != cal_status:
+                raise ArtifactIntegrityError(
+                    f"Mismatched threshold_calibration_status in calibration_diagnostics: {diag_status!r} vs {cal_status!r}"
+                )
+        if cal_diag.get("calibration_qualified") is False and (cal_status is None or cal_status in EXECUTABLE_CALIBRATION_STATUSES):
+            raise ArtifactIntegrityError(
+                "Manifest calibration_diagnostics indicates failed calibration (calibration_qualified=false)"
+            )
+
+    if cal_status and "threshold_calibration_status" in manifest and "threshold_calibration_status" in thr_pol:
+        if manifest["threshold_calibration_status"] != thr_pol["threshold_calibration_status"]:
+            raise ArtifactIntegrityError(
+                "Mismatched threshold_calibration_status between manifest and threshold_policy"
+            )
+
+    return thr_val, comp, cal_status
+
+
+def _check_iforest_validation_evidence_for_execution(
+    manifest: Mapping[str, Any],
+    cal_status: Optional[str],
+) -> Optional[str]:
+    """
+    Fail-closed validation check for IsolationForest manifests before entering any executable
+    mode (SHADOW/QUALIFIED/APPROVED). Preserves legitimate low-FPR legacy manifests when
+    finite val_distribution evidence proves <= 3% validation alert rate.
+    """
+    if str(manifest.get("model_type") or "").strip().lower() != "isolation_forest":
+        return None
+    if cal_status is not None and cal_status not in EXECUTABLE_CALIBRATION_STATUSES:
+        return f"calibration status is '{cal_status}'"
+
+    eval_rep = manifest.get("evaluation_report")
+    if not isinstance(eval_rep, Mapping):
+        return "missing evaluation_report validation evidence"
+    val_dist = eval_rep.get("val_distribution")
+    if not isinstance(val_dist, Mapping):
+        return "missing evaluation_report.val_distribution validation evidence"
+
+    raw_count = val_dist.get("count")
+    if raw_count is None or isinstance(raw_count, bool) or not isinstance(raw_count, int) or raw_count <= 0:
+        return f"missing or invalid validation sample count: {raw_count!r}"
+
+    raw_rate = val_dist.get("alert_rate")
+    if raw_rate is None or isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float)):
+        return f"missing or invalid validation alert_rate: {raw_rate!r}"
+    val_rate = float(raw_rate)
+    if not math.isfinite(val_rate) or not (0.0 <= val_rate <= 1.0):
+        return f"non-finite or out-of-range validation alert_rate: {raw_rate!r}"
+
+    raw_alerts = val_dist.get("alert_count")
+    if raw_alerts is not None:
+        if isinstance(raw_alerts, bool) or not isinstance(raw_alerts, int) or raw_alerts < 0 or raw_alerts > raw_count:
+            return f"invalid validation alert_count: {raw_alerts!r}"
+        computed_rate = float(raw_alerts) / float(raw_count)
+        if abs(computed_rate - val_rate) > 1e-4:
+            return f"inconsistent validation alert_count/count ({computed_rate:.6f}) vs alert_rate ({val_rate:.6f})"
+        effective_rate = max(val_rate, computed_rate)
+    else:
+        effective_rate = val_rate
+
+    if cal_status in EXECUTABLE_CALIBRATION_STATUSES:
+        thr_pol = manifest.get("threshold_policy") or {}
+        budget = thr_pol.get("max_acceptable_val_alert_rate")
+        if budget is None or isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(float(budget)):
+            max_allowed = DEFAULT_MAX_LEGACY_VAL_ALERT_RATE
+        else:
+            max_allowed = float(budget)
+    else:
+        # Legacy manifest without explicit W1-A calibration status: never trust unverified custom budget overrides
+        max_allowed = DEFAULT_MAX_LEGACY_VAL_ALERT_RATE
+
+    if effective_rate > max_allowed + 1e-12:
+        return f"validation alert rate {effective_rate:.4f} exceeds calibration budget {max_allowed:.4f}"
+    return None
+
+
 @dataclass
 class VerifiedLoadedModel:
     """In-memory handle returned only after full manifest, SHA-256, and schema checks pass."""
@@ -132,6 +297,7 @@ class VerifiedLoadedModel:
     artifact_hash: str
     backend_obj: Any
     manifest: Dict[str, Any]
+    threshold_comparison: str = ">="
 
     def score_feature_dict(
         self,
@@ -193,7 +359,16 @@ class VerifiedLoadedModel:
         else:
             raise ArtifactIntegrityError(f"Unsupported model_type '{self.model_type}'")
 
-        predicted = score >= self.threshold_value
+        if not math.isfinite(score):
+            raise ArtifactIntegrityError(f"Model emitted non-finite score '{score}'")
+        if self.threshold_comparison not in ALLOWED_THRESHOLD_COMPARISONS:
+            raise ArtifactIntegrityError(f"Unsupported threshold_comparison '{self.threshold_comparison}'")
+        if not math.isfinite(float(self.threshold_value)):
+            raise ArtifactIntegrityError(f"Non-finite threshold_value '{self.threshold_value}'")
+        if self.threshold_comparison == ">":
+            predicted = score > self.threshold_value
+        else:
+            predicted = score >= self.threshold_value
         return round(score, 6), bool(predicted), missing, contributions
 
 
@@ -247,9 +422,19 @@ class NativeModelRegistry:
 
         state = LifecycleState(str(manifest.get("lifecycle_state") or "EXPERIMENTAL"))
         permitted = str(manifest["permitted_execution_mode"]).strip().lower()
+        _, _, cal_status = _validate_threshold_and_calibration(manifest)
+        if cal_status is not None and cal_status not in EXECUTABLE_CALIBRATION_STATUSES:
+            raise ArtifactIntegrityError(
+                f"Model execution blocked: calibration status is '{cal_status}'"
+            )
         if permitted == "disabled":
             raise ArtifactIntegrityError(
                 f"Model execution is disabled (validation_status={manifest.get('validation_status')})"
+            )
+        val_err = _check_iforest_validation_evidence_for_execution(manifest, cal_status)
+        if val_err is not None:
+            raise ArtifactIntegrityError(
+                f"IsolationForest blocked from runtime execution: {val_err}"
             )
         if min_execution_mode == "production" and state != LifecycleState.APPROVED:
             raise ArtifactIntegrityError(
@@ -299,7 +484,19 @@ class NativeModelRegistry:
         if _sha256_file(art_path) != str(manifest["artifact_hash"]).strip().lower():
             raise ArtifactIntegrityError("Artifact SHA-256 mismatch during registration")
 
+        _, _, cal_status = _validate_threshold_and_calibration(manifest)
         state = initial_state or LifecycleState(str(manifest.get("lifecycle_state") or "EXPERIMENTAL"))
+        permitted = str(manifest.get("permitted_execution_mode") or "disabled").strip().lower()
+        if cal_status is not None and cal_status not in EXECUTABLE_CALIBRATION_STATUSES:
+            if state != LifecycleState.EXPERIMENTAL or permitted != "disabled":
+                raise ArtifactIntegrityError(
+                    f"Cannot register model with calibration status '{cal_status}' in state '{state.value}' / mode '{permitted}'"
+                )
+        val_err = _check_iforest_validation_evidence_for_execution(manifest, cal_status)
+        if val_err is not None and (state != LifecycleState.EXPERIMENTAL or permitted != "disabled"):
+            raise ArtifactIntegrityError(
+                f"Cannot register uncalibrated IsolationForest in state '{state.value}' / mode '{permitted}': {val_err}"
+            )
         key = f"{manifest['model_id']}@{manifest['model_version']}"
         entry = {
             "key": key,
@@ -359,9 +556,22 @@ class NativeModelRegistry:
 
         man_path = Path(rec["manifest_path"])
         manifest = json.loads(man_path.read_text(encoding="utf-8"))
+        _, _, cal_status = _validate_threshold_and_calibration(manifest)
 
-        if target_state in (LifecycleState.QUALIFIED, LifecycleState.APPROVED):
-            if rec.get("validation_status") != QualificationStatus.QUALIFIED.value:
+        val_err = _check_iforest_validation_evidence_for_execution(manifest, cal_status)
+        if target_state in (LifecycleState.SHADOW, LifecycleState.QUALIFIED, LifecycleState.APPROVED):
+            if cal_status is not None and cal_status not in EXECUTABLE_CALIBRATION_STATUSES:
+                raise ArtifactIntegrityError(
+                    f"Cannot promote model '{key}' with failed calibration status '{cal_status}' to {target_state.value}"
+                )
+            if val_err is not None:
+                raise ArtifactIntegrityError(
+                    f"Cannot promote IsolationForest '{key}' to {target_state.value}: {val_err}"
+                )
+            if (
+                rec.get("validation_status") != QualificationStatus.QUALIFIED.value
+                or manifest.get("validation_status") != QualificationStatus.QUALIFIED.value
+            ):
                 raise ArtifactIntegrityError(
                     f"Cannot promote NOT_QUALIFIED model '{key}' to {target_state.value}"
                 )
@@ -372,13 +582,20 @@ class NativeModelRegistry:
         if target_state == LifecycleState.APPROVED and not evidence_ref.strip():
             raise ArtifactIntegrityError("APPROVED promotion requires non-empty evidence_ref")
 
+        is_cal_executable = (cal_status is None or cal_status in EXECUTABLE_CALIBRATION_STATUSES) and (val_err is None)
+        is_qualified_exec = (
+            manifest.get("validation_status") == QualificationStatus.QUALIFIED.value
+            and is_cal_executable
+        )
         manifest["lifecycle_state"] = target_state.value
-        if target_state == LifecycleState.SHADOW:
+        if target_state == LifecycleState.EXPERIMENTAL:
+            manifest["permitted_execution_mode"] = "disabled"
+        elif target_state == LifecycleState.SHADOW:
             manifest["permitted_execution_mode"] = "shadow"
         elif target_state == LifecycleState.APPROVED:
             manifest["permitted_execution_mode"] = "production"
         elif target_state == LifecycleState.REVIEW_REQUIRED:
-            manifest["permitted_execution_mode"] = "shadow"
+            manifest["permitted_execution_mode"] = "shadow" if is_qualified_exec else "disabled"
         _atomic_write_json(man_path, manifest)
 
         rec["lifecycle_state"] = target_state.value
@@ -437,6 +654,7 @@ class NativeModelRegistry:
         else:
             raise ArtifactIntegrityError(f"Unsupported model_type '{model_type}'")
 
+        thr_val, thr_comp, _ = _validate_threshold_and_calibration(manifest)
         thr_pol = manifest["threshold_policy"]
         return VerifiedLoadedModel(
             model_id=str(manifest["model_id"]),
@@ -448,7 +666,8 @@ class NativeModelRegistry:
             lifecycle_state=state,
             validation_status=str(manifest["validation_status"]),
             threshold_id=str(thr_pol["threshold_id"]),
-            threshold_value=float(thr_pol["threshold_value"]),
+            threshold_value=thr_val,
+            threshold_comparison=thr_comp,
             calibration=dict(manifest.get("calibration") or {"method": "none"}),
             artifact_hash=str(manifest["artifact_hash"]),
             backend_obj=backend_obj,

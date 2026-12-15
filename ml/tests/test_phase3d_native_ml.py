@@ -177,9 +177,9 @@ def _generate_supervised_multi_host_stream(os_name: str, base_t: float = 1_700_5
     events: List[Dict[str, Any]] = []
     scenarios: List[NativeScenarioLabel] = []
     blocks = [
-        ("train", base_t, 32, 20),
-        ("val", base_t + 2600.0, 10, 6),
-        ("test", base_t + 5200.0, 8, 6),
+        ("train", base_t, 120, 20),
+        ("val", base_t + 2600.0, 34, 20),
+        ("test", base_t + 5200.0, 20, 6),
     ]
     idx = 0
     for split_name, t_start, n_ben, n_att in blocks:
@@ -201,8 +201,9 @@ def _generate_supervised_multi_host_stream(os_name: str, base_t: float = 1_700_5
 
         # Benign samples across both hosts
         b_start = t_start + 50.0
+        ben_step = 5.0 if split_name == "train" else 10.0
         for i in range(n_ben):
-            ts = b_start + i * 10.0
+            ts = b_start + i * ben_step
             h_idx = i % 2
             host = f"{os_name.upper()}-{['H1', 'H2'][h_idx]}"
             agent = f"agt-{os_name}-{h_idx + 1}"
@@ -241,7 +242,7 @@ def _generate_supervised_multi_host_stream(os_name: str, base_t: float = 1_700_5
                 scenario_id=f"sc_{split_name}_benign",
                 os_name=os_name,
                 start_epoch=t_start - 960.0 if split_name == "train" else t_start,
-                end_epoch=b_start + n_ben * 10.0 + 5.0,
+                end_epoch=b_start + n_ben * ben_step + 5.0,
                 label_category=LabelCategory.VERIFIED_BENIGN,
                 label_source="controlled_lab_benign_session",
                 telemetry_origin="authorized_controlled_test",
@@ -249,7 +250,7 @@ def _generate_supervised_multi_host_stream(os_name: str, base_t: float = 1_700_5
         )
 
         # Attack samples across both hosts
-        a_start = b_start + n_ben * 10.0 + 30.0
+        a_start = b_start + n_ben * ben_step + 30.0
         for i in range(n_att):
             ts = a_start + i * 3.0
             h_idx = i % 2
@@ -1642,3 +1643,803 @@ pipe.normalized_exporter.finalize_metadata()
         )
         assert pc3_man["capture_completeness"]["interval_completeness_status"] == "COMPLETE"
         assert pc3_man["input_provenance"]["source_dataset_kind"] == "complete_normalized_export"
+
+
+class TestW1AProvenanceAndCalibrationHardening:
+    @staticmethod
+    def _write_shard_series(
+        base_dir: Path,
+        shard_specs: List[Tuple[str, List[Dict[str, Any]]]],
+        *,
+        include_sidecar: bool = True,
+    ) -> Path:
+        base_dir.mkdir(parents=True, exist_ok=True)
+        retained: List[Dict[str, Any]] = []
+        total_obs = 0
+        total_bytes = 0
+        first_ts: str | None = None
+        last_ts: str | None = None
+        channels = set()
+
+        for fname, evs in shard_specs:
+            fp = base_dir / fname
+            content = "".join(json.dumps(e, sort_keys=True) + "\n" for e in evs)
+            fp.write_bytes(content.encode("utf-8"))
+            sha = hashlib.sha256(fp.read_bytes()).hexdigest()
+            sz = fp.stat().st_size
+            retained.append(
+                {
+                    "filename": fname,
+                    "byte_size": sz,
+                    "line_count": len(evs),
+                    "sha256": sha,
+                }
+            )
+            total_obs += len(evs)
+            total_bytes += sz
+            for ev in evs:
+                ts = str(ev["timestamp"])
+                if first_ts is None or ts < first_ts:
+                    first_ts = ts
+                if last_ts is None or ts > last_ts:
+                    last_ts = ts
+                ch = (ev.get("evidence") or {}).get("log_name")
+                if ch:
+                    channels.add(ch)
+
+        if include_sidecar:
+            sidecar = {
+                "schema_version": "normalized_capture_metadata_v1",
+                "os": "windows",
+                "active_file": "normalized_events.jsonl",
+                "retained_files": retained,
+                "rotation_count": max(0, len(shard_specs) - 1),
+                "expired_files_removed_count": 0,
+                "expired_bytes_removed_total": 0,
+                "exporter_write_attempts": total_obs,
+                "exporter_write_failures": 0,
+                "last_exporter_error": None,
+                "exported_bytes_total": total_bytes,
+                "exported_observations_total": total_obs,
+                "routine_non_alert_exported_total": total_obs,
+                "alert_tagged_exported_total": 0,
+                "collector_visibility_gaps": [],
+                "observed_channels": sorted(channels),
+                "first_observed_utc": first_ts,
+                "last_observed_utc": last_ts,
+            }
+            (base_dir / "normalized_capture_metadata.json").write_text(
+                json.dumps(sidecar, indent=2, sort_keys=True),
+                encoding="utf-8",
+            )
+        return base_dir / "normalized_events.jsonl"
+
+    @staticmethod
+    def _build_session_specs(events: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[NativeScenarioLabel]]:
+        sess_json: List[Dict[str, Any]] = []
+        scenarios: List[NativeScenarioLabel] = []
+        block_ranges = [
+            ("sc_b0", min(e["timestamp"] for e in events if e["event_id"].startswith("b0_")), max(e["timestamp"] for e in events if e["event_id"].startswith("b0_"))),
+            ("sc_b1", min(e["timestamp"] for e in events if e["event_id"].startswith("b1_")), max(e["timestamp"] for e in events if e["event_id"].startswith("b1_"))),
+            ("sc_b2", min(e["timestamp"] for e in events if e["event_id"].startswith("b2_")), max(e["timestamp"] for e in events if e["event_id"].startswith("b2_"))),
+        ]
+        for sc_id, s_ts, e_ts in block_ranges:
+            sess_json.append(
+                {
+                    "session_id": sc_id,
+                    "os_name": "windows",
+                    "host_identity": "WIN-HOST-1",
+                    "agent_id": "agt-win-1",
+                    "activity_class": "verified_benign",
+                    "start_timestamp_utc": s_ts,
+                    "end_timestamp_utc": e_ts,
+                    "expected_channels": ["Security"],
+                    "ground_truth_provenance": f"operator_verified_{sc_id}",
+                    "independent_evidence_ref": f"lab://{sc_id}",
+                }
+            )
+            t_s = datetime.fromisoformat(s_ts.replace("Z", "+00:00")).timestamp()
+            t_e = datetime.fromisoformat(e_ts.replace("Z", "+00:00")).timestamp()
+            scenarios.append(
+                NativeScenarioLabel(
+                    scenario_id=sc_id,
+                    os_name="windows",
+                    start_epoch=t_s,
+                    end_epoch=t_e,
+                    label_category=LabelCategory.VERIFIED_BENIGN,
+                    label_source=f"operator_verified_{sc_id}",
+                    telemetry_origin="genuine_windows",
+                    hostname="WIN-HOST-1",
+                    agent_id="agt-win-1",
+                    independent_evidence_ref=f"lab://{sc_id}",
+                )
+            )
+        return sess_json, scenarios
+
+    def test_w1a_multishard_fingerprint_ordering_single_compat_and_mutations(self, tmp_path):
+        from ml.native_ml.export_adapter import load_endpoint_exports_readonly
+
+        t0 = 1_700_900_000.0
+        shards = [
+            ("normalized_events.jsonl.10", [_win_event(f"e10-{i}", t0 + i, 4624) for i in range(2)]),
+            ("normalized_events.jsonl.2", [_win_event(f"e2-{i}", t0 + 10 + i, 4624) for i in range(2)]),
+            ("normalized_events.jsonl.1", [_win_event(f"e1-{i}", t0 + 20 + i, 4624) for i in range(2)]),
+            ("normalized_events.jsonl", [_win_event(f"ea-{i}", t0 + 30 + i, 4624) for i in range(2)]),
+        ]
+        # Build all 1..10 sequence cleanly for shard ordering test (.10 .. .1 + active)
+        full_shards = [("normalized_events.jsonl.10", shards[0][1])]
+        for idx in range(9, 0, -1):
+            if idx == 2:
+                full_shards.append(("normalized_events.jsonl.2", shards[1][1]))
+            elif idx == 1:
+                full_shards.append(("normalized_events.jsonl.1", shards[2][1]))
+            else:
+                full_shards.append((f"normalized_events.jsonl.{idx}", [_win_event(f"e{idx}-0", t0 + 5.0 + (10 - idx) * 0.1, 4624)]))
+        full_shards.append(("normalized_events.jsonl", shards[3][1]))
+
+        d_multi = tmp_path / "multi_series"
+        primary = self._write_shard_series(d_multi, full_shards)
+        events, meta = load_endpoint_exports_readonly(primary, expected_os="windows", source_format="jsonl")
+
+        ordered_names = [entry["filename"] for entry in meta["verified_file_hashes"]]
+        assert ordered_names[0] == "normalized_events.jsonl.10"
+        assert ordered_names[-3:] == ["normalized_events.jsonl.2", "normalized_events.jsonl.1", "normalized_events.jsonl"]
+
+        # Exact streaming SHA-256 over ordered shards must match export_sha256 and differ from active shard alone
+        stream_h = hashlib.sha256()
+        for fname in ordered_names:
+            stream_h.update((d_multi / fname).read_bytes())
+        expected_series_sha = stream_h.hexdigest()
+        active_sha = hashlib.sha256(primary.read_bytes()).hexdigest()
+
+        assert meta["export_sha256"] == expected_series_sha
+        assert meta["active_file_sha256"] == active_sha
+        assert meta["export_sha256"] != active_sha
+        assert meta["export_sha256_scope"] == "ordered_shard_series"
+        assert meta["fingerprint_algorithm"] == "sha256_ordered_shard_stream_v1"
+        assert len(events) == sum(len(evs) for _, evs in full_shards)
+
+        # Mutating each shard (oldest .10, intermediate .2, .1, and active) changes export_sha256
+        seen_hashes = {expected_series_sha}
+        for target_name in ("normalized_events.jsonl.10", "normalized_events.jsonl.2", "normalized_events.jsonl.1", "normalized_events.jsonl"):
+            mut_dir = tmp_path / f"mut_{target_name.replace('.', '_')}"
+            mut_specs = [(fn, list(evs)) for fn, evs in full_shards]
+            for j, (fn, evs) in enumerate(mut_specs):
+                if fn == target_name:
+                    mut_specs[j] = (fn, evs + [_win_event(f"extra_{fn}", t0 + 99.0, 4624)])
+                    break
+            mut_primary = self._write_shard_series(mut_dir, mut_specs)
+            _, mut_meta = load_endpoint_exports_readonly(mut_primary, expected_os="windows", source_format="jsonl")
+            assert mut_meta["export_sha256"] not in seen_hashes
+            seen_hashes.add(mut_meta["export_sha256"])
+
+        # Single-file JSONL export preserves backward-compatible single-file SHA-256
+        d_single = tmp_path / "single_series"
+        single_primary = self._write_shard_series(d_single, [("normalized_events.jsonl", shards[3][1])])
+        _, single_meta = load_endpoint_exports_readonly(single_primary, expected_os="windows", source_format="jsonl")
+        single_raw_sha = hashlib.sha256(single_primary.read_bytes()).hexdigest()
+        assert single_meta["export_sha256"] == single_raw_sha
+        assert single_meta["active_file_sha256"] == single_raw_sha
+        assert single_meta["export_sha256_scope"] == "single_file"
+
+    def test_w1a_multishard_failure_modes_and_manifest_propagation(self, tmp_path):
+        from ml.native_ml.export_adapter import load_endpoint_exports_readonly
+
+        t0 = 1_700_910_000.0
+        # 3 clean chronological blocks (train=80, val=80, test=50 -> 210 total >= default min_baseline_rows=200) across 3 rotated shards
+        b0 = [_win_event(f"b0_{i}", t0 + i * 2.0, 4624, ip=f"198.51.100.{10 + (i % 5)}") for i in range(79)]
+        b0.append(
+            _win_event(
+                "b0_proc",
+                t0 + 160.0,
+                1,
+                ip=None,
+                channel="Sysmon",
+                proc="C:\\Windows\\System32\\svchost.exe",
+                cmd="svchost.exe -k netsvcs",
+            )
+        )
+        b1 = [_win_event(f"b1_{i}", t0 + 1200.0 + i * 2.0, 4624, ip=f"198.51.100.{20 + (i % 7)}") for i in range(80)]
+        b2 = [_win_event(f"b2_{i}", t0 + 2400.0 + i * 2.0, 4624, ip=f"198.51.100.{30 + (i % 5)}") for i in range(50)]
+        shard_specs = [
+            ("normalized_events.jsonl.2", b0),
+            ("normalized_events.jsonl.1", b1),
+            ("normalized_events.jsonl", b2),
+        ]
+        all_events = b0 + b1 + b2
+        sess_json, scenarios = self._build_session_specs(all_events)
+        sess_path = tmp_path / "sessions.json"
+        sess_path.write_text(json.dumps({"sessions": sess_json}), encoding="utf-8")
+
+        d_clean = tmp_path / "clean_3shard"
+        primary = self._write_shard_series(d_clean, shard_specs)
+        man = run_physical_capture_workflow(
+            os_name="windows",
+            events_jsonl_path=primary,
+            sessions_json_path=sess_path,
+            output_manifest_path=tmp_path / "clean_acceptance.json",
+        )
+        assert man["capture_completeness"]["interval_completeness_status"] == "COMPLETE"
+        assert man["qualification_baseline"]["status"] == "QUALIFIED"
+        full_sha = man["input_provenance"]["export_sha256"]
+        assert man["qualification_baseline"]["data_sha256"] == full_sha
+        assert man["input_provenance"]["export_sha256_scope"] == "ordered_shard_series"
+        assert full_sha != man["input_provenance"]["active_file_sha256"]
+
+        # Propagate multi-shard fingerprint into IsolationForest manifest
+        loaded_events, meta = load_endpoint_exports_readonly(primary, expected_os="windows", source_format="jsonl")
+        records = build_native_dataset("windows", loaded_events, scenarios=scenarios)
+        pol = QualificationPolicy(min_baseline_rows=10, min_time_span_seconds=900.0, embargo_seconds=900.0)
+        if_res = train_native_isolation_forest(
+            records,
+            tmp_path / "if_prop",
+            IsolationForestConfig(os_name="windows", n_estimators=20),
+            qualification_policy=pol,
+            dataset_sha256=meta["export_sha256"],
+            dataset_sha256_scope=meta["export_sha256_scope"],
+            dataset_fingerprint_algorithm=meta["fingerprint_algorithm"],
+        )
+        assert if_res.manifest["dataset_sha256"] == full_sha
+        assert if_res.manifest["qualification_report"]["data_sha256"] == full_sha
+        assert if_res.manifest["dataset_sha256_scope"] == "ordered_shard_series"
+        assert if_res.manifest["dataset_fingerprint_algorithm"] == "sha256_ordered_shard_stream_v1"
+
+        # Missing shard (.1 deleted) -> NOT_QUALIFIED fail-closed
+        d_miss = tmp_path / "missing_shard"
+        p_miss = self._write_shard_series(d_miss, shard_specs)
+        (d_miss / "normalized_events.jsonl.1").unlink()
+        m_miss = run_physical_capture_workflow(os_name="windows", events_jsonl_path=p_miss, sessions_json_path=sess_path)
+        assert m_miss["capture_completeness"]["interval_completeness_status"] == "PARTIAL"
+        assert m_miss["qualification_baseline"]["status"] == "NOT_QUALIFIED"
+
+        # Unexpected extra shard (.3 not listed in sidecar) -> NOT_QUALIFIED fail-closed
+        d_unexp = tmp_path / "unexpected_shard"
+        p_unexp = self._write_shard_series(d_unexp, shard_specs)
+        (d_unexp / "normalized_events.jsonl.3").write_text(json.dumps(b0[0]) + "\n", encoding="utf-8")
+        m_unexp = run_physical_capture_workflow(os_name="windows", events_jsonl_path=p_unexp, sessions_json_path=sess_path)
+        assert m_unexp["capture_completeness"]["interval_completeness_status"] == "PARTIAL"
+        assert any(
+            str(r).startswith("unexpected_retained_file:normalized_events.jsonl.3")
+            for r in m_unexp["input_provenance"]["transfer_incompleteness_reasons"]
+        )
+        assert m_unexp["qualification_baseline"]["status"] == "NOT_QUALIFIED"
+
+        # Corrupted byte without updating sidecar -> sha256_mismatch -> NOT_QUALIFIED
+        d_corrupt_hash = tmp_path / "corrupt_hash"
+        p_ch = self._write_shard_series(d_corrupt_hash, shard_specs)
+        (d_corrupt_hash / "normalized_events.jsonl.2").write_text(
+            (d_corrupt_hash / "normalized_events.jsonl.2").read_text(encoding="utf-8") + json.dumps(b0[0]) + "\n",
+            encoding="utf-8",
+        )
+        m_ch = run_physical_capture_workflow(os_name="windows", events_jsonl_path=p_ch, sessions_json_path=sess_path)
+        assert m_ch["qualification_baseline"]["status"] == "NOT_QUALIFIED"
+        assert any(
+            str(r).startswith("sha256_mismatch:normalized_events.jsonl.2")
+            for r in m_ch["input_provenance"]["transfer_incompleteness_reasons"]
+        )
+
+        # Malformed JSON inside a rotated shard fails closed on parse
+        d_bad_json = tmp_path / "bad_json_shard"
+        p_bj = self._write_shard_series(d_bad_json, shard_specs)
+        (d_bad_json / "normalized_events.jsonl.1").write_text("{corrupt-json\n", encoding="utf-8")
+        with pytest.raises(json.JSONDecodeError):
+            load_endpoint_exports_readonly(p_bj, expected_os="windows", source_format="jsonl")
+
+    def test_w1a_exact_threshold_precision_and_eval_serving_parity(self, tmp_path):
+        from unittest.mock import patch
+        import numpy as np
+        from sklearn.ensemble import IsolationForest
+        from ml.native_ml.models_iforest import _calibrate_validation_threshold, _score_distribution
+
+        # Replicate Session B2 rounding geometry deterministically: quantile = 0.091631991892 (rounds up at 6dp to 0.091632)
+        val_arr = np.linspace(0.0, 0.08, 98, dtype=np.float64)
+        exact_boundary = 0.091631991892
+        val_arr = np.concatenate([val_arr, np.array([exact_boundary, 0.12], dtype=np.float64)])
+        # Build deterministic IsolationForest training stream with exact val=100 rows (2 warm + 98 ben_val_*)
+        events, scenarios = _generate_supervised_multi_host_stream("windows")
+        t_val_base = 1_700_502_660.0
+        events = [e for e in events if not e["event_id"].startswith("ben_val_")]
+        for i in range(98):
+            events.append(_win_event(f"ben_val_{i}", t_val_base + i * 2.0, 4624, host="WINDOWS-H1", agent="agt-windows-1", ip="198.51.100.10"))
+        # Adjust sc_val_benign end_epoch to include all 97 events cleanly inside block before sc_val_attack
+        scenarios = [
+            NativeScenarioLabel(
+                scenario_id=s.scenario_id,
+                os_name=s.os_name,
+                start_epoch=s.start_epoch,
+                end_epoch=(t_val_base + 210.0) if s.scenario_id == "sc_val_benign" else s.end_epoch,
+                label_category=s.label_category,
+                label_source=s.label_source,
+                telemetry_origin=s.telemetry_origin,
+            )
+            for s in scenarios
+            if s.scenario_id != "sc_val_attack"
+        ]
+        # Adjust test block start so attack-free val has >= 900s embargo before test
+        records = build_native_dataset("windows", events, scenarios)
+        pol = QualificationPolicy(min_baseline_rows=10, min_time_span_seconds=900.0, embargo_seconds=900.0)
+
+        probe_queue: List[float] = []
+
+        def _fake_decision_function(self_if, X):
+            n = len(X)
+            if n == 100:
+                return -val_arr
+            if n == 1 and probe_queue:
+                return -np.asarray([probe_queue.pop(0)], dtype=np.float64)
+            return -np.zeros((n,), dtype=np.float64)
+
+        with patch.object(IsolationForest, "decision_function", _fake_decision_function):
+            res = train_native_isolation_forest(
+                records,
+                tmp_path / "exact_thr_iforest",
+                IsolationForestConfig(os_name="windows", n_estimators=10),
+                qualification_policy=pol,
+            )
+
+        assert res.status == "QUALIFIED"
+        thr = res.manifest["threshold_policy"]["threshold_value"]
+        expected_q = float(np.quantile(val_arr, 0.98))
+        assert thr == expected_q
+        assert thr != round(thr, 6)
+        assert res.manifest["evaluation_report"]["threshold_value"] == expected_q
+        assert res.manifest["threshold_policy"]["threshold_comparison"] == ">="
+
+        # Verify offline _score_distribution and runtime VerifiedLoadedModel parity across (below, equal, above)
+        reg = NativeModelRegistry(tmp_path / "reg_parity")
+        reg.register_model(res.manifest_path)
+        loaded = reg.load_verified_model(res.manifest_path, expected_os="windows", min_execution_mode="shadow")
+        assert loaded.threshold_value == thr
+        assert loaded.threshold_comparison == ">="
+
+        # Force exact float64 probe scores via probe_queue to verify (below, equal, above) decision parity at 1e-8 precision
+        probe_scores = np.array([thr - 1e-8, thr, thr + 1e-8], dtype=np.float64)
+        offline_dist = _score_distribution(probe_scores, thr, 1.0, comparison=">=")
+        assert offline_dist["alert_count"] == 2  # equal and above
+
+        sample_feat = dict(records[0].ordered_features)
+
+        probe_queue.extend(probe_scores.tolist())
+        with patch.object(IsolationForest, "decision_function", _fake_decision_function):
+            preds_ge = []
+            for _ in probe_scores:
+                _, pred, _, _ = loaded.score_feature_dict(sample_feat)
+                preds_ge.append(pred)
+        assert preds_ge == [False, True, True]
+
+        # Strict '>' calibration path when a tie cliff sits at q98 with a populated tail strictly above threshold
+        strict_val = np.concatenate([np.linspace(0.0, 0.4, 90), np.full(9, 0.5), np.array([0.85])], dtype=np.float64)
+        s_thr, s_diag = _calibrate_validation_threshold(strict_val, quantile=0.98, excess_tolerance=0.01)
+        assert s_thr == 0.5
+        assert s_diag["threshold_comparison"] == ">"
+        assert s_diag["threshold_calibration_status"] == "CALIBRATED_STRICT_GT"
+        assert s_diag["calibration_qualified"] is True
+        assert s_diag["val_strictly_above_count"] == 1
+        assert s_diag["val_observed_alert_rate"] == pytest.approx(0.01)
+
+        loaded.threshold_comparison = ">"
+        loaded.threshold_value = s_thr
+        probe_strict = np.array([s_thr - 1e-8, s_thr, s_thr + 1e-8], dtype=np.float64)
+        assert int(np.sum(probe_strict > s_thr)) == 1
+        probe_queue.extend(probe_strict.tolist())
+        with patch.object(IsolationForest, "decision_function", _fake_decision_function):
+            preds_gt = []
+            for _ in probe_strict:
+                _, pred, _, _ = loaded.score_feature_dict(sample_feat)
+                preds_gt.append(pred)
+        assert preds_gt == [False, False, True]
+
+    def test_w1a_saturation_ceiling_fails_closed_and_calibration_invariant_to_test(self, tmp_path):
+        from unittest.mock import patch
+        import numpy as np
+        from sklearn.ensemble import IsolationForest
+
+        # Deterministic stream with exact val=100 rows (2 warm + 98 ben_val_*) and modifiable test block
+        events, scenarios = _generate_supervised_multi_host_stream("windows")
+        t_val_base = 1_700_502_660.0
+        events = [e for e in events if not e["event_id"].startswith("ben_val_")]
+        for i in range(98):
+            events.append(_win_event(f"ben_val_{i}", t_val_base + i * 2.0, 4624, host="WINDOWS-H1", agent="agt-windows-1", ip="198.51.100.10"))
+        scenarios = [
+            NativeScenarioLabel(
+                scenario_id=s.scenario_id,
+                os_name=s.os_name,
+                start_epoch=s.start_epoch,
+                end_epoch=(t_val_base + 210.0) if s.scenario_id == "sc_val_benign" else s.end_epoch,
+                label_category=s.label_category,
+                label_source=s.label_source,
+                telemetry_origin=s.telemetry_origin,
+            )
+            for s in scenarios
+            if s.scenario_id != "sc_val_attack"
+        ]
+        records = build_native_dataset("windows", events, scenarios)
+        pol = QualificationPolicy(min_baseline_rows=10, min_time_span_seconds=900.0, embargo_seconds=900.0)
+
+        # Ceiling tie saturation: 90 scores below, 10 tied at max=0.5 (gt_count == 0 -> must NOT approve '>')
+        saturated_val = np.concatenate([np.linspace(0.0, 0.3, 90), np.full(10, 0.5)], dtype=np.float64)
+
+        def _make_dec_fn(test_scores_override: np.ndarray):
+            def _dec(self_if, X):
+                n = len(X)
+                if n == 100:
+                    return -saturated_val
+                if n == len(test_scores_override):
+                    return -test_scores_override
+                return -np.zeros((n,), dtype=np.float64)
+            return _dec
+
+        test_ben_count = sum(1 for r in records if r.scenario_id == "sc_test_benign" and r.can_predict)
+        t_scores_a = np.zeros((test_ben_count,), dtype=np.float64)
+        t_scores_b = np.full((test_ben_count,), 999.0, dtype=np.float64)
+
+        with patch.object(IsolationForest, "decision_function", _make_dec_fn(t_scores_a)):
+            res_a = train_native_isolation_forest(
+                records,
+                tmp_path / "sat_a",
+                IsolationForestConfig(os_name="windows", n_estimators=10),
+                qualification_policy=pol,
+            )
+        with patch.object(IsolationForest, "decision_function", _make_dec_fn(t_scores_b)):
+            res_b = train_native_isolation_forest(
+                records,
+                tmp_path / "sat_b",
+                IsolationForestConfig(os_name="windows", n_estimators=10),
+                qualification_policy=pol,
+            )
+
+        assert res_a.status == "NOT_QUALIFIED"
+        man = res_a.manifest
+        assert man["threshold_calibration_status"] == "TIE_SATURATED_REVIEW_REQUIRED"
+        assert man["validation_status"] == "NOT_QUALIFIED"
+        assert man["lifecycle_state"] == "EXPERIMENTAL"
+        assert man["permitted_execution_mode"] == "disabled"
+        assert man["threshold_policy"]["threshold_comparison"] == ">="
+
+        diag = man["evaluation_report"]["calibration_diagnostics"]
+        assert diag["val_sample_count"] == 100
+        assert diag["val_unique_score_count"] == 91
+        assert diag["val_tie_count_at_threshold"] == 10
+        assert diag["val_tie_rate_at_threshold"] == pytest.approx(0.1)
+        assert diag["val_strictly_above_count"] == 0
+        assert diag["target_benign_alert_rate"] == pytest.approx(0.02)
+        assert diag["max_acceptable_val_alert_rate"] == pytest.approx(0.03)
+        assert diag["val_observed_alert_rate"] == pytest.approx(0.1)
+
+        # Invariance check: drastically altering held-out test scores never alters val threshold/calibration
+        assert res_b.manifest["threshold_policy"] == man["threshold_policy"]
+        assert res_b.manifest["evaluation_report"]["calibration_diagnostics"] == diag
+        assert res_b.manifest["evaluation_report"]["test_distribution"]["alert_rate"] == 1.0
+        assert man["evaluation_report"]["test_distribution"]["alert_rate"] == 0.0
+
+    def test_w1a_registry_enforces_calibration_threshold_validation_and_safe_legacy(self, tmp_path):
+        events, scenarios = _generate_supervised_multi_host_stream("windows")
+        records = build_native_dataset("windows", events, scenarios)
+        pol = QualificationPolicy(min_baseline_rows=10, min_time_span_seconds=900.0, embargo_seconds=900.0)
+        res = train_native_isolation_forest(
+            records,
+            tmp_path / "base_if",
+            IsolationForestConfig(os_name="windows", n_estimators=20),
+            qualification_policy=pol,
+        )
+        assert res.status == "QUALIFIED"
+        base_manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+
+        reg = NativeModelRegistry(tmp_path / "reg_guard")
+
+        # 1. Invalid / missing / non-finite thresholds and comparison operators must fail closed
+        invalid_mutations = [
+            ("missing_val", lambda m: m["threshold_policy"].pop("threshold_value")),
+            ("nan_val", lambda m: m["threshold_policy"].__setitem__("threshold_value", float("nan"))),
+            ("inf_val", lambda m: m["threshold_policy"].__setitem__("threshold_value", float("inf"))),
+            ("bool_val", lambda m: m["threshold_policy"].__setitem__("threshold_value", True)),
+            ("str_val", lambda m: m["threshold_policy"].__setitem__("threshold_value", "0.5")),
+            ("bad_comp", lambda m: m["threshold_policy"].__setitem__("threshold_comparison", "==")),
+            ("null_comp", lambda m: m["threshold_policy"].__setitem__("threshold_comparison", None)),
+        ]
+        for label, mutator in invalid_mutations:
+            bad_m = json.loads(json.dumps(base_manifest))
+            mutator(bad_m)
+            bad_p = tmp_path / "base_if" / f"bad_{label}.json"
+            # json.dumps rejects allow_nan=False unless allow_nan=True (standard Python default writes NaN/Infinity)
+            bad_p.write_text(json.dumps(bad_m), encoding="utf-8")
+            with pytest.raises(ArtifactIntegrityError):
+                reg.load_verified_model(bad_p, expected_os="windows", min_execution_mode="shadow")
+
+        # 2. Tampering TIE_SATURATED_REVIEW_REQUIRED to SHADOW / shadow fails in load, register, and promote
+        sat_m = json.loads(json.dumps(base_manifest))
+        sat_m["model_id"] = "sat_blocked"
+        sat_m["threshold_calibration_status"] = "TIE_SATURATED_REVIEW_REQUIRED"
+        sat_m["threshold_policy"]["threshold_calibration_status"] = "TIE_SATURATED_REVIEW_REQUIRED"
+        sat_m["evaluation_report"]["threshold_calibration_status"] = "TIE_SATURATED_REVIEW_REQUIRED"
+        sat_m["evaluation_report"]["calibration_diagnostics"]["threshold_calibration_status"] = "TIE_SATURATED_REVIEW_REQUIRED"
+        sat_m["evaluation_report"]["calibration_diagnostics"]["calibration_qualified"] = False
+        sat_m["lifecycle_state"] = "SHADOW"
+        sat_m["permitted_execution_mode"] = "shadow"
+        sat_tampered_p = tmp_path / "base_if" / "sat_tampered.json"
+        sat_tampered_p.write_text(json.dumps(sat_m), encoding="utf-8")
+        with pytest.raises(ArtifactIntegrityError, match="calibration status"):
+            reg.load_verified_model(sat_tampered_p, expected_os="windows", min_execution_mode="shadow")
+        with pytest.raises(ArtifactIntegrityError, match="Cannot register model with calibration status"):
+            reg.register_model(sat_tampered_p)
+
+        # Registering as EXPERIMENTAL + disabled succeeds for audit, but promote_model -> SHADOW/QUALIFIED/APPROVED fails closed
+        sat_m["lifecycle_state"] = "EXPERIMENTAL"
+        sat_m["permitted_execution_mode"] = "disabled"
+        sat_m["validation_status"] = "NOT_QUALIFIED"
+        sat_exp_p = tmp_path / "base_if" / "sat_exp.json"
+        sat_exp_p.write_text(json.dumps(sat_m), encoding="utf-8")
+        reg.register_model(sat_exp_p)
+        with pytest.raises(ArtifactIntegrityError, match="failed calibration status"):
+            reg.promote_model("sat_blocked", "1.0.0", LifecycleState.SHADOW, "owner", "bypass try", "ref://1")
+        # Moving to REVIEW_REQUIRED for audit is allowed while remaining disabled, and QUALIFIED/APPROVED fails closed
+        rev_rec = reg.promote_model("sat_blocked", "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "ack", "ref://1")
+        assert rev_rec["permitted_execution_mode"] == "disabled"
+        with pytest.raises(ArtifactIntegrityError, match="failed calibration status"):
+            reg.promote_model("sat_blocked", "1.0.0", LifecycleState.QUALIFIED, "reviewer", "bypass", "ref://2")
+
+        # 3. Legacy pre-W1-A manifest compatibility without qualification bypass
+        legacy_ok = json.loads(json.dumps(base_manifest))
+        legacy_ok["model_id"] = "legacy_ok_if"
+        legacy_ok.pop("threshold_calibration_status", None)
+        legacy_ok["threshold_policy"].pop("threshold_calibration_status", None)
+        legacy_ok["threshold_policy"].pop("threshold_comparison", None)
+        legacy_ok["evaluation_report"].pop("threshold_comparison", None)
+        legacy_ok["evaluation_report"].pop("threshold_calibration_status", None)
+        legacy_ok["evaluation_report"].pop("calibration_diagnostics", None)
+        legacy_ok_p = tmp_path / "base_if" / "legacy_ok.json"
+        legacy_ok_p.write_text(json.dumps(legacy_ok), encoding="utf-8")
+        loaded_legacy = reg.load_verified_model(legacy_ok_p, expected_os="windows", min_execution_mode="shadow")
+        assert loaded_legacy.threshold_comparison == ">="
+
+        # Legacy IsolationForest with high validation alert_rate (e.g., B2's 10.28%) cannot enter SHADOW, QUALIFIED, APPROVED, or executable mode
+        legacy_b2 = json.loads(json.dumps(legacy_ok))
+        legacy_b2["model_id"] = "legacy_b2_high_fpr"
+        legacy_b2["evaluation_report"]["val_distribution"]["alert_rate"] = 0.102801
+        legacy_b2["evaluation_report"]["val_distribution"].pop("alert_count", None)
+        legacy_b2_shadow_p = tmp_path / "base_if" / "legacy_b2_shadow.json"
+        legacy_b2_shadow_p.write_text(json.dumps(legacy_b2), encoding="utf-8")
+        with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
+            reg.load_verified_model(legacy_b2_shadow_p, expected_os="windows", min_execution_mode="shadow")
+        with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
+            reg.register_model(legacy_b2_shadow_p)
+
+        # Registering legacy_b2 strictly as EXPERIMENTAL + disabled preserves audit without permitting SHADOW/QUALIFIED/APPROVED
+        legacy_b2["lifecycle_state"] = "EXPERIMENTAL"
+        legacy_b2["permitted_execution_mode"] = "disabled"
+        legacy_b2_exp_p = tmp_path / "base_if" / "legacy_b2_exp.json"
+        legacy_b2_exp_p.write_text(json.dumps(legacy_b2), encoding="utf-8")
+        reg.register_model(legacy_b2_exp_p)
+        with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
+            reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.SHADOW, "reviewer", "shadow bypass", "ref://b2")
+        b2_rev = reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "audit", "ref://b2")
+        assert b2_rev["permitted_execution_mode"] == "disabled"
+        with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
+            reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.QUALIFIED, "reviewer", "promote b2", "ref://b2")
+        with pytest.raises(ArtifactIntegrityError, match="Disallowed lifecycle transition|exceeds calibration budget"):
+            reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.APPROVED, "reviewer", "approve b2", "ref://b2")
+
+        # Stripping calibration metadata from a failed-calibration manifest must NOT bypass execution restrictions
+        stripped_partial = json.loads(json.dumps(sat_m))
+        stripped_partial["model_id"] = "stripped_partial"
+        stripped_partial["lifecycle_state"] = "SHADOW"
+        stripped_partial["permitted_execution_mode"] = "shadow"
+        stripped_partial.pop("threshold_calibration_status", None)
+        stripped_partial["threshold_policy"].pop("threshold_calibration_status", None)
+        stripped_partial["evaluation_report"]["calibration_diagnostics"] = {
+            "threshold_calibration_status": "TIE_SATURATED_REVIEW_REQUIRED",
+            "calibration_qualified": False,
+        }
+        stripped_partial_p = tmp_path / "base_if" / "stripped_partial.json"
+        stripped_partial_p.write_text(json.dumps(stripped_partial), encoding="utf-8")
+        with pytest.raises(ArtifactIntegrityError, match="TIE_SATURATED_REVIEW_REQUIRED|calibration"):
+            reg.load_verified_model(stripped_partial_p, expected_os="windows", min_execution_mode="shadow")
+
+        stripped_full = json.loads(json.dumps(base_manifest))
+        stripped_full["model_id"] = "stripped_full"
+        stripped_full.pop("threshold_calibration_status", None)
+        stripped_full["threshold_policy"].pop("threshold_calibration_status", None)
+        stripped_full["threshold_policy"].pop("threshold_comparison", None)
+        stripped_full["evaluation_report"].pop("threshold_calibration_status", None)
+        stripped_full["evaluation_report"].pop("calibration_diagnostics", None)
+        stripped_full["evaluation_report"].pop("threshold_comparison", None)
+        stripped_full["evaluation_report"]["val_distribution"]["alert_rate"] = 0.12
+        stripped_full["evaluation_report"]["val_distribution"].pop("alert_count", None)
+        stripped_full_p = tmp_path / "base_if" / "stripped_full.json"
+        stripped_full_p.write_text(json.dumps(stripped_full), encoding="utf-8")
+        with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
+            reg.load_verified_model(stripped_full_p, expected_os="windows", min_execution_mode="shadow")
+        with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
+            reg.register_model(stripped_full_p)
+
+        # Missing or invalid validation alert_rate / count evidence cannot qualify or execute a legacy IsolationForest
+        bad_evidence_cases = [
+            ("missing_eval", lambda m: m.__setitem__("evaluation_report", "not_a_dict")),
+            ("missing_val_dist", lambda m: m["evaluation_report"].pop("val_distribution")),
+            ("null_rate", lambda m: m["evaluation_report"]["val_distribution"].__setitem__("alert_rate", None)),
+            ("nan_rate", lambda m: m["evaluation_report"]["val_distribution"].__setitem__("alert_rate", float("nan"))),
+            ("zero_count", lambda m: m["evaluation_report"]["val_distribution"].__setitem__("count", 0)),
+            ("inconsistent_count", lambda m: (m["evaluation_report"]["val_distribution"].__setitem__("alert_rate", 0.0), m["evaluation_report"]["val_distribution"].__setitem__("alert_count", 25))),
+        ]
+        for label, mut in bad_evidence_cases:
+            bad_ev = json.loads(json.dumps(legacy_ok))
+            bad_ev["model_id"] = f"legacy_{label}"
+            mut(bad_ev)
+            bad_ev_p = tmp_path / "base_if" / f"legacy_{label}.json"
+            bad_ev_p.write_text(json.dumps(bad_ev), encoding="utf-8")
+            with pytest.raises(ArtifactIntegrityError):
+                reg.load_verified_model(bad_ev_p, expected_os="windows", min_execution_mode="shadow")
+
+        # Legacy NOT_QUALIFIED manifest still cannot bypass into load_verified_model or promote
+        legacy_nq = json.loads(json.dumps(legacy_ok))
+        legacy_nq["model_id"] = "legacy_nq"
+        legacy_nq["validation_status"] = "NOT_QUALIFIED"
+        legacy_nq_p = tmp_path / "base_if" / "legacy_nq.json"
+        legacy_nq_p.write_text(json.dumps(legacy_nq), encoding="utf-8")
+        reg.register_model(legacy_nq_p)
+        legacy_nq_rev = reg.promote_model("legacy_nq", "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "audit", "ref://nq")
+        assert legacy_nq_rev["permitted_execution_mode"] == "disabled"
+        with pytest.raises(ArtifactIntegrityError, match="Cannot promote NOT_QUALIFIED"):
+            reg.promote_model("legacy_nq", "1.0.0", LifecycleState.QUALIFIED, "reviewer", "bypass", "ref://nq")
+        legacy_nq_prod = json.loads(json.dumps(legacy_nq))
+        legacy_nq_prod["lifecycle_state"] = "APPROVED"
+        legacy_nq_prod_p = tmp_path / "base_if" / "legacy_nq_prod.json"
+        legacy_nq_prod_p.write_text(json.dumps(legacy_nq_prod), encoding="utf-8")
+        with pytest.raises(ArtifactIntegrityError, match="Production execution requires validation_status=QUALIFIED"):
+            reg.load_verified_model(legacy_nq_prod_p, expected_os="windows", min_execution_mode="production")
+
+    def test_w1a_end_to_end_export_propagation_for_iforest_and_xgboost_and_anti_fallback(self, tmp_path):
+        from ml.native_ml import (
+            train_native_isolation_forest_from_export,
+            train_native_xgboost_from_export,
+        )
+        from ml.native_ml.export_adapter import load_endpoint_exports_readonly
+
+        events, scenarios = _generate_supervised_multi_host_stream("windows")
+        # Partition chronological stream cleanly across 3 rotated shards (.2 -> .1 -> active)
+        shard_2 = [e for e in events if e["timestamp"] < _iso(1_700_502_000.0)]
+        shard_1 = [e for e in events if _iso(1_700_502_000.0) <= e["timestamp"] < _iso(1_700_504_500.0)]
+        shard_0 = [e for e in events if e["timestamp"] >= _iso(1_700_504_500.0)]
+        assert shard_2 and shard_1 and shard_0
+
+        exp_dir = tmp_path / "e2e_multi_shard"
+        primary = self._write_shard_series(
+            exp_dir,
+            [
+                ("normalized_events.jsonl.2", shard_2),
+                ("normalized_events.jsonl.1", shard_1),
+                ("normalized_events.jsonl", shard_0),
+            ],
+        )
+        sess_json = [
+            {
+                "session_id": s.scenario_id,
+                "os_name": s.os_name,
+                "host_identity": "",
+                "agent_id": "",
+                "activity_class": (
+                    "verified_benign"
+                    if s.label_category == LabelCategory.VERIFIED_BENIGN
+                    else "verified_positive_controlled_attack"
+                ),
+                "start_timestamp_utc": _iso(s.start_epoch),
+                "end_timestamp_utc": _iso(s.end_epoch),
+                "expected_channels": ["Security"],
+                "ground_truth_provenance": s.label_source,
+                "independent_evidence_ref": f"lab://{s.scenario_id}",
+            }
+            for s in scenarios
+        ]
+        sess_path = tmp_path / "e2e_sessions.json"
+        sess_path.write_text(json.dumps({"sessions": sess_json}), encoding="utf-8")
+
+        loaded_events, meta = load_endpoint_exports_readonly(primary, expected_os="windows", source_format="jsonl")
+        full_sha = meta["export_sha256"]
+        active_sha = meta["active_file_sha256"]
+        assert full_sha != active_sha
+        assert meta["export_sha256_scope"] == "ordered_shard_series"
+        assert meta["fingerprint_algorithm"] == "sha256_ordered_shard_stream_v1"
+
+        pol = QualificationPolicy(
+            min_baseline_rows=10,
+            min_supervised_positives_per_split=4,
+            min_supervised_benign_per_split=6,
+            min_distinct_hosts_supervised=2,
+            min_time_span_seconds=900.0,
+            embargo_seconds=900.0,
+        )
+
+        # 1. End-to-end IsolationForest export -> qualification -> manifest provenance propagation
+        if_res = train_native_isolation_forest_from_export(
+            primary,
+            output_dir=tmp_path / "e2e_if_out",
+            config=IsolationForestConfig(os_name="windows", n_estimators=20),
+            sessions_json_path=sess_path,
+            qualification_policy=pol,
+        )
+        assert if_res.status == "QUALIFIED"
+        for src in (if_res.manifest, if_res.manifest["qualification_report"]):
+            assert (src.get("dataset_sha256") or src.get("data_sha256")) == full_sha
+        assert if_res.manifest["dataset_sha256_scope"] == "ordered_shard_series"
+        assert if_res.manifest["dataset_fingerprint_algorithm"] == "sha256_ordered_shard_stream_v1"
+        assert if_res.manifest["active_file_sha256"] == active_sha
+        assert if_res.manifest["dataset_shard_count"] == 3
+
+        # 2. End-to-end XGBoost export -> qualification -> manifest provenance propagation
+        xgb_res = train_native_xgboost_from_export(
+            primary,
+            output_dir=tmp_path / "e2e_xgb_out",
+            config=NativeXGBoostConfig(os_name="windows", n_estimators=20, max_depth=3),
+            sessions_json_path=sess_path,
+            qualification_policy=pol,
+        )
+        assert xgb_res.status == "QUALIFIED"
+        assert xgb_res.manifest["dataset_sha256"] == full_sha
+        assert xgb_res.manifest["qualification_report"]["data_sha256"] == full_sha
+        assert xgb_res.manifest["dataset_sha256_scope"] == "ordered_shard_series"
+        assert xgb_res.manifest["dataset_fingerprint_algorithm"] == "sha256_ordered_shard_stream_v1"
+        assert xgb_res.manifest["active_file_sha256"] == active_sha
+        assert xgb_res.manifest["dataset_shard_count"] == 3
+
+        # 3. Anti-fallback enforcement: active-file-only sha or scope='single_file' on multi-shard export must fail closed
+        recs = build_native_dataset("windows", loaded_events, scenarios)
+        with pytest.raises(ValueError, match="active_file_sha256 fallback"):
+            train_native_isolation_forest(
+                recs,
+                tmp_path / "reject_if_active",
+                IsolationForestConfig(os_name="windows", n_estimators=10),
+                qualification_policy=pol,
+                dataset_sha256=active_sha,
+                export_metadata=meta,
+            )
+        with pytest.raises(ValueError, match="active_file_sha256 fallback"):
+            train_native_xgboost(
+                recs,
+                tmp_path / "reject_xgb_active",
+                NativeXGBoostConfig(os_name="windows", n_estimators=10, max_depth=3),
+                qualification_policy=pol,
+                dataset_sha256=active_sha,
+                export_metadata=meta,
+            )
+
+        bad_meta = dict(meta)
+        bad_meta["export_sha256"] = active_sha
+        with pytest.raises(ValueError, match="Refusing active-file-only"):
+            train_native_isolation_forest(
+                recs,
+                tmp_path / "reject_bad_meta",
+                IsolationForestConfig(os_name="windows", n_estimators=10),
+                qualification_policy=pol,
+                export_metadata=bad_meta,
+            )
+        bad_scope_meta = dict(meta)
+        bad_scope_meta["export_sha256_scope"] = "single_file"
+        with pytest.raises(ValueError, match="ordered_shard_series"):
+            train_native_xgboost(
+                recs,
+                tmp_path / "reject_bad_scope",
+                NativeXGBoostConfig(os_name="windows", n_estimators=10, max_depth=3),
+                qualification_policy=pol,
+                export_metadata=bad_scope_meta,
+            )
+
+        # 4. Missing shard triggers fail-closed NOT_QUALIFIED with no model emitted
+        miss_dir = tmp_path / "e2e_missing_shard"
+        miss_primary = self._write_shard_series(
+            miss_dir,
+            [
+                ("normalized_events.jsonl.2", shard_2),
+                ("normalized_events.jsonl.1", shard_1),
+                ("normalized_events.jsonl", shard_0),
+            ],
+        )
+        (miss_dir / "normalized_events.jsonl.1").unlink()
+        fail_res = train_native_isolation_forest_from_export(
+            miss_primary,
+            output_dir=tmp_path / "e2e_fail_out",
+            config=IsolationForestConfig(os_name="windows", n_estimators=10),
+            sessions_json_path=sess_path,
+            qualification_policy=pol,
+        )
+        assert fail_res.status == "NOT_QUALIFIED"
+        assert fail_res.model_path is None

@@ -21,6 +21,8 @@ from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+FINGERPRINT_ALGORITHM_V1 = "sha256_ordered_shard_stream_v1"
+
 
 def backup_sqlite_readonly(src_db_path: Path, dst_db_path: Path) -> Dict[str, Any]:
     """
@@ -235,7 +237,10 @@ def load_endpoint_exports_readonly(
     if not path.is_file():
         raise FileNotFoundError(f"Endpoint export file not found: {path}")
 
-    file_sha = _sha256_file(path)
+    active_file_sha = _sha256_file(path)
+    export_sha = active_file_sha
+    export_sha_scope = "single_file"
+    fingerprint_algorithm = FINGERPRINT_ALGORITHM_V1
 
     fmt = source_format.strip().lower()
     if fmt == "auto":
@@ -248,13 +253,14 @@ def load_endpoint_exports_readonly(
     transfer_incompleteness_reasons: List[str] = []
 
     if fmt == "outbox_db":
+        export_sha_scope = "single_sqlite_file"
         byte_size = path.stat().st_size
         verified_file_hashes.append(
             {
                 "filename": path.name,
                 "byte_size": byte_size,
                 "line_count": None,
-                "sha256": file_sha,
+                "sha256": active_file_sha,
             }
         )
         uri = f"{path.as_uri()}?mode=ro"
@@ -284,9 +290,30 @@ def load_endpoint_exports_readonly(
             conn.close()
     elif fmt == "jsonl":
         series_paths = _discover_jsonl_series(path)
+        export_sha_scope = "single_file" if len(series_paths) == 1 else "ordered_shard_series"
+        prefix = f"{path.name}."
+        rotated_suffixes = [
+            int(fp.name[len(prefix) :])
+            for fp in series_paths[:-1]
+            if fp.name.startswith(prefix) and fp.name[len(prefix) :].isdigit()
+        ]
+        if rotated_suffixes:
+            expected_seq = list(range(max(rotated_suffixes), 0, -1))
+            if rotated_suffixes != expected_seq:
+                transfer_incompleteness_reasons.append("missing_rotated_shard_sequence")
+
+        series_hasher = hashlib.sha256()
         byte_size = 0
         for fp in series_paths:
-            f_sha = _sha256_file(fp)
+            fp_hasher = hashlib.sha256()
+            with open(fp, "rb") as bf:
+                while True:
+                    chunk = bf.read(65536)
+                    if not chunk:
+                        break
+                    fp_hasher.update(chunk)
+                    series_hasher.update(chunk)
+            f_sha = fp_hasher.hexdigest()
             f_sz = fp.stat().st_size
             byte_size += f_sz
             f_lines = 0
@@ -308,6 +335,7 @@ def load_endpoint_exports_readonly(
                     "sha256": f_sha,
                 }
             )
+        export_sha = series_hasher.hexdigest()
         sidecar_meta, sidecar_path, sidecar_err = _load_capture_sidecar(path)
         if sidecar_err:
             transfer_incompleteness_reasons.append(sidecar_err)
@@ -317,10 +345,13 @@ def load_endpoint_exports_readonly(
             disk_by_name = {entry["filename"]: entry for entry in verified_file_hashes}
             expected_retained = sidecar_meta.get("retained_files")
             if isinstance(expected_retained, list) and expected_retained:
+                expected_names = set()
                 for exp_entry in expected_retained:
                     if not isinstance(exp_entry, dict):
                         continue
                     fname = str(exp_entry.get("filename") or "")
+                    if fname:
+                        expected_names.add(fname)
                     disk_entry = disk_by_name.get(fname)
                     if disk_entry is None:
                         transfer_incompleteness_reasons.append(f"missing_retained_file:{fname}")
@@ -331,6 +362,9 @@ def load_endpoint_exports_readonly(
                         transfer_incompleteness_reasons.append(f"line_count_mismatch:{fname}")
                     if exp_entry.get("sha256") and str(exp_entry["sha256"]) != str(disk_entry["sha256"]):
                         transfer_incompleteness_reasons.append(f"sha256_mismatch:{fname}")
+                for fname in sorted(disk_by_name):
+                    if fname not in expected_names:
+                        transfer_incompleteness_reasons.append(f"unexpected_retained_file:{fname}")
             if (
                 int(sidecar_meta.get("rotation_count") or 0) == 0
                 and int(sidecar_meta.get("expired_files_removed_count") or 0) == 0
@@ -417,7 +451,10 @@ def load_endpoint_exports_readonly(
 
     meta: Dict[str, Any] = {
         "export_path": str(path),
-        "export_sha256": file_sha,
+        "export_sha256": export_sha,
+        "active_file_sha256": active_file_sha,
+        "export_sha256_scope": export_sha_scope,
+        "fingerprint_algorithm": fingerprint_algorithm,
         "data_volume_bytes": byte_size,
         "verified_file_hashes": verified_file_hashes,
         "capture_metadata_path": str(sidecar_path) if sidecar_path else None,
@@ -455,3 +492,84 @@ def load_endpoint_exports_readonly(
         ),
     }
     return adapted, meta
+
+
+def resolve_export_dataset_provenance(
+    *,
+    dataset_sha256: Optional[str] = None,
+    dataset_sha256_scope: Optional[str] = None,
+    dataset_fingerprint_algorithm: Optional[str] = None,
+    export_metadata: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Validate and propagate complete export dataset fingerprint, scope, and algorithm
+    metadata into qualification and model manifests. Rejects silent active-file-only
+    fallback on multi-shard exports.
+    """
+    if export_metadata is None:
+        if dataset_sha256_scope == "ordered_shard_series" and not (dataset_sha256 and str(dataset_sha256).strip()):
+            raise ValueError("ordered_shard_series scope requires a non-empty dataset_sha256")
+        return {
+            "dataset_sha256": dataset_sha256,
+            "dataset_sha256_scope": dataset_sha256_scope,
+            "dataset_fingerprint_algorithm": dataset_fingerprint_algorithm,
+            "active_file_sha256": None,
+            "dataset_shard_count": None,
+        }
+
+    exp_sha = str(export_metadata.get("export_sha256") or "").strip()
+    active_sha = str(export_metadata.get("active_file_sha256") or "").strip() or None
+    exp_scope = str(export_metadata.get("export_sha256_scope") or "").strip() or None
+    exp_algo = str(export_metadata.get("fingerprint_algorithm") or "").strip() or None
+    verified_hashes = export_metadata.get("verified_file_hashes") or []
+    shard_count = len(verified_hashes) if isinstance(verified_hashes, list) and verified_hashes else 1
+    rotation_count = int(export_metadata.get("rotation_count") or 0)
+    is_multi_shard = shard_count > 1 or rotation_count > 0 or exp_scope == "ordered_shard_series"
+
+    if not exp_sha:
+        raise ValueError("export_metadata missing export_sha256")
+
+    if is_multi_shard:
+        if exp_scope != "ordered_shard_series":
+            raise ValueError(
+                f"Multi-shard export requires export_sha256_scope='ordered_shard_series', got {exp_scope!r}"
+            )
+        if exp_algo != FINGERPRINT_ALGORITHM_V1:
+            raise ValueError(
+                f"Multi-shard export requires fingerprint_algorithm={FINGERPRINT_ALGORITHM_V1!r}, got {exp_algo!r}"
+            )
+        if active_sha and isinstance(verified_hashes, list) and len(verified_hashes) > 1:
+            prior_bytes = sum(
+                int(entry.get("byte_size") or 0)
+                for entry in verified_hashes[:-1]
+                if isinstance(entry, Mapping)
+            )
+            if prior_bytes > 0 and exp_sha == active_sha:
+                raise ValueError(
+                    "Refusing active-file-only dataset fingerprint on multi-shard export"
+                )
+
+    if dataset_sha256 is not None and str(dataset_sha256).strip() != exp_sha:
+        if is_multi_shard and active_sha and str(dataset_sha256).strip() == active_sha:
+            raise ValueError("Refusing active_file_sha256 fallback on multi-shard export")
+        raise ValueError(
+            f"Explicit dataset_sha256 {dataset_sha256!r} mismatches export_metadata.export_sha256 {exp_sha!r}"
+        )
+
+    if dataset_sha256_scope is not None and exp_scope is not None and dataset_sha256_scope != exp_scope:
+        raise ValueError(
+            f"Explicit dataset_sha256_scope {dataset_sha256_scope!r} mismatches export_metadata {exp_scope!r}"
+        )
+    if dataset_fingerprint_algorithm is not None and exp_algo is not None and dataset_fingerprint_algorithm != exp_algo:
+        raise ValueError(
+            "Explicit dataset_fingerprint_algorithm "
+            f"{dataset_fingerprint_algorithm!r} mismatches export_metadata {exp_algo!r}"
+        )
+
+    return {
+        "dataset_sha256": exp_sha,
+        "dataset_sha256_scope": dataset_sha256_scope or exp_scope,
+        "dataset_fingerprint_algorithm": dataset_fingerprint_algorithm or exp_algo,
+        "active_file_sha256": active_sha,
+        "dataset_shard_count": shard_count,
+    }

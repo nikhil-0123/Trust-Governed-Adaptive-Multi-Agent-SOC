@@ -49,11 +49,13 @@ from .models_iforest import (
     IsolationForestConfig,
     IsolationForestTrainResult,
     train_native_isolation_forest,
+    train_native_isolation_forest_from_export,
 )
 from .models_xgb import (
     NativeXGBoostConfig,
     NativeXGBoostTrainResult,
     train_native_xgboost,
+    train_native_xgboost_from_export,
 )
 from .qualification import (
     LabelCategory,
@@ -123,9 +125,11 @@ __all__ = [
     "IsolationForestConfig",
     "IsolationForestTrainResult",
     "train_native_isolation_forest",
+    "train_native_isolation_forest_from_export",
     "NativeXGBoostConfig",
     "NativeXGBoostTrainResult",
     "train_native_xgboost",
+    "train_native_xgboost_from_export",
     "ArtifactIntegrityError",
     "LifecycleState",
     "VerifiedLoadedModel",
