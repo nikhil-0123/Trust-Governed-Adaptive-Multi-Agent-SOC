@@ -21,6 +21,14 @@ from app.epoch_governance import (
     allocate_recovery_epoch,
     get_conflicts_query
 )
+from app.ml_ingestion import (
+    enforce_ml_transport_security,
+    ingest_ml_batch_transactional,
+    load_ml_ingestion_limits,
+    ml_ingestion_rate_limiter,
+    read_bounded_request_body,
+)
+from app.models import MLVectorBatchResponseV1
 
 logger = logging.getLogger(__name__)
 
@@ -1607,6 +1615,40 @@ class AnalystFeedbackRequest(BaseModel):
     source_ref: str = Field(..., min_length=1)
     incident_id: Optional[str] = None
     notes: Optional[str] = None
+
+
+@app.post("/api/v1/ml/observations", response_model=MLVectorBatchResponseV1)
+async def ingest_ml_observations(
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    auth_agent_id, _ = derive_authenticated_agent(authorization)
+    enforce_ml_transport_security(request)
+
+    limits = load_ml_ingestion_limits()
+    allowed, retry_after, rate_reason = ml_ingestion_rate_limiter.check_and_record(
+        auth_agent_id,
+        agent_limit=limits.agent_rpm,
+        global_limit=limits.global_rpm,
+        max_tracked_agents=limits.rate_limit_max_agents,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=rate_reason,
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    raw_bytes = await read_bounded_request_body(request)
+    status_code, resp_data = await asyncio.to_thread(
+        ingest_ml_batch_transactional,
+        db,
+        raw_bytes,
+        authenticated_agent_id=auth_agent_id,
+        limits=limits,
+    )
+    return JSONResponse(status_code=status_code, content=resp_data)
 
 
 @app.get("/api/v1/ml/shadow-scores")

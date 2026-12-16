@@ -484,6 +484,125 @@ def init_db():
             END;
         ''')
 
+        # W1-D: Isolated Central ML Vector Transport Storage & Replay Ledger
+        # Strictly separated from operational `events`, `incidents`, `assessments`, and `endpoint_commands`.
+        for shadow_col_def in (
+            "observation_id TEXT",
+            "model_revision TEXT",
+            "extractor_revision TEXT",
+            "scoring_source TEXT NOT NULL DEFAULT 'detection_event_fallback'",
+            "coverage_status TEXT NOT NULL DEFAULT 'FULL_COVERAGE'",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE ml_shadow_scores ADD COLUMN {shadow_col_def}")
+            except sqlite3.OperationalError:
+                pass
+        conn.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_ml_shadow_obs_model_rev
+            ON ml_shadow_scores(observation_id, model_id, model_version, COALESCE(model_revision, ''))
+            WHERE observation_id IS NOT NULL
+        ''')
+        conn.execute('''
+            CREATE INDEX IF NOT EXISTS idx_ml_shadow_src_agent
+            ON ml_shadow_scores(agent_id, source_event_id, model_id, model_version)
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_feature_vectors (
+                observation_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                source_event_id TEXT NOT NULL,
+                detection_event_id TEXT,
+                observation_kind TEXT NOT NULL,
+                feature_schema_version TEXT NOT NULL,
+                extractor_revision TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                channel_epoch INTEGER,
+                observed_at_utc TEXT NOT NULL,
+                observed_epoch REAL NOT NULL,
+                event_family TEXT NOT NULL,
+                can_predict INTEGER NOT NULL,
+                rule_triggered INTEGER NOT NULL DEFAULT 0,
+                rule_detection_types_json TEXT NOT NULL,
+                feature_vector_json TEXT NOT NULL,
+                availability_flags_json TEXT NOT NULL,
+                unavailable_reasons_json TEXT NOT NULL,
+                telemetry_origin_assertion TEXT NOT NULL,
+                execution_mode_assertion TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                shadow_status TEXT NOT NULL DEFAULT 'PENDING',
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ml_vectors_status_time '
+            'ON ml_feature_vectors(shadow_status, observed_epoch, observation_id)'
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ml_vectors_agent_src '
+            'ON ml_feature_vectors(agent_id, source_event_id)'
+        )
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_vector_dedup_ledger (
+                observation_id TEXT PRIMARY KEY,
+                agent_id TEXT NOT NULL,
+                payload_hash TEXT NOT NULL,
+                observed_epoch REAL NOT NULL,
+                first_seen_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ml_dedup_epoch ON ml_vector_dedup_ledger(observed_epoch)'
+        )
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_vector_conflicts (
+                conflict_id TEXT PRIMARY KEY,
+                observation_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                payload_a TEXT NOT NULL,
+                payload_a_hash TEXT NOT NULL,
+                payload_b TEXT NOT NULL,
+                payload_b_hash TEXT NOT NULL,
+                detected_at TEXT NOT NULL
+            )
+        ''')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ml_vector_conflicts_obs ON ml_vector_conflicts(observation_id)'
+        )
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS ml_transport_gaps (
+                gap_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                gap_kind TEXT NOT NULL,
+                gap_start_utc TEXT,
+                gap_end_utc TEXT,
+                dropped_count INTEGER NOT NULL DEFAULT 0,
+                reason TEXT NOT NULL,
+                reported_at_utc TEXT NOT NULL,
+                PRIMARY KEY (agent_id, gap_id)
+            )
+        ''')
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ml_gaps_reported ON ml_transport_gaps(reported_at_utc)'
+        )
+        conn.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS ml_storage_watermarks (
+                scope TEXT PRIMARY KEY,
+                min_accepted_observed_epoch REAL NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            '''
+        )
+
         conn.commit()
 
     finally:

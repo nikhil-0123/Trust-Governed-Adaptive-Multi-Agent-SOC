@@ -1,11 +1,16 @@
 import os
 import logging
+import socket
 import time
 import dataclasses
 from typing import List, Optional, Dict, Any
 from config.settings import config
 from normalizer.windows_event_normalizer import WindowsEventNormalizer
 from detection.detector import DetectionEngine
+from detection.native_features import (
+    WindowsNativeFeatureExtractor,
+    sort_windows_events_deterministically,
+)
 from output.builder import DetectionEventBuilder
 from output.writer import DetectionEventWriter, NormalizedObservationExporter
 from core.agent_identity import AgentIdentity
@@ -20,6 +25,13 @@ from transport.delivery import DeliveryManager
 from transport.filter import ImportantEventFilter
 from transport.worker import DeliveryWorker
 from transport.heartbeat import HeartbeatWorker
+from transport.ml_outbox import MLOutbox, build_wire_observation, utc_now_iso
+from transport.ml_client import (
+    MLTransportClient,
+    MLDeliveryManager,
+    MLDeliveryWorker,
+    sanitize_ml_error,
+)
 
 
 @dataclasses.dataclass
@@ -189,6 +201,247 @@ class WindowsDetectionPipeline:
             channel_health_provider=self.get_channel_health_summaries
         )
 
+        # Isolated Native ML Vector Transport (W1-D.2, disabled by default)
+        self.ml_transport_enabled = (
+            bool(getattr(config, "windows_ml_transport_enabled", False))
+            and self.execution_mode != "EVALUATION"
+        )
+        self.native_feature_extractor: Optional[WindowsNativeFeatureExtractor] = None
+        self.ml_outbox: Optional[MLOutbox] = None
+        self.ml_client: Optional[MLTransportClient] = None
+        self.ml_delivery_manager: Optional[MLDeliveryManager] = None
+        self.ml_delivery_worker: Optional[MLDeliveryWorker] = None
+        self._ml_init_error: Optional[str] = None
+        self._ml_poll_buffer: Optional[List[Dict[str, Any]]] = None
+        self._ml_reorder_buffer: List[Dict[str, Any]] = []
+        self._ml_max_seen_epoch: float = 0.0
+        default_holdback = 2.0 if self.execution_mode in ("PRODUCTION", "DEMONSTRATION") else 0.0
+        self._ml_reorder_holdback_seconds: float = float(
+            getattr(config, "windows_ml_reorder_holdback_seconds", default_holdback)
+        )
+        self._ml_reorder_buffer_max_items: int = int(
+            getattr(config, "windows_ml_reorder_buffer_max_items", 2000)
+        )
+
+        if self.ml_transport_enabled:
+            self._init_ml_transport()
+
+    def _init_ml_transport(self) -> None:
+        raw_agent_token = getattr(config, "soc_agent_api_token", "") or ""
+        try:
+            self.native_feature_extractor = WindowsNativeFeatureExtractor(
+                max_events_per_host=int(getattr(config, "windows_ml_extractor_max_events_per_host", 20000)),
+                max_dedup_cache=int(getattr(config, "windows_ml_extractor_max_dedup_cache", 50000)),
+                retention_seconds=float(getattr(config, "windows_ml_extractor_retention_seconds", 900.0)),
+                max_gap_records_per_host=int(getattr(config, "windows_ml_extractor_max_gaps_per_host", 256)),
+            )
+            self.ml_outbox = MLOutbox(
+                config.ml_outbox_db_path,
+                self.logger,
+                max_pending=int(getattr(config, "windows_ml_outbox_max_pending", 10000)),
+                max_db_bytes=int(getattr(config, "windows_ml_outbox_max_db_bytes", 64 * 1024 * 1024)),
+                max_gaps=int(getattr(config, "windows_ml_outbox_max_gaps", 2000)),
+                retention_hours=int(getattr(config, "windows_ml_outbox_retention_hours", 24)),
+                max_delivered_rows=int(getattr(config, "windows_ml_outbox_max_delivered_rows", 20000)),
+                max_quarantined_rows=int(getattr(config, "windows_ml_outbox_max_quarantined_rows", 2000)),
+                busy_timeout_ms=int(getattr(config, "outbox_busy_timeout_ms", 5000)),
+                synchronous_mode=str(getattr(config, "outbox_synchronous_mode", "NORMAL")),
+                wal_autocheckpoint=int(getattr(config, "windows_ml_outbox_wal_autocheckpoint", 500)),
+                max_wal_bytes=int(getattr(config, "windows_ml_outbox_max_wal_bytes", 8 * 1024 * 1024)),
+            )
+            self.ml_client = MLTransportClient(
+                url=getattr(config, "soc_ml_observations_url", "http://127.0.0.1:8000/api/v1/ml/observations"),
+                agent_id=self.identity.agent_id,
+                api_token=raw_agent_token,
+                logger=self.logger,
+                execution_mode=self.execution_mode,
+                timeout_seconds=float(getattr(config, "windows_ml_transport_timeout_seconds", 10.0)),
+            )
+            self.ml_delivery_manager = MLDeliveryManager(
+                outbox=self.ml_outbox,
+                client=self.ml_client,
+                logger=self.logger,
+                agent_id=self.identity.agent_id,
+                telemetry_origin=getattr(config, "windows_ml_telemetry_origin", "authorized_controlled_test"),
+                execution_mode=self.execution_mode,
+                batch_size=int(getattr(config, "windows_ml_transport_batch_size", 50)),
+                gap_batch_size=int(getattr(config, "windows_ml_transport_gap_batch_size", 25)),
+                max_retries=int(getattr(config, "windows_ml_transport_max_retries", 10)),
+                min_send_interval_seconds=float(getattr(config, "windows_ml_transport_min_send_interval_seconds", 0.1)),
+            )
+            self.ml_delivery_worker = MLDeliveryWorker(
+                delivery_manager=self.ml_delivery_manager,
+                logger=self.logger,
+                poll_interval=float(getattr(config, "windows_ml_transport_poll_interval_seconds", 2.0)),
+            )
+            self.logger.info(
+                "Isolated Native ML transport initialized "
+                f"(extractor_revision={self.native_feature_extractor.extractor_revision[:12]}...)."
+            )
+        except Exception as e:
+            sanitized = sanitize_ml_error(e, raw_agent_token)
+            self._ml_init_error = sanitized
+            self.ml_transport_enabled = False
+            self.ml_client = None
+            self.ml_delivery_manager = None
+            self.ml_delivery_worker = None
+            self.logger.warning(
+                f"Isolated Native ML transport disabled due to configuration/init error "
+                f"(operational detection unaffected): {sanitized}"
+            )
+
+    def _canonical_ml_channel(self, channel_name: str) -> str:
+        low = str(channel_name or "").strip().lower()
+        if low in ("sysmon", "microsoft-windows-sysmon/operational"):
+            return getattr(config, "windows_sysmon_log_name", "Microsoft-Windows-Sysmon/Operational")
+        if low == "system":
+            return getattr(config, "windows_system_log_name", "System")
+        if low == "security":
+            return getattr(config, "windows_security_log_name", "Security")
+        return str(channel_name or "Security")
+
+    def _local_hostname(self) -> str:
+        if hasattr(self.identity, "get_hostname"):
+            h = self.identity.get_hostname()
+            if h:
+                return str(h)
+        return str(getattr(self.identity, "hostname", None) or socket.gethostname() or "localhost")
+
+    def _record_ml_source_gap(
+        self,
+        channel_name: str,
+        *,
+        reason: str,
+        gap_kind: str = "source_collection_gap",
+    ) -> None:
+        if not self.ml_transport_enabled:
+            return
+        try:
+            now_ep = time.time()
+            now_iso = utc_now_iso()
+            canon_ch = self._canonical_ml_channel(channel_name)
+            if self.native_feature_extractor is not None and gap_kind in ("source_collection_gap", "restart_recovery"):
+                hosts = set(self.native_feature_extractor._watermarks.keys()) | {self._local_hostname()}
+                for host in hosts:
+                    self.native_feature_extractor.notify_source_gap(
+                        host,
+                        now_ep,
+                        now_ep,
+                        reason=reason,
+                        channel="*" if channel_name == "*" else canon_ch,
+                    )
+            if self.ml_outbox is not None:
+                self.ml_outbox.record_gap(
+                    channel=canon_ch if channel_name != "*" else "Security",
+                    gap_kind=gap_kind,
+                    gap_start_utc=now_iso,
+                    gap_end_utc=now_iso,
+                    dropped_count=0,
+                    reason=reason,
+                )
+        except Exception as e:
+            self.logger.warning(f"Failed to record ML source gap (operational pipeline unaffected): {e}")
+
+    def request_shutdown(self) -> None:
+        """Cooperative shutdown signal so in-flight batch/ML flushes finish before teardown."""
+        self._shutdown_requested = True
+
+    @staticmethod
+    def _ml_event_epoch(ev: Dict[str, Any]) -> float:
+        ts = ev.get("timestamp")
+        if isinstance(ts, (int, float)):
+            return float(ts)
+        if isinstance(ts, str) and ts.strip():
+            try:
+                from datetime import datetime, timezone
+                dt = datetime.fromisoformat(ts.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp()
+            except ValueError:
+                pass
+        return time.time()
+
+    def _flush_ml_items(self, items: List[Dict[str, Any]], *, flush_all: bool = False) -> None:
+        if not self.ml_transport_enabled:
+            return
+        if self.native_feature_extractor is None or self.ml_outbox is None:
+            return
+        try:
+            now_mono = time.monotonic()
+            for item in items:
+                ev = item["event"]
+                ep = self._ml_event_epoch(ev)
+                if ep > self._ml_max_seen_epoch:
+                    self._ml_max_seen_epoch = ep
+                self._ml_reorder_buffer.append(
+                    {
+                        "event": ev,
+                        "rule_triggered": bool(item.get("rule_triggered", False)),
+                        "rule_detection_types": list(item.get("rule_detection_types") or []),
+                        "epoch": ep,
+                        "added_mono": now_mono,
+                    }
+                )
+
+            if not self._ml_reorder_buffer:
+                return
+
+            holdback = max(0.0, self._ml_reorder_holdback_seconds)
+            if flush_all or holdback <= 0.0:
+                ready_items = self._ml_reorder_buffer
+                self._ml_reorder_buffer = []
+            else:
+                cutoff_epoch = self._ml_max_seen_epoch - holdback
+                ready_items = []
+                held_items = []
+                for entry in self._ml_reorder_buffer:
+                    if entry["epoch"] <= cutoff_epoch or (now_mono - entry["added_mono"]) >= holdback:
+                        ready_items.append(entry)
+                    else:
+                        held_items.append(entry)
+                if len(held_items) > self._ml_reorder_buffer_max_items:
+                    held_items.sort(key=lambda e: e["epoch"])
+                    overflow = len(held_items) - self._ml_reorder_buffer_max_items
+                    ready_items.extend(held_items[:overflow])
+                    held_items = held_items[overflow:]
+                self._ml_reorder_buffer = held_items
+
+            if not ready_items:
+                return
+
+            meta_by_key: Dict[tuple, Dict[str, Any]] = {}
+            raw_events: List[Dict[str, Any]] = []
+            for item in ready_items:
+                ev = item["event"]
+                raw_events.append(ev)
+                k = (
+                    str(ev.get("agent_id") or ""),
+                    str(ev.get("source_event_id") or ev.get("event_id") or ""),
+                    str(ev.get("detection_event_id") or ""),
+                )
+                meta_by_key[k] = {
+                    "rule_triggered": bool(item.get("rule_triggered", False)),
+                    "rule_detection_types": list(item.get("rule_detection_types") or []),
+                }
+
+            for sorted_ev in sort_windows_events_deterministically(raw_events):
+                vec = self.native_feature_extractor.process_event(sorted_ev)
+                k = (
+                    str(sorted_ev.get("agent_id") or ""),
+                    str(sorted_ev.get("source_event_id") or sorted_ev.get("event_id") or ""),
+                    str(sorted_ev.get("detection_event_id") or ""),
+                )
+                meta = meta_by_key.get(k, {"rule_triggered": False, "rule_detection_types": []})
+                wire_obs = build_wire_observation(
+                    vec,
+                    rule_triggered=meta["rule_triggered"],
+                    rule_detection_types=meta["rule_detection_types"],
+                )
+                self.ml_outbox.enqueue_vector(wire_obs)
+        except Exception as e:
+            self.logger.warning(f"Isolated ML feature extraction/enqueue warning (rules/outbox unaffected): {e}")
+
     def get_effective_capabilities(self) -> List[str]:
         """
         Computes the effective capability list based on configured and initialized collectors.
@@ -247,6 +500,7 @@ class WindowsDetectionPipeline:
                 self.system_collector.is_initialized = False
                 if getattr(self, "normalized_exporter", None) is not None:
                     self.normalized_exporter.record_collector_gap("System", f"init_bypassed:{e}")
+                self._record_ml_source_gap("System", reason=f"init_bypassed:{e}")
 
         self.collector.initialize()
         if not self.sysmon_collector and getattr(self, "normalized_exporter", None) is not None:
@@ -260,10 +514,24 @@ class WindowsDetectionPipeline:
                 self.sysmon_collector.is_initialized = False
                 if getattr(self, "normalized_exporter", None) is not None:
                     self.normalized_exporter.record_collector_gap("Sysmon", f"init_bypassed:{e}")
+                self._record_ml_source_gap("Sysmon", reason=f"init_bypassed:{e}")
 
         self.refresh_capabilities()
         self.delivery_worker.start()
         self.heartbeat_worker.start()
+        if self.ml_transport_enabled and self.ml_outbox is not None:
+            has_prior_ckpt = os.path.isdir(config.checkpoint_dir) and any(
+                fn.endswith(".json") for fn in os.listdir(config.checkpoint_dir)
+            )
+            ml_metrics = self.ml_outbox.get_metrics()
+            if has_prior_ckpt or ml_metrics.get("accounting", {}).get("enqueued_total", 0) > 0:
+                self._record_ml_source_gap(
+                    "*",
+                    reason="agent_restart_cold_extractor_or_crash_recovery",
+                    gap_kind="restart_recovery",
+                )
+        if self.ml_transport_enabled and self.ml_delivery_worker is not None:
+            self.ml_delivery_worker.start()
 
     def get_channel_health_summaries(self) -> List[Dict[str, Any]]:
         """Returns health summaries across all monitored channels with backpressure state."""
@@ -292,6 +560,7 @@ class WindowsDetectionPipeline:
         """Records a channel failure and places the channel in bounded exponential retry backoff."""
         if getattr(self, "normalized_exporter", None) is not None:
             self.normalized_exporter.record_collector_gap(channel_name, f"collection_failure:{error}")
+        self._record_ml_source_gap(channel_name, reason=f"collection_failure:{error}")
         sched = self.schedules.get(channel_name)
         if sched:
             sched.consecutive_failures += 1
@@ -351,6 +620,7 @@ class WindowsDetectionPipeline:
         last_successful_record_id = -1
         current_epoch = getattr(collector, "current_epoch", None)
         channel_log_name = getattr(collector, "log_name", channel_name)
+        local_ml_items: List[Dict[str, Any]] = []
 
         for raw_event in raw_events:
             record_id = raw_event.get("record_id", -1)
@@ -392,15 +662,17 @@ class WindowsDetectionPipeline:
                         )
 
                 # 3. Build & Write
+                built_detections: List[Dict[str, Any]] = []
                 for result in results:
                     detection_event = DetectionEventBuilder.build(normalized_event, result)
                     if detection_event:
                         # 3a. Write to local JSONL (Step 5)
                         self.writer.write(detection_event)
+                        event_dict = dataclasses.asdict(detection_event)
+                        built_detections.append(event_dict)
                         # 3b. Important Event Filter before local outbox for Central SOC (Step 6)
                         # Benchmark / Replay isolation: EVALUATION mode bypasses Outbox queue
                         if self.execution_mode != "EVALUATION":
-                            event_dict = dataclasses.asdict(detection_event)
                             if ImportantEventFilter.should_forward(event_dict):
                                 try:
                                     self.outbox.add_event(event_dict)
@@ -410,6 +682,27 @@ class WindowsDetectionPipeline:
                                         f"event_id={ce.event_id}, conflict_id={ce.conflict_id}, "
                                         f"existing_hash={ce.existing_hash}, incoming_hash={ce.incoming_hash}"
                                     )
+
+                if self.ml_transport_enabled:
+                    det_types = [d["detection_type"] for d in built_detections if d.get("detection_type")]
+                    target_buf = self._ml_poll_buffer if self._ml_poll_buffer is not None else local_ml_items
+                    target_buf.append(
+                        {
+                            "event": dict(normalized_event),
+                            "rule_triggered": bool(det_types),
+                            "rule_detection_types": det_types,
+                        }
+                    )
+                    for det_dict in built_detections:
+                        target_buf.append(
+                            {
+                                "event": dict(det_dict),
+                                "rule_triggered": True,
+                                "rule_detection_types": (
+                                    [det_dict["detection_type"]] if det_dict.get("detection_type") else []
+                                ),
+                            }
+                        )
 
                 # 4. Checkpoint success marking
                 last_successful_record_id = record_id
@@ -423,6 +716,9 @@ class WindowsDetectionPipeline:
         # Advance the collector checkpoint only up to the last successful record
         if last_successful_record_id > 0:
             collector.update_checkpoint(last_successful_record_id)
+
+        if self._ml_poll_buffer is None and local_ml_items:
+            self._flush_ml_items(local_ml_items)
 
     def _drain_all_checkpoint_notifications(self):
         """
@@ -458,56 +754,90 @@ class WindowsDetectionPipeline:
 
         now = time.monotonic()
         ordered_channels = ["System", "Security", "Sysmon"]
+        if self.ml_transport_enabled:
+            self._ml_poll_buffer = []
 
-        for ch_name in ordered_channels:
-            if self._shutdown_requested:
-                break
-            sched = self.schedules.get(ch_name)
-            if not sched:
-                continue
-            # Keep collector instance in sync if patched or replaced on pipeline
-            if ch_name == "Security":
-                sched.collector = self.collector
-            elif ch_name == "System":
-                sched.collector = self.system_collector
-            elif ch_name == "Sysmon":
-                sched.collector = self.sysmon_collector
+        try:
+            for ch_name in ordered_channels:
+                if self._shutdown_requested:
+                    break
+                sched = self.schedules.get(ch_name)
+                if not sched:
+                    continue
+                # Keep collector instance in sync if patched or replaced on pipeline
+                if ch_name == "Security":
+                    sched.collector = self.collector
+                elif ch_name == "System":
+                    sched.collector = self.system_collector
+                elif ch_name == "Sysmon":
+                    sched.collector = self.sysmon_collector
 
-            if not sched.collector:
-                continue
-            is_init = getattr(sched.collector, "is_initialized", True if ch_name == "Security" else False)
-            if not is_init:
-                continue
-
-            # Fairness check: if channel is in retry backoff, skip it so healthy channels continue without delay
-            if not force_all and now < sched.backoff_until_monotonic:
-                self.logger.debug(
-                    f"Channel {ch_name} is in retry backoff ({sched.backoff_until_monotonic - now:.1f}s remaining); skipping."
-                )
-                continue
-
-            # Optional interval check when respect_intervals is requested and no pending simulated events exist
-            has_sim = (
-                sched.collector.has_pending_simulated_events()
-                if hasattr(sched.collector, "has_pending_simulated_events")
-                else False
-            )
-            if respect_intervals and not has_sim and sched.last_poll_monotonic > 0:
-                if (now - sched.last_poll_monotonic) < sched.poll_interval:
+                if not sched.collector:
+                    continue
+                is_init = getattr(sched.collector, "is_initialized", True if ch_name == "Security" else False)
+                if not is_init:
                     continue
 
-            sched.last_poll_monotonic = now
-            try:
-                self._process_channel_batch(sched.collector, sched.channel_name)
-            except Exception as e:
-                self.logger.error(f"Channel {ch_name} batch error: {e}")
+                # Fairness check: if channel is in retry backoff, skip it so healthy channels continue without delay
+                if not force_all and now < sched.backoff_until_monotonic:
+                    self.logger.debug(
+                        f"Channel {ch_name} is in retry backoff ({sched.backoff_until_monotonic - now:.1f}s remaining); skipping."
+                    )
+                    continue
 
-        # Drain pending outbox notifications across all initialized collectors
-        self._drain_all_checkpoint_notifications()
+                # Optional interval check when respect_intervals is requested and no pending simulated events exist
+                has_sim = (
+                    sched.collector.has_pending_simulated_events()
+                    if hasattr(sched.collector, "has_pending_simulated_events")
+                    else False
+                )
+                if respect_intervals and not has_sim and sched.last_poll_monotonic > 0:
+                    if (now - sched.last_poll_monotonic) < sched.poll_interval:
+                        continue
+
+                sched.last_poll_monotonic = now
+                try:
+                    self._process_channel_batch(sched.collector, sched.channel_name)
+                except Exception as e:
+                    self.logger.error(f"Channel {ch_name} batch error: {e}")
+
+            # Drain pending outbox notifications across all initialized collectors
+            self._drain_all_checkpoint_notifications()
+        finally:
+            if self._ml_poll_buffer is not None:
+                pending_ml = self._ml_poll_buffer
+                self._ml_poll_buffer = None
+                self._flush_ml_items(pending_ml, flush_all=self._shutdown_requested)
 
     def shutdown(self, worker_join_timeout: float = 10.0):
         """Gracefully terminates delivery worker, heartbeat worker, and flushes pending outbox events."""
         self._shutdown_requested = True
+
+        pending_ml = self._ml_poll_buffer or []
+        self._ml_poll_buffer = None
+        if pending_ml or self._ml_reorder_buffer:
+            self._flush_ml_items(pending_ml, flush_all=True)
+
+        if self.ml_delivery_worker:
+            self.ml_delivery_worker.stop(timeout=min(worker_join_timeout, 5.0))
+        if self.ml_delivery_manager and not (self.ml_delivery_worker and self.ml_delivery_worker.is_alive()):
+            try:
+                drain_res = self.ml_delivery_manager.drain_pending(timeout=min(worker_join_timeout, 5.0))
+                self.logger.info(
+                    "ML shutdown drain complete: "
+                    f"delivered_obs={drain_res['delivered_obs']}, "
+                    f"delivered_gaps={drain_res['delivered_gaps']}, "
+                    f"remaining_pending_vectors={drain_res['remaining_pending_vectors']}, "
+                    f"remaining_pending_gaps={drain_res['remaining_pending_gaps']}, "
+                    f"last_action={drain_res['last_action']}"
+                )
+            except Exception as e:
+                self.logger.warning(f"Error during ML shutdown queue drain: {e}")
+        if self.ml_outbox:
+            try:
+                self.ml_outbox.checkpoint()
+            except Exception:
+                pass
 
         if self.delivery_worker:
             self.delivery_worker.stop(timeout=worker_join_timeout)

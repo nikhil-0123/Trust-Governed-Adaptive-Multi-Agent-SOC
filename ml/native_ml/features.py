@@ -37,12 +37,20 @@ _ubu_mod = _load_isolated_module(
 )
 
 WINDOWS_NATIVE_SCHEMA_VERSION: str = _win_mod.WINDOWS_NATIVE_SCHEMA_VERSION
+WINDOWS_NATIVE_EXTRACTOR_VERSION: str = _win_mod.WINDOWS_NATIVE_EXTRACTOR_VERSION
+DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION: str = _win_mod.DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION
 WINDOWS_NATIVE_CONTEXT_COLUMNS: Tuple[str, ...] = _win_mod.WINDOWS_NATIVE_CONTEXT_COLUMNS
 WINDOWS_NATIVE_FEATURE_COLUMNS: Tuple[str, ...] = _win_mod.WINDOWS_NATIVE_FEATURE_COLUMNS
 WINDOWS_NATIVE_AVAILABILITY_COLUMNS: Tuple[str, ...] = _win_mod.WINDOWS_NATIVE_AVAILABILITY_COLUMNS
 WINDOWS_NATIVE_MODEL_INPUT_COLUMNS: Tuple[str, ...] = _win_mod.WINDOWS_NATIVE_MODEL_INPUT_COLUMNS
+WINDOWS_NATIVE_VALUE_KEYS: Tuple[str, ...] = _win_mod.WINDOWS_NATIVE_VALUE_KEYS
+ALLOWED_UNAVAILABLE_REASONS = _win_mod.ALLOWED_UNAVAILABLE_REASONS
 WindowsNativeFeatureVector = _win_mod.WindowsNativeFeatureVector
 WindowsNativeFeatureExtractor = _win_mod.WindowsNativeFeatureExtractor
+build_windows_native_extractor_revision = _win_mod.build_windows_native_extractor_revision
+compute_windows_observation_id = _win_mod.compute_windows_observation_id
+sort_windows_events_deterministically = _win_mod.sort_windows_events_deterministically
+validate_native_feature_types_and_invariants = _win_mod.validate_native_feature_types_and_invariants
 redact_sensitive_cli = _win_mod.redact_sensitive_cli
 
 UBUNTU_NATIVE_SCHEMA_VERSION: str = _ubu_mod.UBUNTU_NATIVE_SCHEMA_VERSION
@@ -72,4 +80,14 @@ def create_native_extractor(os_name: str, **kwargs: Any):
         return WindowsNativeFeatureExtractor(**kwargs)
     if norm in ("ubuntu", "linux"):
         return UbuntuNativeFeatureExtractor(**kwargs)
+    raise ValueError(f"Unsupported native ML OS '{os_name}'; expected 'windows' or 'ubuntu'")
+
+
+def get_extractor_revision(os_name: str) -> Optional[str]:
+    """Return canonical extractor revision digest for 'windows', or None where deferred."""
+    norm = os_name.strip().lower()
+    if norm == "windows":
+        return DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION
+    if norm in ("ubuntu", "linux"):
+        return None
     raise ValueError(f"Unsupported native ML OS '{os_name}'; expected 'windows' or 'ubuntu'")

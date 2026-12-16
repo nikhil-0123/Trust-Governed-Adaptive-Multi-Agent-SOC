@@ -8,17 +8,20 @@ from config.settings import config
 def main():
     runtime = TelemetryRuntime()
     pipeline = None
+    stop_requested = False
     try:
         runtime.start()
         pipeline = WindowsDetectionPipeline(runtime.logger)
         pipeline.initialize()
 
         def handle_signal(sig, frame):
-            runtime.logger.info("Signal received. Stopping Windows telemetry pipeline...")
+            nonlocal stop_requested
+            if stop_requested:
+                raise KeyboardInterrupt()
+            stop_requested = True
+            runtime.logger.info("Signal received. Requesting cooperative Windows telemetry shutdown...")
             if pipeline:
-                pipeline.shutdown()
-            runtime.stop()
-            sys.exit(0)
+                pipeline.request_shutdown()
 
         try:
             signal.signal(signal.SIGINT, handle_signal)
@@ -30,23 +33,16 @@ def main():
 
         if "--once" in sys.argv:
             pipeline.process_batch()
-            pipeline.shutdown()
-            runtime.stop()
             sys.exit(0)
 
-        while True:
+        while not stop_requested:
             pipeline.process_batch()
+            if stop_requested:
+                break
             time.sleep(config.windows_event_poll_interval)
 
     except KeyboardInterrupt:
         runtime.logger.info("Keyboard interrupt received.")
-        if pipeline:
-            try:
-                pipeline.shutdown()
-            except Exception:
-                pass
-        runtime.stop()
-        sys.exit(0)
     except SystemExit as e:
         sys.exit(e.code)
     except RuntimeError as e:
@@ -55,6 +51,16 @@ def main():
     except Exception as e:
         runtime.logger.exception(f"Fatal error during execution: {e}")
         sys.exit(1)
+    finally:
+        if pipeline:
+            try:
+                pipeline.shutdown()
+            except Exception:
+                pass
+        try:
+            runtime.stop()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     main()

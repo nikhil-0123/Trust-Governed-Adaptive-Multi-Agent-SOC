@@ -1,6 +1,30 @@
-from pydantic import BaseModel, Field, field_validator
-from typing import Dict, Any, List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
+import importlib.util
+import math
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def _load_win_native_features_mod():
+    alias = "tgam_win_native_features"
+    if alias in sys.modules:
+        return sys.modules[alias]
+    fpath = (
+        Path(__file__).resolve().parents[3]
+        / "windows-telemetry"
+        / "detection"
+        / "native_features.py"
+    )
+    spec = importlib.util.spec_from_file_location(alias, str(fpath))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Unable to load windows native_features module from {fpath}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[alias] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 class DetectionEvent(BaseModel):
     detection_event_id: str = Field(..., min_length=1)
@@ -199,3 +223,264 @@ class GovernancePolicyResponse(BaseModel):
     autonomous_action_allowlist: List[str]
     mitre_restrictions: Dict[str, List[str]]
     approval_timeout_seconds: int
+
+
+_HEX64_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _validate_non_blank_bounded(val: Any, field_name: str, max_len: int = 128) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    cleaned = val.strip()
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field_name} exceeds maximum length {max_len}")
+    return cleaned
+
+
+def _validate_hex64(val: Any, field_name: str) -> str:
+    cleaned = _validate_non_blank_bounded(val, field_name, max_len=64)
+    if len(cleaned) != 64 or not all(ch in _HEX64_CHARS for ch in cleaned):
+        raise ValueError(f"{field_name} must be a 64-character hex SHA-256 digest")
+    return cleaned.lower()
+
+
+def _parse_utc_iso_epoch(val: Any, field_name: str) -> float:
+    cleaned = _validate_non_blank_bounded(val, field_name, max_len=64)
+    raw = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    dt = datetime.fromisoformat(raw)
+    if dt.tzinfo is None:
+        raise ValueError(f"{field_name} must be timezone-aware")
+    return dt.astimezone(timezone.utc).timestamp()
+
+
+class MLGapEventV1(BaseModel):
+    """Strict transport gap / collection loss notification record."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    gap_id: str = Field(..., min_length=1, max_length=128)
+    channel: str = Field(..., min_length=1, max_length=128)
+    gap_kind: Literal[
+        "source_collection_gap",
+        "ml_transport_queue_eviction",
+        "ml_transport_rejected",
+        "restart_recovery",
+        "state_truncation",
+    ]
+    gap_start_utc: Optional[str] = Field(default=None, max_length=64)
+    gap_end_utc: Optional[str] = Field(default=None, max_length=64)
+    dropped_count: int = Field(default=0, ge=0)
+    reason: str = Field(..., min_length=1, max_length=256)
+
+    @field_validator("gap_id", "channel", "reason")
+    @classmethod
+    def _clean_text(cls, v: str, info) -> str:
+        max_len = 256 if info.field_name == "reason" else 128
+        return _validate_non_blank_bounded(v, info.field_name, max_len=max_len)
+
+    @field_validator("dropped_count", mode="before")
+    @classmethod
+    def _reject_bool_count(cls, v: Any) -> int:
+        if isinstance(v, bool):
+            raise ValueError("dropped_count cannot be a boolean")
+        return v
+
+    @model_validator(mode="after")
+    def _validate_gap_window(self) -> "MLGapEventV1":
+        start_ep = _parse_utc_iso_epoch(self.gap_start_utc, "gap_start_utc") if self.gap_start_utc else None
+        end_ep = _parse_utc_iso_epoch(self.gap_end_utc, "gap_end_utc") if self.gap_end_utc else None
+        if start_ep is not None and end_ep is not None and end_ep < start_ep:
+            raise ValueError("gap_end_utc cannot precede gap_start_utc")
+        return self
+
+
+class MLVectorObservationV1(BaseModel):
+    """Strict 53-feature Windows native vector observation payload (Option B)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    observation_id: str
+    source_event_id: str = Field(..., min_length=1, max_length=128)
+    observation_kind: Literal["routine_source", "derived_detection"]
+    detection_event_id: Optional[str] = Field(default=None, max_length=128)
+    channel: Literal[
+        "Security",
+        "System",
+        "Microsoft-Windows-Sysmon/Operational",
+    ]
+    channel_epoch: Optional[int] = Field(default=None, ge=1)
+    observed_at_utc: str = Field(..., min_length=1, max_length=64)
+    observed_epoch: float
+    event_family: Literal[
+        "auth",
+        "priv_acct",
+        "sysmon_proc",
+        "sysmon_net",
+        "sysmon_dns",
+        "detection",
+        "other",
+    ]
+    feature_schema_version: Literal["windows_native_features_v1"]
+    feature_extractor_revision: str
+    can_predict: bool
+    rule_triggered: bool = False
+    rule_detection_types: List[str] = Field(default_factory=list, max_length=10)
+    feature_values: Dict[str, Optional[float]]
+    availability_flags: Dict[str, int]
+    unavailable_reasons: Dict[str, str] = Field(default_factory=dict)
+    # Note: payload_hash checks transport byte integrity only; it does NOT authenticate source provenance.
+    payload_hash: str
+
+    @field_validator("observation_id", "feature_extractor_revision", "payload_hash")
+    @classmethod
+    def _check_digests(cls, v: Any, info) -> str:
+        return _validate_hex64(v, info.field_name)
+
+    @field_validator("source_event_id")
+    @classmethod
+    def _check_src_id(cls, v: str) -> str:
+        return _validate_non_blank_bounded(v, "source_event_id", max_len=128)
+
+    @field_validator("channel_epoch", mode="before")
+    @classmethod
+    def _reject_bool_epoch(cls, v: Any) -> Optional[int]:
+        if isinstance(v, bool):
+            raise ValueError("channel_epoch cannot be a boolean")
+        return v
+
+    @field_validator("observed_epoch", mode="before")
+    @classmethod
+    def _check_finite_epoch(cls, v: Any) -> float:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError("observed_epoch must be a finite number")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError("observed_epoch must be finite")
+        return fv
+
+    @field_validator("rule_detection_types")
+    @classmethod
+    def _check_rule_types(cls, v: List[str]) -> List[str]:
+        return [_validate_non_blank_bounded(item, "rule_detection_types[]", max_len=64) for item in v]
+
+    @model_validator(mode="after")
+    def _check_contract_invariants(self) -> "MLVectorObservationV1":
+        if self.observation_kind == "derived_detection":
+            if not self.detection_event_id or not self.detection_event_id.strip():
+                raise ValueError("derived_detection observation requires non-empty detection_event_id")
+            self.detection_event_id = _validate_non_blank_bounded(
+                self.detection_event_id, "detection_event_id", max_len=128
+            )
+        elif self.detection_event_id is not None:
+            raise ValueError("routine_source observation cannot specify detection_event_id")
+
+        parsed_ep = _parse_utc_iso_epoch(self.observed_at_utc, "observed_at_utc")
+        if abs(parsed_ep - float(self.observed_epoch)) > 0.01:
+            raise ValueError("observed_epoch disagrees with observed_at_utc")
+
+        nf_mod = _load_win_native_features_mod()
+        nf_mod.validate_native_feature_types_and_invariants(
+            self.feature_values,
+            self.availability_flags,
+            self.unavailable_reasons,
+        )
+        family_to_code = {
+            "other": 0,
+            "auth": 1,
+            "priv_acct": 2,
+            "sysmon_proc": 3,
+            "sysmon_net": 4,
+            "sysmon_dns": 5,
+            "detection": 6,
+        }
+        if int(self.feature_values["event_family_code"]) != family_to_code[self.event_family]:
+            raise ValueError(
+                f"event_family '{self.event_family}' disagrees with event_family_code "
+                f"{self.feature_values['event_family_code']}"
+            )
+        return self
+
+
+class MLVectorBatchRequestV1(BaseModel):
+    """
+    Bounded batch transport envelope (`tgam_ml_vector_batch_v1`).
+    `telemetry_origin` and `execution_mode` are unverified client assertions; authenticated agent
+    identity is always derived server-side from per-agent credentials and compared to `agent_id`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    contract_version: Literal["tgam_ml_vector_batch_v1"]
+    batch_id: str = Field(..., min_length=1, max_length=128)
+    agent_id: str = Field(..., min_length=1, max_length=128)
+    telemetry_origin: Literal[
+        "genuine_windows",
+        "authorized_controlled_test",
+        "simulated_test_fixture",
+    ]
+    execution_mode: Literal[
+        "PRODUCTION",
+        "DEMONSTRATION",
+        "TEST",
+        "SIMULATION",
+        "EVALUATION",
+    ]
+    sent_at_utc: str = Field(..., min_length=1, max_length=64)
+    observations: List[MLVectorObservationV1] = Field(default_factory=list, max_length=100)
+    gap_events: List[MLGapEventV1] = Field(default_factory=list, max_length=50)
+
+    @field_validator("batch_id", "agent_id")
+    @classmethod
+    def _clean_ids(cls, v: str, info) -> str:
+        return _validate_non_blank_bounded(v, info.field_name, max_len=128)
+
+    @model_validator(mode="after")
+    def _check_batch_consistency(self) -> "MLVectorBatchRequestV1":
+        _parse_utc_iso_epoch(self.sent_at_utc, "sent_at_utc")
+        if not self.observations and not self.gap_events:
+            raise ValueError("Batch must contain at least one observation or gap_event")
+
+        nf_mod = _load_win_native_features_mod()
+        for obs in self.observations:
+            expected_obs_id = nf_mod.compute_windows_observation_id(
+                self.agent_id,
+                obs.source_event_id,
+                detection_event_id=obs.detection_event_id,
+            )
+            if obs.observation_id != expected_obs_id:
+                raise ValueError(
+                    f"observation_id mismatch for source_event_id '{obs.source_event_id}': "
+                    f"expected canonical {expected_obs_id}"
+                )
+        return self
+
+
+class MLVectorItemAckV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    observation_id: str
+    payload_hash: str
+    status: Literal["INGESTED", "DUPLICATE", "CONFLICT", "REJECTED"]
+
+
+class MLGapItemAckV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    gap_id: str
+    status: Literal["RECORDED", "DUPLICATE", "REJECTED"]
+
+
+class MLVectorBatchResponseV1(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    accepted: bool
+    batch_id: str
+    agent_id: str
+    total_received: int
+    ingested_count: int
+    duplicate_count: int
+    conflict_count: int
+    rejected_count: int
+    gaps_recorded: int
+    results: List[MLVectorItemAckV1]
+    gap_results: List[MLGapItemAckV1] = Field(default_factory=list)

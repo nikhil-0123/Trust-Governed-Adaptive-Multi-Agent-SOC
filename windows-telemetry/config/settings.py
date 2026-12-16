@@ -126,6 +126,7 @@ class Settings:
         self._checkpoint_dir = os.getenv("WINDOWS_CHECKPOINT_DIR")
         self._detection_output_dir = os.getenv("DETECTION_OUTPUT_DIR")
         self._outbox_db_path = os.getenv("OUTBOX_DB_PATH")
+        self._ml_outbox_db_path = os.getenv("WINDOWS_ML_OUTBOX_DB_PATH")
         self.windows_normalized_export_enabled = (
             os.getenv("WINDOWS_NORMALIZED_EXPORT_ENABLED", "false").strip().lower() == "true"
         )
@@ -142,7 +143,8 @@ class Settings:
         )
         # Validate environment overrides before the logger or identity store opens a file.
         children = [Path(path).resolve() for path in (self.checkpoint_dir,
-                    self.detection_output_dir, self.outbox_db_path, self.normalized_export_dir)]
+                    self.detection_output_dir, self.outbox_db_path,
+                    self.ml_outbox_db_path, self.normalized_export_dir)]
         reserved = [root / name for name in ("agent_identity.json", "transitions", "journals",
                     "simulated_events", "logs")]
         for path in [*children, *reserved]:
@@ -154,7 +156,7 @@ class Settings:
             if any(".tgam-mode-" in part.lower() or part.lower().startswith(".tgam-owner-")
                    for part in path.relative_to(root).parts):
                 raise ValueError("State path uses a reserved mode namespace")
-        for file in (root / "agent_identity.json", Path(self.outbox_db_path)):
+        for file in (root / "agent_identity.json", Path(self.outbox_db_path), Path(self.ml_outbox_db_path)):
             if file.exists() and file.stat().st_nlink > 1:
                 raise ValueError("State file is shared through a hard link")
         paths = [*children, *reserved]
@@ -278,6 +280,134 @@ class Settings:
             raise ValueError(f"OUTBOX_AUTO_VACUUM_MODE must be NONE, FULL, or INCREMENTAL, got {val_auto_vacuum}")
         self.outbox_auto_vacuum_mode = val_auto_vacuum
 
+        # Step 10: Isolated Native ML Vector Transport & Feature Extractor Configuration (W1-D.2, Disabled by default)
+        self.windows_ml_transport_enabled = (
+            os.getenv("WINDOWS_ML_TRANSPORT_ENABLED", "false").strip().lower() == "true"
+        )
+        self.soc_ml_observations_url = os.getenv(
+            "SOC_ML_OBSERVATIONS_URL", "http://127.0.0.1:8000/api/v1/ml/observations"
+        ).strip()
+
+        raw_telemetry_origin = os.getenv("WINDOWS_ML_TELEMETRY_ORIGIN", "").strip().lower()
+        allowed_origins = {"genuine_windows", "authorized_controlled_test", "simulated_test_fixture"}
+        if raw_telemetry_origin:
+            if raw_telemetry_origin not in allowed_origins:
+                raise ValueError(
+                    f"WINDOWS_ML_TELEMETRY_ORIGIN must be one of {sorted(allowed_origins)}, got '{raw_telemetry_origin}'"
+                )
+            self.windows_ml_telemetry_origin = raw_telemetry_origin
+        else:
+            if self.execution_mode == "PRODUCTION":
+                self.windows_ml_telemetry_origin = "genuine_windows"
+            elif self.execution_mode == "DEMONSTRATION":
+                self.windows_ml_telemetry_origin = "authorized_controlled_test"
+            else:
+                self.windows_ml_telemetry_origin = "simulated_test_fixture"
+
+        ml_batch = int(os.getenv("WINDOWS_ML_TRANSPORT_BATCH_SIZE", "50"))
+        if ml_batch < 1 or ml_batch > 100:
+            raise ValueError(f"WINDOWS_ML_TRANSPORT_BATCH_SIZE must be between 1 and 100, got {ml_batch}")
+        self.windows_ml_transport_batch_size = ml_batch
+
+        ml_gap_batch = int(os.getenv("WINDOWS_ML_TRANSPORT_GAP_BATCH_SIZE", "25"))
+        if ml_gap_batch < 1 or ml_gap_batch > 50:
+            raise ValueError(f"WINDOWS_ML_TRANSPORT_GAP_BATCH_SIZE must be between 1 and 50, got {ml_gap_batch}")
+        self.windows_ml_transport_gap_batch_size = ml_gap_batch
+
+        ml_poll = float(os.getenv("WINDOWS_ML_TRANSPORT_POLL_INTERVAL_SECONDS", "2.0"))
+        if not math.isfinite(ml_poll) or ml_poll < 0.1 or ml_poll > 60.0:
+            raise ValueError(f"WINDOWS_ML_TRANSPORT_POLL_INTERVAL_SECONDS must be finite and in [0.1, 60.0], got {ml_poll}")
+        self.windows_ml_transport_poll_interval_seconds = ml_poll
+
+        ml_timeout = float(os.getenv("WINDOWS_ML_TRANSPORT_TIMEOUT_SECONDS", "10.0"))
+        if not math.isfinite(ml_timeout) or ml_timeout < 1.0 or ml_timeout > 60.0:
+            raise ValueError(f"WINDOWS_ML_TRANSPORT_TIMEOUT_SECONDS must be finite and in [1.0, 60.0], got {ml_timeout}")
+        self.windows_ml_transport_timeout_seconds = ml_timeout
+
+        ml_retries = int(os.getenv("WINDOWS_ML_TRANSPORT_MAX_RETRIES", "10"))
+        if ml_retries < 1 or ml_retries > 50:
+            raise ValueError(f"WINDOWS_ML_TRANSPORT_MAX_RETRIES must be between 1 and 50, got {ml_retries}")
+        self.windows_ml_transport_max_retries = ml_retries
+
+        ml_min_send = float(os.getenv("WINDOWS_ML_TRANSPORT_MIN_SEND_INTERVAL_SECONDS", "0.1"))
+        if not math.isfinite(ml_min_send) or ml_min_send < 0.0 or ml_min_send > 60.0:
+            raise ValueError(f"WINDOWS_ML_TRANSPORT_MIN_SEND_INTERVAL_SECONDS must be finite and in [0.0, 60.0], got {ml_min_send}")
+        self.windows_ml_transport_min_send_interval_seconds = ml_min_send
+
+        ml_max_pending = int(os.getenv("WINDOWS_ML_OUTBOX_MAX_PENDING", "10000"))
+        if ml_max_pending < 10 or ml_max_pending > 200000:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_MAX_PENDING must be between 10 and 200000, got {ml_max_pending}")
+        self.windows_ml_outbox_max_pending = ml_max_pending
+
+        ml_max_db_bytes = int(os.getenv("WINDOWS_ML_OUTBOX_MAX_DB_BYTES", str(64 * 1024 * 1024)))
+        if ml_max_db_bytes < 262144 or ml_max_db_bytes > 536870912:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_MAX_DB_BYTES must be between 262144 and 536870912, got {ml_max_db_bytes}")
+        self.windows_ml_outbox_max_db_bytes = ml_max_db_bytes
+
+        ml_max_gaps = int(os.getenv("WINDOWS_ML_OUTBOX_MAX_GAPS", "2000"))
+        if ml_max_gaps < 5 or ml_max_gaps > 50000:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_MAX_GAPS must be between 5 and 50000, got {ml_max_gaps}")
+        self.windows_ml_outbox_max_gaps = ml_max_gaps
+
+        ml_ret_hours = int(os.getenv("WINDOWS_ML_OUTBOX_RETENTION_HOURS", "24"))
+        if ml_ret_hours < 1 or ml_ret_hours > 720:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_RETENTION_HOURS must be between 1 and 720, got {ml_ret_hours}")
+        self.windows_ml_outbox_retention_hours = ml_ret_hours
+
+        ml_max_del = int(os.getenv("WINDOWS_ML_OUTBOX_MAX_DELIVERED_ROWS", "10000"))
+        if ml_max_del < 50 or ml_max_del > 500000:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_MAX_DELIVERED_ROWS must be between 50 and 500000, got {ml_max_del}")
+        self.windows_ml_outbox_max_delivered_rows = ml_max_del
+
+        ml_max_quar = int(os.getenv("WINDOWS_ML_OUTBOX_MAX_QUARANTINED_ROWS", "2000"))
+        if ml_max_quar < 10 or ml_max_quar > 50000:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_MAX_QUARANTINED_ROWS must be between 10 and 50000, got {ml_max_quar}")
+        self.windows_ml_outbox_max_quarantined_rows = ml_max_quar
+
+        ml_wal_auto = int(os.getenv("WINDOWS_ML_OUTBOX_WAL_AUTOCHECKPOINT", "500"))
+        if ml_wal_auto < 10 or ml_wal_auto > 10000:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_WAL_AUTOCHECKPOINT must be between 10 and 10000, got {ml_wal_auto}")
+        self.windows_ml_outbox_wal_autocheckpoint = ml_wal_auto
+
+        ml_max_wal = int(os.getenv("WINDOWS_ML_OUTBOX_MAX_WAL_BYTES", str(8 * 1024 * 1024)))
+        if ml_max_wal < 65536 or ml_max_wal > 67108864:
+            raise ValueError(f"WINDOWS_ML_OUTBOX_MAX_WAL_BYTES must be between 65536 and 67108864, got {ml_max_wal}")
+        self.windows_ml_outbox_max_wal_bytes = ml_max_wal
+
+        ext_ret = float(os.getenv("WINDOWS_ML_EXTRACTOR_RETENTION_SECONDS", "900.0"))
+        if not math.isfinite(ext_ret) or ext_ret < 60.0 or ext_ret > 86400.0:
+            raise ValueError(f"WINDOWS_ML_EXTRACTOR_RETENTION_SECONDS must be finite and in [60.0, 86400.0], got {ext_ret}")
+        self.windows_ml_extractor_retention_seconds = ext_ret
+
+        ext_max_ev = int(os.getenv("WINDOWS_ML_EXTRACTOR_MAX_EVENTS_PER_HOST", "20000"))
+        if ext_max_ev < 10 or ext_max_ev > 200000:
+            raise ValueError(f"WINDOWS_ML_EXTRACTOR_MAX_EVENTS_PER_HOST must be between 10 and 200000, got {ext_max_ev}")
+        self.windows_ml_extractor_max_events_per_host = ext_max_ev
+
+        ext_max_dedup = int(os.getenv("WINDOWS_ML_EXTRACTOR_MAX_DEDUP_CACHE", "50000"))
+        if ext_max_dedup < 10 or ext_max_dedup > 500000:
+            raise ValueError(f"WINDOWS_ML_EXTRACTOR_MAX_DEDUP_CACHE must be between 10 and 500000, got {ext_max_dedup}")
+        self.windows_ml_extractor_max_dedup_cache = ext_max_dedup
+
+        ext_max_gaps = int(os.getenv("WINDOWS_ML_EXTRACTOR_MAX_GAPS_PER_HOST", "256"))
+        if ext_max_gaps < 1 or ext_max_gaps > 10000:
+            raise ValueError(f"WINDOWS_ML_EXTRACTOR_MAX_GAPS_PER_HOST must be between 1 and 10000, got {ext_max_gaps}")
+        self.windows_ml_extractor_max_gaps_per_host = ext_max_gaps
+
+        raw_reorder_holdback = os.getenv("WINDOWS_ML_REORDER_HOLDBACK_SECONDS", "").strip()
+        if raw_reorder_holdback:
+            ml_holdback = float(raw_reorder_holdback)
+        else:
+            ml_holdback = 2.0 if self.execution_mode in ("PRODUCTION", "DEMONSTRATION") else 0.0
+        if not math.isfinite(ml_holdback) or ml_holdback < 0.0 or ml_holdback > 30.0:
+            raise ValueError(f"WINDOWS_ML_REORDER_HOLDBACK_SECONDS must be finite and in [0.0, 30.0], got {ml_holdback}")
+        self.windows_ml_reorder_holdback_seconds = ml_holdback
+
+        ml_reorder_max = int(os.getenv("WINDOWS_ML_REORDER_BUFFER_MAX_ITEMS", "2000"))
+        if ml_reorder_max < 10 or ml_reorder_max > 50000:
+            raise ValueError(f"WINDOWS_ML_REORDER_BUFFER_MAX_ITEMS must be between 10 and 50000, got {ml_reorder_max}")
+        self.windows_ml_reorder_buffer_max_items = ml_reorder_max
+
     @property
     def checkpoint_dir(self) -> str:
         return self._checkpoint_dir or os.path.join(self.data_dir, "state")
@@ -301,6 +431,14 @@ class Settings:
     @outbox_db_path.setter
     def outbox_db_path(self, value: str):
         self._outbox_db_path = value
+
+    @property
+    def ml_outbox_db_path(self) -> str:
+        return self._ml_outbox_db_path or os.path.join(self.data_dir, "ml_outbox.db")
+
+    @ml_outbox_db_path.setter
+    def ml_outbox_db_path(self, value: str):
+        self._ml_outbox_db_path = value
 
     @property
     def normalized_export_dir(self) -> str:
@@ -339,5 +477,8 @@ class Settings:
         outbox_dir = os.path.dirname(os.path.abspath(self.outbox_db_path))
         if outbox_dir:
             os.makedirs(outbox_dir, exist_ok=True)
+        ml_outbox_dir = os.path.dirname(os.path.abspath(self.ml_outbox_db_path))
+        if ml_outbox_dir:
+            os.makedirs(ml_outbox_dir, exist_ok=True)
 
 config = Settings()

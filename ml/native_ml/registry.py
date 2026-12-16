@@ -32,7 +32,7 @@ import xgboost as xgb
 
 from ml.auth_anomaly.models import apply_calibration
 
-from .features import get_schema_spec
+from .features import get_extractor_revision, get_schema_spec
 from .qualification import QualificationStatus
 
 
@@ -298,6 +298,7 @@ class VerifiedLoadedModel:
     backend_obj: Any
     manifest: Dict[str, Any]
     threshold_comparison: str = ">="
+    feature_extractor_revision: Optional[str] = None
 
     def score_feature_dict(
         self,
@@ -369,7 +370,7 @@ class VerifiedLoadedModel:
             predicted = score > self.threshold_value
         else:
             predicted = score >= self.threshold_value
-        return round(score, 6), bool(predicted), missing, contributions
+        return float(score), bool(predicted), missing, contributions
 
 
 class NativeModelRegistry:
@@ -415,6 +416,14 @@ class NativeModelRegistry:
             )
         if tuple(manifest["feature_columns"]) != expected_cols:
             raise ArtifactIntegrityError("Manifest feature_columns mismatch or wrong ordering")
+        if "feature_extractor_revision" in manifest and manifest["feature_extractor_revision"] is not None:
+            ext_rev = manifest["feature_extractor_revision"]
+            if not isinstance(ext_rev, str) or len(ext_rev.strip()) != 64 or not all(
+                ch in "0123456789abcdefABCDEF" for ch in ext_rev.strip()
+            ):
+                raise ArtifactIntegrityError(
+                    f"Malformed feature_extractor_revision in manifest: {ext_rev!r}"
+                )
 
         version = str(manifest["model_version"]).strip()
         if not version or "." not in version:
@@ -620,6 +629,7 @@ class NativeModelRegistry:
         manifest_path: Path,
         expected_os: Optional[str] = None,
         min_execution_mode: str = "shadow",
+        require_compatible_extractor: bool = False,
     ) -> VerifiedLoadedModel:
         """
         Verify manifest + SHA-256 + schema + lifecycle state, and ONLY then load the model.
@@ -634,6 +644,19 @@ class NativeModelRegistry:
             expected_os=expected_os,
             min_execution_mode=min_execution_mode,
         )
+        os_norm = str(manifest["os"]).strip().lower()
+        manifest_ext_rev = (
+            str(manifest["feature_extractor_revision"]).strip().lower()
+            if manifest.get("feature_extractor_revision")
+            else None
+        )
+        if require_compatible_extractor:
+            expected_ext_rev = get_extractor_revision(os_norm)
+            if expected_ext_rev is not None and manifest_ext_rev != expected_ext_rev:
+                raise ArtifactIntegrityError(
+                    f"Incompatible feature_extractor_revision: manifest={manifest_ext_rev!r} "
+                    f"vs runtime={expected_ext_rev!r}"
+                )
 
         model_type = str(manifest["model_type"]).strip().lower()
         if model_type == "xgboost":
@@ -672,6 +695,11 @@ class NativeModelRegistry:
             artifact_hash=str(manifest["artifact_hash"]),
             backend_obj=backend_obj,
             manifest=manifest,
+            feature_extractor_revision=(
+                str(manifest["feature_extractor_revision"]).strip().lower()
+                if manifest.get("feature_extractor_revision")
+                else None
+            ),
         )
 
 

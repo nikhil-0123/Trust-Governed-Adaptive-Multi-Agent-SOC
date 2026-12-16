@@ -2443,3 +2443,104 @@ class TestW1AProvenanceAndCalibrationHardening:
         )
         assert fail_res.status == "NOT_QUALIFIED"
         assert fail_res.model_path is None
+
+    def test_w1d1_extractor_revision_binding_and_registry_compatibility(self, tmp_path):
+        from ml.native_ml.features import DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION
+
+        t0 = 1_701_200_000.0
+        evs = [_win_event("ext_w0", t0 - 950.0, 4624, user="alice")]
+        scenarios = [
+            NativeScenarioLabel(
+                scenario_id=f"sc_ext_{block}",
+                os_name="windows",
+                start_epoch=(t0 - 960.0) if block == 0 else (t0 + block * 1400.0 - 1.0),
+                end_epoch=t0 + block * 1400.0 + 450.0,
+                label_category=LabelCategory.VERIFIED_BENIGN,
+                label_source="controlled_baseline",
+                telemetry_origin="authorized_controlled_test",
+            )
+            for block in range(3)
+        ]
+        counts_per_block = (80, 40, 20)
+        for block, n_in_block in enumerate(counts_per_block):
+            b_base = t0 + block * 1400.0
+            for i in range(n_in_block):
+                if i % 3 == 0:
+                    evs.append(
+                        _win_event(
+                            f"ext_{block}_{i}",
+                            b_base + i * 4.0,
+                            4624 if (i % 6) else 4625,
+                            ip=f"198.51.100.{(i % 7) + 1}",
+                            user=f"u_{i % 5}",
+                        )
+                    )
+                else:
+                    evs.append(
+                        _win_event(
+                            f"ext_{block}_{i}",
+                            b_base + i * 4.0,
+                            1,
+                            channel="Microsoft-Windows-Sysmon/Operational",
+                            ip=None,
+                            proc=rf"C:\Tools\app_{i % 7}.exe",
+                            cmd=f"app_{i % 7}.exe --run",
+                        )
+                    )
+        # Disjoint attack event in test tail so baseline evaluation succeeds
+        evs.append(
+            _win_event(
+                "ext_atk_0",
+                t0 + 4200.0,
+                4625,
+                ip="203.0.113.5",
+                user="alice",
+            )
+        )
+        scenarios.append(
+            NativeScenarioLabel(
+                scenario_id="sc_ext_attack",
+                os_name="windows",
+                start_epoch=t0 + 4199.0,
+                end_epoch=t0 + 4201.0,
+                label_category=LabelCategory.VERIFIED_POSITIVE,
+                label_source="controlled_red_team_test",
+                telemetry_origin="authorized_controlled_test",
+            )
+        )
+        recs = build_native_dataset("windows", evs, scenarios)
+        pol = QualificationPolicy(min_baseline_rows=10, min_time_span_seconds=900.0, embargo_seconds=300.0)
+        res = train_native_isolation_forest(
+            recs,
+            tmp_path / "ext_rev_if",
+            IsolationForestConfig(os_name="windows", n_estimators=20),
+            qualification_policy=pol,
+        )
+        assert res.status == "QUALIFIED", res.qualification_report.deficiencies
+        assert res.manifest["feature_extractor_revision"] == DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION
+        assert res.manifest_path is not None
+
+        reg = NativeModelRegistry(tmp_path / "ext_rev_reg")
+        loaded_ok = reg.load_verified_model(
+            res.manifest_path, expected_os="windows", require_compatible_extractor=True
+        )
+        assert loaded_ok.feature_extractor_revision == DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION
+
+        # Legacy manifest omitting feature_extractor_revision still loads in default mode, blocked when strict=True
+        man_legacy = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+        man_legacy.pop("feature_extractor_revision", None)
+        res.manifest_path.write_text(json.dumps(man_legacy, indent=2), encoding="utf-8")
+        assert reg.load_verified_model(res.manifest_path, expected_os="windows").feature_extractor_revision is None
+        with pytest.raises(ArtifactIntegrityError, match="Incompatible feature_extractor_revision"):
+            reg.load_verified_model(
+                res.manifest_path, expected_os="windows", require_compatible_extractor=True
+            )
+
+        # Mismatched 64-hex revision fails strict check
+        man_bad = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+        man_bad["feature_extractor_revision"] = "a" * 64
+        res.manifest_path.write_text(json.dumps(man_bad, indent=2), encoding="utf-8")
+        with pytest.raises(ArtifactIntegrityError, match="Incompatible feature_extractor_revision"):
+            reg.load_verified_model(
+                res.manifest_path, expected_os="windows", require_compatible_extractor=True
+            )

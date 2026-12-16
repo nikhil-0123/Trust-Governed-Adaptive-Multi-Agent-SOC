@@ -28,7 +28,11 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .features import create_native_extractor, get_schema_spec
+from .features import (
+    create_native_extractor,
+    get_schema_spec,
+    sort_windows_events_deterministically,
+)
 
 FORBIDDEN_RULE_LABEL_RE = re.compile(
     r"\b(?:bruteforce_rule|windows_bruteforce_rule|linux_ssh_bruteforce_rule|"
@@ -235,15 +239,19 @@ def build_native_dataset(
     extractor = create_native_extractor(os_name, retention_seconds=retention_seconds)
     norm_os = "windows" if os_name.strip().lower() == "windows" else "ubuntu"
 
-    # Sort deterministically by (timestamp, agent_id, event_id) for replay invariance
-    def _sort_key(ev: Mapping[str, Any]) -> Tuple[str, str, str]:
-        return (
-            str(ev.get("timestamp") or ""),
-            str(ev.get("agent_id") or ""),
-            str(ev.get("source_event_id") or ev.get("event_id") or ""),
-        )
+    # Sort deterministically using identical timestamp/identity/tie-break order as runtime
+    if norm_os == "windows":
+        ordered_events = sort_windows_events_deterministically(normalized_events)
+    else:
+        def _sort_key(ev: Mapping[str, Any]) -> Tuple[str, str, str, str]:
+            return (
+                str(ev.get("timestamp") or ""),
+                str(ev.get("agent_id") or ""),
+                str(ev.get("source_event_id") or ev.get("event_id") or ""),
+                str(ev.get("detection_event_id") or ""),
+            )
 
-    ordered_events = sorted(normalized_events, key=_sort_key)
+        ordered_events = sorted(normalized_events, key=_sort_key)
     records: List[NativeDatasetRecord] = []
 
     for ev in ordered_events:

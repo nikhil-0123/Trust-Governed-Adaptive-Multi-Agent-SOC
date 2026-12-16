@@ -29,7 +29,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from .export_adapter import load_endpoint_exports_readonly, resolve_export_dataset_provenance
-from .features import get_schema_spec
+from .features import get_extractor_revision, get_schema_spec
 from .metrics_util import get_process_memory_mb, measure_inference_profile
 from .qualification import (
     LabelCategory,
@@ -302,6 +302,7 @@ def train_native_isolation_forest(
         for r in records
     )
 
+    ext_rev = get_extractor_revision(os_name)
     if qual.status != QualificationStatus.QUALIFIED.value:
         report_manifest: Dict[str, Any] = {
             "manifest_version": "1.0",
@@ -331,6 +332,8 @@ def train_native_isolation_forest(
             report_manifest["active_file_sha256"] = prov["active_file_sha256"]
         if prov["dataset_shard_count"] is not None:
             report_manifest["dataset_shard_count"] = prov["dataset_shard_count"]
+        if ext_rev is not None:
+            report_manifest["feature_extractor_revision"] = ext_rev
         man_path = out_dir / "model_manifest.json"
         _atomic_write_json(man_path, report_manifest)
         return IsolationForestTrainResult(
@@ -529,6 +532,8 @@ def train_native_isolation_forest(
         manifest["active_file_sha256"] = prov["active_file_sha256"]
     if prov["dataset_shard_count"] is not None:
         manifest["dataset_shard_count"] = prov["dataset_shard_count"]
+    if ext_rev is not None:
+        manifest["feature_extractor_revision"] = ext_rev
     if not calibration_qualified:
         manifest["deficiencies"] = list(qual.deficiencies) + [f"threshold_calibration_failed:{calibration_status}"]
     man_path = out_dir / "model_manifest.json"
