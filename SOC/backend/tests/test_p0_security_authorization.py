@@ -83,8 +83,10 @@ class TestP0SecurityAndAuthorization(unittest.TestCase):
         if include_ip:
             ev_payload["source_ip"] = "198.51.100.77"
         an_output = {
+            "status": "COMPLETED",
             "incident_summary": "Test summary",
-            "recommendations": [{"type": rec_type, "reason": "Test recommendation"}],
+            "recommendations": [{"type": rec_type, "reason": "Test recommendation", "supporting_claims": ["c1"]}],
+            "verification_results": [{"claim_id": "c1", "verification_status": "VERIFIED"}],
         }
         with database.get_db_connection() as conn:
             conn.execute(
@@ -133,21 +135,34 @@ class TestP0SecurityAndAuthorization(unittest.TestCase):
                 """,
                 (an_id, inc_id, ass_id, json.dumps(an_output), now_iso),
             )
+            from app.governance_binding import build_authorized_action_set, compute_incident_evidence_revision
+            from app.canonical import compute_payload_hash
+            ev_rev = compute_incident_evidence_revision(conn, inc_id)
+            auth_actions = build_authorized_action_set(conn, inc_id, an_output["recommendations"])
+            auth_digest = compute_payload_hash({"authorized_actions": auth_actions})
+            gd_snap = json.dumps({
+                "evidence_revision": ev_rev,
+                "authorized_actions": auth_actions,
+                "authorized_actions_digest": auth_digest,
+            })
             conn.execute(
                 """
-                INSERT INTO governance_decisions (decision_id, incident_id, assessment_id, analysis_id, decision, reason, input_snapshot, policy_version, config_version, created_at)
-                VALUES (?, ?, ?, ?, ?, 'Unit test decision', '{}', 'v1.0', 'v1.0', ?)
+                INSERT INTO governance_decisions (decision_id, incident_id, assessment_id, analysis_id, decision, reason, input_snapshot, policy_version, config_version, evidence_revision, authorized_actions_digest, created_at)
+                VALUES (?, ?, ?, ?, ?, 'Unit test decision', ?, 'v2.0', 'v2.0', ?, ?, ?)
                 """,
-                (dec_id, inc_id, ass_id, an_id, decision, now_iso),
+                (dec_id, inc_id, ass_id, an_id, decision, gd_snap, ev_rev, auth_digest, now_iso),
             )
             conn.execute(
                 """
-                INSERT INTO governance_state (incident_id, assessment_id, analysis_id, status, decision_id, approval_status, attempts, updated_at)
-                VALUES (?, ?, ?, 'DECIDED', ?, ?, 0, ?)
+                INSERT INTO governance_state (incident_id, assessment_id, analysis_id, status, decision_id, approval_status, evidence_revision, policy_version, config_version, authorized_actions_digest, attempts, updated_at)
+                VALUES (?, ?, ?, 'DECIDED', ?, ?, ?, 'v2.0', 'v2.0', ?, 0, ?)
                 """,
-                (inc_id, ass_id, an_id, dec_id, approval_status, now_iso),
+                (inc_id, ass_id, an_id, dec_id, approval_status, ev_rev, auth_digest, now_iso),
             )
             conn.commit()
+        if not hasattr(self, "_dec_ids"):
+            self._dec_ids = {}
+        self._dec_ids[inc_id] = dec_id
         return inc_id
 
     def test_operator_routes_reject_agent_tokens_and_accept_operator_or_admin(self):
@@ -271,51 +286,56 @@ class TestP0SecurityAndAuthorization(unittest.TestCase):
         # HOLD and REJECT decisions cannot be approved or rejected via human-approval endpoints
         for blocked_decision in ("HOLD", "REJECT"):
             inc_id = self._seed_incident(blocked_decision, "NOT_REQUIRED")
+            dec_id = self._dec_ids[inc_id]
             self.assertEqual(
-                self.client.post(f"/api/v1/incidents/{inc_id}/governance/approve", json={}, headers=self._headers("op-secret-token")).status_code,
+                self.client.post(f"/api/v1/incidents/{inc_id}/governance/approve", json={"decision_id": dec_id}, headers=self._headers("op-secret-token")).status_code,
                 409,
             )
             self.assertEqual(
-                self.client.post(f"/api/v1/incidents/{inc_id}/governance/reject", json={"reason": "test"}, headers=self._headers("op-secret-token")).status_code,
+                self.client.post(f"/api/v1/incidents/{inc_id}/governance/reject", json={"decision_id": dec_id, "reason": "test"}, headers=self._headers("op-secret-token")).status_code,
                 409,
             )
 
         # Already REJECTED cannot be later APPROVED
         inc_rej = self._seed_incident("HUMAN_APPROVAL", "PENDING")
+        dec_rej = self._dec_ids[inc_rej]
         self.assertEqual(
-            self.client.post(f"/api/v1/incidents/{inc_rej}/governance/reject", json={"reason": "No action"}, headers=self._headers("op-secret-token")).status_code,
+            self.client.post(f"/api/v1/incidents/{inc_rej}/governance/reject", json={"decision_id": dec_rej, "reason": "No action"}, headers=self._headers("op-secret-token")).status_code,
             200,
         )
         self.assertEqual(
-            self.client.post(f"/api/v1/incidents/{inc_rej}/governance/approve", json={}, headers=self._headers("op-secret-token")).status_code,
+            self.client.post(f"/api/v1/incidents/{inc_rej}/governance/approve", json={"decision_id": dec_rej}, headers=self._headers("op-secret-token")).status_code,
             409,
         )
 
         # Already APPROVED cannot be later REJECTED
         inc_app = self._seed_incident("HUMAN_APPROVAL", "PENDING")
+        dec_app = self._dec_ids[inc_app]
         self.assertEqual(
-            self.client.post(f"/api/v1/incidents/{inc_app}/governance/approve", json={}, headers=self._headers("op-secret-token")).status_code,
+            self.client.post(f"/api/v1/incidents/{inc_app}/governance/approve", json={"decision_id": dec_app}, headers=self._headers("op-secret-token")).status_code,
             200,
         )
         self.assertEqual(
-            self.client.post(f"/api/v1/incidents/{inc_app}/governance/reject", json={"reason": "Late reject"}, headers=self._headers("op-secret-token")).status_code,
+            self.client.post(f"/api/v1/incidents/{inc_app}/governance/reject", json={"decision_id": dec_app, "reason": "Late reject"}, headers=self._headers("op-secret-token")).status_code,
             409,
         )
 
         # Unsupported or unrecommended action cannot bypass allowlist
         inc_act = self._seed_incident("HUMAN_APPROVAL", "PENDING", rec_type="ISOLATE_HOST")
+        dec_act = self._dec_ids[inc_act]
         self.assertEqual(
-            self.client.post(f"/api/v1/incidents/{inc_act}/governance/approve", json={"action": "RUN_SHELL"}, headers=self._headers("op-secret-token")).status_code,
+            self.client.post(f"/api/v1/incidents/{inc_act}/governance/approve", json={"decision_id": dec_act, "action": "RUN_SHELL"}, headers=self._headers("op-secret-token")).status_code,
             422,
         )
         self.assertEqual(
-            self.client.post(f"/api/v1/incidents/{inc_act}/governance/approve", json={"action": "BLOCK_SOURCE"}, headers=self._headers("op-secret-token")).status_code,
+            self.client.post(f"/api/v1/incidents/{inc_act}/governance/approve", json={"decision_id": dec_act, "action": "BLOCK_SOURCE"}, headers=self._headers("op-secret-token")).status_code,
             409,
         )
 
         # BLOCK_SOURCE missing IP fails closed (no 127.0.0.1 fallback)
         inc_no_ip = self._seed_incident("HUMAN_APPROVAL", "PENDING", include_ip=False, rec_type="BLOCK_SOURCE")
-        res_no_ip = self.client.post(f"/api/v1/incidents/{inc_no_ip}/governance/approve", json={}, headers=self._headers("op-secret-token"))
+        dec_no_ip = self._dec_ids[inc_no_ip]
+        res_no_ip = self.client.post(f"/api/v1/incidents/{inc_no_ip}/governance/approve", json={"decision_id": dec_no_ip}, headers=self._headers("op-secret-token"))
         self.assertEqual(res_no_ip.status_code, 422)
         with database.get_db_connection() as conn:
             cmds = conn.execute("SELECT parameters FROM endpoint_commands WHERE command_type = 'BLOCK_SOURCE'").fetchall()

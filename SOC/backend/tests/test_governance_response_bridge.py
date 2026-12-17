@@ -367,6 +367,8 @@ class TestGovernanceResponseBridge(unittest.TestCase):
         }
 
         with get_db_connection() as conn:
+            from app.governance_binding import build_authorized_action_set, compute_incident_evidence_revision
+            from app.canonical import compute_payload_hash
             conn.execute("""
                 UPDATE incidents SET latest_assessment_id = ?, latest_analysis_id = ? WHERE incident_id = ?
             """, (assessment_id, analysis_id, self.incident_id))
@@ -376,15 +378,24 @@ class TestGovernanceResponseBridge(unittest.TestCase):
                 VALUES (?, ?, ?, '{}', 'COMPLETED', 'test', '{}', ?, ?)
             """, (analysis_id, self.incident_id, assessment_id, json.dumps(analysis_output), self.now_iso))
 
-            conn.execute("""
-                INSERT INTO governance_decisions (decision_id, incident_id, assessment_id, analysis_id, decision, reason, input_snapshot, policy_version, config_version, created_at)
-                VALUES (?, ?, ?, ?, 'HUMAN_APPROVAL', 'High risk incident requires manual approval', '{}', 'v1.0', 'v1.0', ?)
-            """, (dec_id, self.incident_id, assessment_id, analysis_id, self.now_iso))
+            ev_rev = compute_incident_evidence_revision(conn, self.incident_id)
+            auth_actions = build_authorized_action_set(conn, self.incident_id, analysis_output["recommendations"])
+            auth_digest = compute_payload_hash({"authorized_actions": auth_actions})
+            gd_snap = json.dumps({
+                "evidence_revision": ev_rev,
+                "authorized_actions": auth_actions,
+                "authorized_actions_digest": auth_digest,
+            })
 
             conn.execute("""
-                INSERT INTO governance_state (incident_id, assessment_id, analysis_id, status, decision_id, approval_status, attempts, updated_at)
-                VALUES (?, ?, ?, 'DECIDED', ?, 'PENDING', 0, ?)
-            """, (self.incident_id, assessment_id, analysis_id, dec_id, self.now_iso))
+                INSERT INTO governance_decisions (decision_id, incident_id, assessment_id, analysis_id, decision, reason, input_snapshot, policy_version, config_version, evidence_revision, authorized_actions_digest, created_at)
+                VALUES (?, ?, ?, ?, 'HUMAN_APPROVAL', 'High risk incident requires manual approval', ?, 'v1.0', 'v1.0', ?, ?, ?)
+            """, (dec_id, self.incident_id, assessment_id, analysis_id, gd_snap, ev_rev, auth_digest, self.now_iso))
+
+            conn.execute("""
+                INSERT INTO governance_state (incident_id, assessment_id, analysis_id, status, decision_id, approval_status, evidence_revision, authorized_actions_digest, attempts, updated_at)
+                VALUES (?, ?, ?, 'DECIDED', ?, 'PENDING', ?, ?, 0, ?)
+            """, (self.incident_id, assessment_id, analysis_id, dec_id, ev_rev, auth_digest, self.now_iso))
 
             conn.commit()
 
@@ -398,6 +409,7 @@ class TestGovernanceResponseBridge(unittest.TestCase):
 
         # Approve mitigation via API
         approve_payload = {
+            "decision_id": dec_id,
             "analyst_name": "lead_soc_analyst",
             "reason": "Threat verified, isolating endpoint"
         }
@@ -447,6 +459,7 @@ class TestGovernanceResponseBridge(unittest.TestCase):
             conn.commit()
 
         reject_payload = {
+            "decision_id": dec_id,
             "analyst_name": "lead_soc_analyst",
             "reason": "Authorized red team exercise, false alarm"
         }

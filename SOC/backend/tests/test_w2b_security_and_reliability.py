@@ -553,9 +553,14 @@ class TestW2BSecurityAndReliability(unittest.TestCase):
             "verification_results": [{"claim_id": "c-demo-1", "verification_status": "VERIFIED"}],
             "recommendations": [{"type": "COLLECT_MORE_EVIDENCE", "status": "RECOMMENDED", "supporting_claims": ["c-demo-1"]}],
             "uncertainty": {"overall_confidence": 0.9},
+            "_server_confidence_calibration": {"is_calibrated": True, "calibrator_version": "test-cal-v1"},
             "reasoning_provenance": {"requested_provider": "mock", "provider_type": "mock", "fallback_used": False, "real_local_inference": False},
         }
-        dec_mock = gov_engine.evaluate(explicit_mock_out, {"status": "COMPLETED", "trust_score": 0.9, "risk_score": 0.2}, "LOW")
+        dec_mock = gov_engine.evaluate(
+            explicit_mock_out,
+            {"status": "COMPLETED", "trust_score": 0.9, "risk_score": 0.2, "input_snapshot": {"confidence_coverage": 1.0, "confidence_coverage_complete": True}},
+            "LOW",
+        )
         self.assertEqual(dec_mock.decision, "AUTO_APPROVE")
 
         # In PRODUCTION mode, explicit mock demonstration mode MUST be held and never dispatch endpoint actions

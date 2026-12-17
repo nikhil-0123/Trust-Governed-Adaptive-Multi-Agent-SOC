@@ -1017,8 +1017,17 @@ def _extract_allowlisted_governance_policy(raw_cfg: Dict[str, Any], source: str)
         "trust_policy", ("global_reject_max_trust_threshold", "auto_approve_min_trust")
     )
     risk_policy = _validate_unit_float_map(
-        "risk_policy", ("global_reject_min_risk_threshold", "auto_approve_max_risk")
+        "risk_policy", ("auto_approve_max_risk",)
     )
+    if "global_reject_min_risk_threshold" in raw_cfg.get("risk_policy", {}):
+        legacy_risk_val = raw_cfg["risk_policy"]["global_reject_min_risk_threshold"]
+        if (
+            isinstance(legacy_risk_val, bool)
+            or not isinstance(legacy_risk_val, (int, float))
+            or not (0.0 <= float(legacy_risk_val) <= 1.0)
+        ):
+            raise ValueError("Policy threshold risk_policy.global_reject_min_risk_threshold out of range [0.0, 1.0]")
+        risk_policy["global_reject_min_risk_threshold"] = float(legacy_risk_val)
     confidence_threshold = _validate_unit_float_map(
         "confidence_threshold", ("auto_approve_min_confidence",)
     )
@@ -1117,6 +1126,10 @@ def override_decision(incident_id: str, req: AnalystOverrideRequest, token: str 
         detail="Current architecture enforces unique (incident, assessment, analysis) decisions and does not support append-only analyst overrides."
     )
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 @app.get("/api/v1/incidents/{incident_id}/governance", response_model=IncidentGovernanceStatus)
 def get_incident_governance_status(
     incident_id: str,
@@ -1131,18 +1144,37 @@ def get_incident_governance_status(
     if not gs:
         raise HTTPException(status_code=404, detail="Governance state not found for incident")
 
+    from app.governance_binding import is_approval_expired
+
     decision = None
     reason = None
+    gd_policy_ver = None
+    gd_config_ver = None
+    gd_ev_rev = None
+    gd_expires = None
     if gs["decision_id"]:
-        gd = db.execute("SELECT decision, reason FROM governance_decisions WHERE decision_id = ?", (gs["decision_id"],)).fetchone()
+        gd = db.execute(
+            "SELECT decision, reason, policy_version, config_version, evidence_revision, expires_at FROM governance_decisions WHERE decision_id = ?",
+            (gs["decision_id"],)
+        ).fetchone()
         if gd:
             decision = gd["decision"]
             reason = gd["reason"]
+            gd_policy_ver = gd["policy_version"]
+            gd_config_ver = gd["config_version"]
+            gd_ev_rev = gd["evidence_revision"]
+            gd_expires = gd["expires_at"]
 
-    # Recommendations from latest analysis
+    effective_expires = gs["expires_at"] if "expires_at" in gs.keys() and gs["expires_at"] else gd_expires
+    effective_approval_status = gs["approval_status"]
+    if effective_approval_status == "PENDING" and is_approval_expired(effective_expires, now_dt=_utc_now()):
+        effective_approval_status = "EXPIRED"
+
+    # Recommendations from the governed analysis (never substitute a newer ungoverned analysis)
     recs = []
-    if inc["latest_analysis_id"]:
-        an_row = db.execute("SELECT analysis_output FROM analyses WHERE analysis_id = ?", (inc["latest_analysis_id"],)).fetchone()
+    target_analysis_id = gs["analysis_id"] or inc["latest_analysis_id"]
+    if target_analysis_id:
+        an_row = db.execute("SELECT analysis_output FROM analyses WHERE analysis_id = ?", (target_analysis_id,)).fetchone()
         if an_row:
             try:
                 an_data = json.loads(an_row["analysis_output"])
@@ -1150,13 +1182,13 @@ def get_incident_governance_status(
             except Exception:
                 pass
 
-    # Dispatched commands associated with this incident
+    # Dispatched commands associated with this incident via structured incident_id column
     cmds = []
     cmd_cursor = db.execute("""
-        SELECT * FROM endpoint_commands 
-        WHERE parameters LIKE ?
+        SELECT * FROM endpoint_commands
+        WHERE incident_id = ?
         ORDER BY created_at DESC
-    """, (f'%"{incident_id}"%',))
+    """, (incident_id,))
     for row in cmd_cursor.fetchall():
         d = dict(row)
         if d.get("parameters"):
@@ -1175,120 +1207,426 @@ def get_incident_governance_status(
         incident_id=incident_id,
         decision_id=gs["decision_id"],
         decision=decision,
-        approval_status=gs["approval_status"],
+        approval_status=effective_approval_status,
         reason=reason,
+        expires_at=effective_expires,
+        evidence_revision=(gs["evidence_revision"] if "evidence_revision" in gs.keys() and gs["evidence_revision"] else gd_ev_rev),
+        policy_version=(gs["policy_version"] if "policy_version" in gs.keys() and gs["policy_version"] else gd_policy_ver),
+        config_version=(gs["config_version"] if "config_version" in gs.keys() and gs["config_version"] else gd_config_ver),
         recommendations=recs,
         dispatched_commands=cmds,
         updated_at=gs["updated_at"]
     )
 
+
+def _validate_client_binding_fields(
+    req: Any,
+    gs: sqlite3.Row,
+    gd: Optional[sqlite3.Row],
+) -> Optional[str]:
+    if getattr(req, "decision_id", None) is not None and req.decision_id != gs["decision_id"]:
+        return f"Client decision_id '{req.decision_id}' does not match current decision '{gs['decision_id']}'"
+    if getattr(req, "assessment_id", None) is not None and req.assessment_id != gs["assessment_id"]:
+        return f"Client assessment_id '{req.assessment_id}' does not match governed assessment '{gs['assessment_id']}'"
+    if getattr(req, "analysis_id", None) is not None and req.analysis_id != gs["analysis_id"]:
+        return f"Client analysis_id '{req.analysis_id}' does not match governed analysis '{gs['analysis_id']}'"
+    gs_ev = gs["evidence_revision"] if "evidence_revision" in gs.keys() and gs["evidence_revision"] else (gd["evidence_revision"] if gd and "evidence_revision" in gd.keys() else None)
+    if getattr(req, "evidence_revision", None) is not None and req.evidence_revision != gs_ev:
+        return f"Client evidence_revision '{req.evidence_revision}' does not match governed revision '{gs_ev}'"
+    gs_pol = gs["policy_version"] if "policy_version" in gs.keys() and gs["policy_version"] else (gd["policy_version"] if gd else None)
+    if getattr(req, "policy_version", None) is not None and req.policy_version != gs_pol:
+        return f"Client policy_version '{req.policy_version}' does not match governed policy_version '{gs_pol}'"
+    gs_cfg = gs["config_version"] if "config_version" in gs.keys() and gs["config_version"] else (gd["config_version"] if gd else None)
+    if getattr(req, "config_version", None) is not None and req.config_version != gs_cfg:
+        return f"Client config_version '{req.config_version}' does not match governed config_version '{gs_cfg}'"
+    return None
+
+
 @app.post("/api/v1/incidents/{incident_id}/governance/approve")
 def approve_governance_mitigation(
     incident_id: str,
-    req: GovernanceApprovalRequest = GovernanceApprovalRequest(),
+    req: GovernanceApprovalRequest,
     token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    inc = db.execute("SELECT incident_id, latest_analysis_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
-    if not inc:
-        raise HTTPException(status_code=404, detail="Incident not found")
+    from app.canonical import compute_payload_hash
+    from app.governance_binding import (
+        build_authorized_action_set,
+        compute_action_fingerprint,
+        compute_incident_evidence_revision,
+        compute_policy_fingerprint,
+        extract_target_key,
+        is_approval_expired,
+    )
+    from app.response_bridge import (
+        SUPPORTED_RESPONSE_ACTIONS,
+        IneligibleEvidenceError,
+        build_endpoint_command_params,
+        dispatch_governed_response,
+        get_incident_endpoint_targets,
+    )
 
-    gs = db.execute("SELECT * FROM governance_state WHERE incident_id = ?", (incident_id,)).fetchone()
-    if not gs or gs["status"] != "DECIDED":
-        raise HTTPException(status_code=400, detail="Incident has not completed governance evaluation")
+    now_dt = _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_iso = now_dt.astimezone(timezone.utc).isoformat()
 
-    gd = db.execute("SELECT decision FROM governance_decisions WHERE decision_id = ?", (gs["decision_id"],)).fetchone() if gs["decision_id"] else None
-    gd_decision = str(gd["decision"]).upper() if gd and gd["decision"] else None
-    if gd_decision != "HUMAN_APPROVAL":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Mitigation approval is only permitted for HUMAN_APPROVAL decisions (current decision: '{gd_decision or 'UNKNOWN'}')"
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        inc = db.execute(
+            "SELECT incident_id, max_severity, latest_assessment_id, latest_analysis_id FROM incidents WHERE incident_id = ?",
+            (incident_id,)
+        ).fetchone()
+        if not inc:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Incident not found")
+
+        gs = db.execute("SELECT * FROM governance_state WHERE incident_id = ?", (incident_id,)).fetchone()
+        if not gs or gs["status"] != "DECIDED":
+            db.rollback()
+            raise HTTPException(status_code=400, detail="Incident has not completed governance evaluation")
+
+        gd = db.execute(
+            """
+            SELECT decision, input_snapshot, policy_version, config_version,
+                   evidence_revision, expires_at, policy_fingerprint, authorized_actions_digest
+            FROM governance_decisions WHERE decision_id = ?
+            """,
+            (gs["decision_id"],)
+        ).fetchone() if gs["decision_id"] else None
+        gd_decision = str(gd["decision"]).upper() if gd and gd["decision"] else None
+        if gd_decision != "HUMAN_APPROVAL":
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Mitigation approval is only permitted for HUMAN_APPROVAL decisions (current decision: '{gd_decision or 'UNKNOWN'}')"
+            )
+
+        if gs["approval_status"] in ("REJECTED", "EXPIRED", "SUPERSEDED", "APPROVING"):
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Mitigation cannot be approved when approval_status is '{gs['approval_status']}'"
+            )
+
+        # Enforce explicit client binding fields before any mutation
+        binding_err = _validate_client_binding_fields(req, gs, gd)
+        if binding_err:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=binding_err)
+
+        # Enforce approval_timeout_seconds expiry deadline
+        effective_expires = gs["expires_at"] if "expires_at" in gs.keys() and gs["expires_at"] else (gd["expires_at"] if gd and "expires_at" in gd.keys() else None)
+        if gs["approval_status"] == "PENDING" and is_approval_expired(effective_expires, now_dt=now_dt):
+            db.execute(
+                "UPDATE governance_state SET approval_status = 'EXPIRED', updated_at = ? WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'",
+                (now_iso, incident_id, gs["decision_id"]),
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail="Governance approval window has expired")
+
+        # Enforce stale pointer checks against latest assessment/analysis
+        if (
+            (inc["latest_assessment_id"] and gs["assessment_id"] != inc["latest_assessment_id"])
+            or (inc["latest_analysis_id"] and gs["analysis_id"] != inc["latest_analysis_id"])
+        ):
+            if gs["approval_status"] == "PENDING":
+                db.execute(
+                    "UPDATE governance_state SET approval_status = 'SUPERSEDED', updated_at = ? WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'",
+                    (now_iso, incident_id, gs["decision_id"]),
+                )
+                db.commit()
+            else:
+                db.rollback()
+            raise HTTPException(status_code=409, detail="Governance decision is superseded by newer assessment or analysis")
+
+        # Enforce immutable evidence revision & authorized action set (reject unbound legacy PENDING approvals)
+        expected_ev_rev = gs["evidence_revision"] if "evidence_revision" in gs.keys() and gs["evidence_revision"] else (gd["evidence_revision"] if gd and "evidence_revision" in gd.keys() else None)
+        gd_snap: Dict[str, Any] = {}
+        if gd and gd["input_snapshot"]:
+            try:
+                parsed_snap = json.loads(gd["input_snapshot"])
+                if isinstance(parsed_snap, dict):
+                    gd_snap = parsed_snap
+            except Exception:
+                gd_snap = {}
+        bound_actions = gd_snap.get("authorized_actions")
+
+        if expected_ev_rev is None or not isinstance(bound_actions, list):
+            if gs["approval_status"] == "PENDING":
+                db.execute(
+                    "UPDATE governance_state SET approval_status = 'SUPERSEDED', updated_at = ? WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'",
+                    (now_iso, incident_id, gs["decision_id"]),
+                )
+                db.commit()
+            else:
+                db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Governance decision lacks immutable authorization binding; a new governed decision is required",
+            )
+
+        expected_digest = (
+            gs["authorized_actions_digest"]
+            if "authorized_actions_digest" in gs.keys() and gs["authorized_actions_digest"]
+            else (gd["authorized_actions_digest"] if gd and "authorized_actions_digest" in gd.keys() else gd_snap.get("authorized_actions_digest"))
         )
-    if gs["approval_status"] == "REJECTED":
-        raise HTTPException(
-            status_code=409,
-            detail="Mitigation has already been rejected and cannot be approved"
-        )
+        if expected_digest is not None:
+            actual_digest = compute_payload_hash({"authorized_actions": bound_actions})
+            if actual_digest != expected_digest:
+                db.rollback()
+                raise HTTPException(status_code=409, detail="Stored authorized action set integrity check failed")
 
-    if req.action:
-        cmds = db.execute(
-            "SELECT command_type FROM endpoint_commands WHERE parameters LIKE ?",
-            (f'%"{incident_id}"%',)
-        ).fetchall()
-        dispatched_types = [c["command_type"].upper() for c in cmds]
-        if req.action.strip().upper() in dispatched_types:
+        current_ev_rev = compute_incident_evidence_revision(db, incident_id)
+        if current_ev_rev != expected_ev_rev:
+            if gs["approval_status"] == "PENDING":
+                db.execute(
+                    "UPDATE governance_state SET approval_status = 'SUPERSEDED', updated_at = ? WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'",
+                    (now_iso, incident_id, gs["decision_id"]),
+                )
+                db.commit()
+            else:
+                db.rollback()
+            raise HTTPException(status_code=409, detail="Incident evidence changed since governance decision; decision superseded")
+
+        # Enforce effective policy/config version & policy_fingerprint match
+        if (
+            governance_worker is not None
+            and getattr(governance_worker, "is_valid", False)
+            and getattr(governance_worker, "engine", None) is not None
+        ):
+            active_pol = governance_worker.engine.policy_version
+            active_cfg = governance_worker.engine.config_version
+            active_fp = compute_policy_fingerprint(
+                governance_worker.engine.config,
+                getattr(governance_worker, "adaptive_trust_config", None),
+            )
+            gs_pol = gs["policy_version"] if "policy_version" in gs.keys() and gs["policy_version"] else gd["policy_version"]
+            gs_cfg = gs["config_version"] if "config_version" in gs.keys() and gs["config_version"] else gd["config_version"]
+            gs_fp = (
+                gs["policy_fingerprint"]
+                if "policy_fingerprint" in gs.keys() and gs["policy_fingerprint"]
+                else (gd["policy_fingerprint"] if gd and "policy_fingerprint" in gd.keys() else gd_snap.get("policy_fingerprint"))
+            )
+            if (gs_pol and gs_pol != active_pol) or (gs_cfg and gs_cfg != active_cfg) or (gs_fp and gs_fp != active_fp):
+                if gs["approval_status"] == "PENDING":
+                    db.execute(
+                        "UPDATE governance_state SET approval_status = 'SUPERSEDED', updated_at = ? WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'",
+                        (now_iso, incident_id, gs["decision_id"]),
+                    )
+                    db.commit()
+                else:
+                    db.rollback()
+                raise HTTPException(status_code=409, detail="Effective governance policy or configuration changed; decision superseded")
+
+        # Idempotent check for already-dispatched action or full approval
+        if req.action:
+            cmds = db.execute(
+                "SELECT command_type FROM endpoint_commands WHERE incident_id = ? AND decision_id = ?",
+                (incident_id, gs["decision_id"])
+            ).fetchall()
+            dispatched_types = [c["command_type"].upper() for c in cmds]
+            if req.action.strip().upper() in dispatched_types:
+                db.rollback()
+                return {
+                    "acknowledged": True,
+                    "incident_id": incident_id,
+                    "decision_id": gs["decision_id"],
+                    "approval_status": gs["approval_status"],
+                    "message": f"Action '{req.action}' already dispatched for this decision",
+                    "dispatched_count": 0,
+                    "dispatched_commands": []
+                }
+        elif gs["approval_status"] == "APPROVED":
+            db.rollback()
             return {
                 "acknowledged": True,
                 "incident_id": incident_id,
-                "approval_status": gs["approval_status"],
-                "message": f"Action '{req.action}' already dispatched for this incident",
+                "decision_id": gs["decision_id"],
+                "approval_status": "APPROVED",
+                "message": "Mitigation already approved",
                 "dispatched_count": 0,
                 "dispatched_commands": []
             }
-    elif gs["approval_status"] == "APPROVED":
+
+        # Always load recommendations from the governed analysis_id (never latest_analysis_id)
+        recommendations = []
+        an_data = {}
+        if gs["analysis_id"]:
+            an_row = db.execute("SELECT status, analysis_output FROM analyses WHERE analysis_id = ?", (gs["analysis_id"],)).fetchone()
+            if an_row:
+                try:
+                    an_data = json.loads(an_row["analysis_output"])
+                    recommendations = an_data.get("recommendations", [])
+                except Exception:
+                    an_data = {}
+                    recommendations = []
+
+        # Revalidate governance eligibility when assessment row is present
+        ass_row = db.execute(
+            "SELECT status, trust_score, risk_score, input_snapshot FROM assessments WHERE assessment_id = ?",
+            (gs["assessment_id"],)
+        ).fetchone()
+        if ass_row and an_data and governance_worker is not None and getattr(governance_worker, "engine", None) is not None:
+            reval_dec = governance_worker.engine.evaluate(
+                an_data,
+                dict(ass_row),
+                inc["max_severity"],
+                adaptive_reliability=gd_snap.get("adaptive_reliability_snapshot"),
+            )
+            if reval_dec.decision in ("HOLD", "REJECT"):
+                db.rollback()
+                raise HTTPException(status_code=409, detail=f"Revalidation blocked approval ({reval_dec.decision}): {reval_dec.reason}")
+
+        target_action = req.action.strip().upper() if isinstance(req.action, str) and req.action.strip() else None
+        if req.action is not None and target_action is None:
+            db.rollback()
+            raise HTTPException(status_code=422, detail="Action must not be blank")
+        if target_action is not None:
+            if target_action not in SUPPORTED_RESPONSE_ACTIONS:
+                db.rollback()
+                raise HTTPException(status_code=422, detail=f"Unsupported response action '{target_action}'")
+            rec_types = {str(r.get("type", "")).strip().upper() for r in recommendations if isinstance(r, dict)}
+            if target_action not in rec_types:
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Action '{target_action}' is not in governance-eligible recommendations for this decision"
+                )
+
+        if req.recommendation_id is not None:
+            matching_recs = [r for r in recommendations if isinstance(r, dict) and r.get("recommendation_id") == req.recommendation_id]
+            if not matching_recs:
+                db.rollback()
+                raise HTTPException(status_code=409, detail=f"recommendation_id '{req.recommendation_id}' not found in governed analysis")
+            recommendations = matching_recs
+
+        # Enforce optional target_agent_id / expected_channel_epoch / expected_target_key binding
+        if req.target_agent_id is not None or req.expected_channel_epoch is not None or req.expected_target_key is not None:
+            targets = get_incident_endpoint_targets(db, incident_id)
+            if req.target_agent_id is not None and req.target_agent_id not in targets["agent_ids"]:
+                db.rollback()
+                raise HTTPException(status_code=409, detail=f"Target agent '{req.target_agent_id}' is not bound to incident")
+            if req.expected_channel_epoch is not None:
+                ev_epochs = db.execute(
+                    """
+                    SELECT DISTINCT e.channel_epoch FROM incident_evidence ie
+                    JOIN events e ON ie.detection_event_id = e.detection_event_id
+                    WHERE ie.incident_id = ?
+                    """,
+                    (incident_id,),
+                ).fetchall()
+                epochs = {r["channel_epoch"] for r in ev_epochs if r["channel_epoch"] is not None}
+                if req.expected_channel_epoch not in epochs:
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail=f"Expected channel epoch {req.expected_channel_epoch} does not match incident evidence")
+            if req.expected_target_key is not None and target_action is not None:
+                agent_for_key = req.target_agent_id or (targets["agent_ids"][0] if targets["agent_ids"] else "")
+                preview_params = build_endpoint_command_params(
+                    target_action, targets, "binding-check", incident_id, req.custom_params, target_agent_id=agent_for_key
+                )
+                actual_key = extract_target_key(target_action, preview_params, agent_for_key)
+                if actual_key != req.expected_target_key:
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail=f"Expected target key '{req.expected_target_key}' does not match resolved '{actual_key}'")
+
+        # Verify every action to be dispatched matches the pre-bound immutable authorized action set
+        bound_fps = {str(b.get("action_fingerprint")) for b in bound_actions if isinstance(b, dict) and b.get("action_fingerprint")}
+        if req.custom_params is not None and target_action is not None:
+            targets_now = get_incident_endpoint_targets(db, incident_id)
+            agent_for_fp = req.target_agent_id or (targets_now["agent_ids"][0] if targets_now["agent_ids"] else "")
+            cand_params = build_endpoint_command_params(
+                target_action, targets_now, "binding-check", incident_id, req.custom_params, target_agent_id=agent_for_fp
+            )
+            cand_key = extract_target_key(target_action, cand_params, agent_for_fp)
+            cand_fp = compute_action_fingerprint(target_action, agent_for_fp, cand_key, cand_params)
+            if cand_fp not in bound_fps:
+                db.rollback()
+                raise HTTPException(status_code=409, detail="Requested action parameters deviate from bound authorized action fingerprint")
+        else:
+            current_actions = build_authorized_action_set(db, incident_id, recommendations)
+            for ca in current_actions:
+                if target_action is not None and ca["action_type"] != target_action:
+                    continue
+                if ca["action_fingerprint"] not in bound_fps:
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail="Current action parameters or target drifted from bound authorized action set")
+                matching_bound = [b for b in bound_actions if isinstance(b, dict) and b.get("action_fingerprint") == ca["action_fingerprint"]]
+                if not matching_bound or matching_bound[0].get("channel_epochs") != ca.get("channel_epochs"):
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail="Endpoint channel epoch drifted from bound authorized action set")
+
+        # Atomic CAS transition on governance_state when transitioning from PENDING
+        if gs["approval_status"] == "PENDING":
+            cas = db.execute(
+                """
+                UPDATE governance_state
+                SET approval_status = 'APPROVING', updated_at = ?
+                WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'
+                """,
+                (now_iso, incident_id, gs["decision_id"]),
+            )
+            if cas.rowcount == 0:
+                db.rollback()
+                raise HTTPException(status_code=409, detail="Concurrent approval state transition detected")
+
+        try:
+            dispatched = dispatch_governed_response(
+                db,
+                incident_id,
+                recommendations=recommendations,
+                approved_by=req.analyst_name or "soc_analyst",
+                target_action=target_action,
+                custom_params=req.custom_params,
+                commit=False,
+                decision_id=gs["decision_id"],
+            )
+        except IneligibleEvidenceError as err:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=str(err)) from err
+        except ValueError as err:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(err)) from err
+
+        # Verify queued commands match the pre-bound immutable action fingerprints before committing
+        queued_rows = db.execute(
+            "SELECT action_fingerprint FROM endpoint_commands WHERE incident_id = ? AND decision_id = ?",
+            (incident_id, gs["decision_id"]),
+        ).fetchall()
+        for qr in queued_rows:
+            if qr["action_fingerprint"] not in bound_fps:
+                db.rollback()
+                raise HTTPException(status_code=409, detail="Queued command fingerprint does not match bound authorized action set")
+
+        db.execute("""
+            UPDATE governance_state
+            SET approval_status = 'APPROVED',
+                approved_by = ?,
+                decided_at = COALESCE(decided_at, ?),
+                updated_at = ?
+            WHERE incident_id = ? AND decision_id = ?
+        """, (req.analyst_name or "soc_analyst", now_iso, now_iso, incident_id, gs["decision_id"]))
+        db.commit()
+
         return {
             "acknowledged": True,
             "incident_id": incident_id,
+            "decision_id": gs["decision_id"],
             "approval_status": "APPROVED",
-            "message": "Mitigation already approved",
-            "dispatched_count": 0,
-            "dispatched_commands": []
+            "approved_by": req.analyst_name or "soc_analyst",
+            "dispatched_count": len(dispatched),
+            "dispatched_commands": dispatched
         }
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
-    recommendations = []
-    if inc["latest_analysis_id"]:
-        an_row = db.execute("SELECT analysis_output FROM analyses WHERE analysis_id = ?", (inc["latest_analysis_id"],)).fetchone()
-        if an_row:
-            try:
-                an_data = json.loads(an_row["analysis_output"])
-                recommendations = an_data.get("recommendations", [])
-            except Exception:
-                pass
-
-    from app.response_bridge import dispatch_governed_response, IneligibleEvidenceError, SUPPORTED_RESPONSE_ACTIONS
-    target_action = req.action.strip().upper() if isinstance(req.action, str) and req.action.strip() else None
-    if req.action is not None and target_action is None:
-        raise HTTPException(status_code=422, detail="Action must not be blank")
-    if target_action is not None:
-        if target_action not in SUPPORTED_RESPONSE_ACTIONS:
-            raise HTTPException(status_code=422, detail=f"Unsupported response action '{target_action}'")
-        rec_types = {str(r.get("type", "")).strip().upper() for r in recommendations if isinstance(r, dict)}
-        if target_action not in rec_types:
-            raise HTTPException(
-                status_code=409,
-                detail=f"Action '{target_action}' is not in governance-eligible recommendations for this incident"
-            )
-
-    try:
-        dispatched = dispatch_governed_response(
-            db,
-            incident_id,
-            recommendations=recommendations,
-            approved_by=req.analyst_name or "soc_analyst",
-            target_action=target_action,
-            custom_params=req.custom_params
-        )
-    except IneligibleEvidenceError as err:
-        raise HTTPException(status_code=409, detail=str(err)) from err
-    except ValueError as err:
-        raise HTTPException(status_code=422, detail=str(err)) from err
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    db.execute("""
-        UPDATE governance_state
-        SET approval_status = 'APPROVED', updated_at = ?
-        WHERE incident_id = ?
-    """, (now_iso, incident_id))
-    db.commit()
-
-    return {
-        "acknowledged": True,
-        "incident_id": incident_id,
-        "approval_status": "APPROVED",
-        "approved_by": req.analyst_name or "soc_analyst",
-        "dispatched_count": len(dispatched),
-        "dispatched_commands": dispatched
-    }
 
 @app.post("/api/v1/incidents/{incident_id}/governance/reject")
 def reject_governance_mitigation(
@@ -1297,50 +1635,103 @@ def reject_governance_mitigation(
     token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    inc = db.execute("SELECT incident_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
-    if not inc:
-        raise HTTPException(status_code=404, detail="Incident not found")
+    from app.governance_binding import is_approval_expired
 
-    gs = db.execute("SELECT * FROM governance_state WHERE incident_id = ?", (incident_id,)).fetchone()
-    if not gs or gs["status"] != "DECIDED":
-        raise HTTPException(status_code=400, detail="Incident has not completed governance evaluation")
+    now_dt = _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_iso = now_dt.astimezone(timezone.utc).isoformat()
 
-    gd = db.execute("SELECT decision FROM governance_decisions WHERE decision_id = ?", (gs["decision_id"],)).fetchone() if gs["decision_id"] else None
-    gd_decision = str(gd["decision"]).upper() if gd and gd["decision"] else None
-    if gd_decision != "HUMAN_APPROVAL":
-        raise HTTPException(
-            status_code=409,
-            detail=f"Mitigation rejection is only permitted for HUMAN_APPROVAL decisions (current decision: '{gd_decision or 'UNKNOWN'}')"
-        )
-    if gs["approval_status"] in ("APPROVED", "AUTO_APPROVED"):
-        raise HTTPException(
-            status_code=409,
-            detail=f"Cannot reject mitigation when approval_status is '{gs['approval_status']}'"
-        )
-    if gs["approval_status"] == "REJECTED":
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        inc = db.execute("SELECT incident_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
+        if not inc:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Incident not found")
+
+        gs = db.execute("SELECT * FROM governance_state WHERE incident_id = ?", (incident_id,)).fetchone()
+        if not gs or gs["status"] != "DECIDED":
+            db.rollback()
+            raise HTTPException(status_code=400, detail="Incident has not completed governance evaluation")
+
+        gd = db.execute(
+            """
+            SELECT decision, input_snapshot, policy_version, config_version,
+                   evidence_revision, expires_at, policy_fingerprint, authorized_actions_digest
+            FROM governance_decisions WHERE decision_id = ?
+            """,
+            (gs["decision_id"],)
+        ).fetchone() if gs["decision_id"] else None
+        gd_decision = str(gd["decision"]).upper() if gd and gd["decision"] else None
+        if gd_decision != "HUMAN_APPROVAL":
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Mitigation rejection is only permitted for HUMAN_APPROVAL decisions (current decision: '{gd_decision or 'UNKNOWN'}')"
+            )
+
+        binding_err = _validate_client_binding_fields(req, gs, gd)
+        if binding_err:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=binding_err)
+
+        if gs["approval_status"] in ("APPROVED", "AUTO_APPROVED", "APPROVING", "EXPIRED", "SUPERSEDED"):
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot reject mitigation when approval_status is '{gs['approval_status']}'"
+            )
+
+        effective_expires = gs["expires_at"] if "expires_at" in gs.keys() and gs["expires_at"] else (gd["expires_at"] if gd and "expires_at" in gd.keys() else None)
+        if gs["approval_status"] == "PENDING" and is_approval_expired(effective_expires, now_dt=now_dt):
+            db.execute(
+                "UPDATE governance_state SET approval_status = 'EXPIRED', updated_at = ? WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'",
+                (now_iso, incident_id, gs["decision_id"]),
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail="Governance approval window has expired")
+
+        if gs["approval_status"] == "REJECTED":
+            db.rollback()
+            return {
+                "acknowledged": True,
+                "incident_id": incident_id,
+                "decision_id": gs["decision_id"],
+                "approval_status": "REJECTED",
+                "rejected_by": req.analyst_name or "soc_analyst",
+                "reason": req.reason
+            }
+
+        cas = db.execute("""
+            UPDATE governance_state
+            SET approval_status = 'REJECTED',
+                approved_by = ?,
+                decided_at = ?,
+                updated_at = ?
+            WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'
+        """, (req.analyst_name or "soc_analyst", now_iso, now_iso, incident_id, gs["decision_id"]))
+        if cas.rowcount == 0:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Concurrent approval/rejection state transition detected")
+        db.commit()
+
         return {
             "acknowledged": True,
             "incident_id": incident_id,
+            "decision_id": gs["decision_id"],
             "approval_status": "REJECTED",
             "rejected_by": req.analyst_name or "soc_analyst",
             "reason": req.reason
         }
-
-    now_iso = datetime.now(timezone.utc).isoformat()
-    db.execute("""
-        UPDATE governance_state
-        SET approval_status = 'REJECTED', updated_at = ?
-        WHERE incident_id = ?
-    """, (now_iso, incident_id))
-    db.commit()
-
-    return {
-        "acknowledged": True,
-        "incident_id": incident_id,
-        "approval_status": "REJECTED",
-        "rejected_by": req.analyst_name or "soc_analyst",
-        "reason": req.reason
-    }
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 # ---------------------------------------------------------
@@ -1711,3 +2102,80 @@ def post_ml_analyst_feedback(
         )
     except ValueError as ve:
         raise HTTPException(status_code=422, detail=str(ve))
+
+
+class DetectorFeedbackRequest(BaseModel):
+    incident_id: str = Field(..., min_length=1)
+    detection_event_id: str = Field(..., min_length=1)
+    outcome: str = Field(..., min_length=1)
+    analyst_id: str = Field(..., min_length=1)
+    justification: str = Field(..., min_length=1)
+    observed_at: Optional[str] = None
+    supersedes_feedback_id: Optional[str] = None
+    idempotency_key: Optional[str] = None
+
+
+@app.post("/api/v1/governance/detector-feedback", status_code=status.HTTP_201_CREATED)
+def post_detector_feedback(
+    payload: DetectorFeedbackRequest,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.adaptive_trust import record_detector_feedback
+
+    try:
+        return record_detector_feedback(
+            db,
+            incident_id=payload.incident_id,
+            detection_event_id=payload.detection_event_id,
+            outcome=payload.outcome,
+            analyst_id=payload.analyst_id,
+            authorized_principal=principal,
+            justification=payload.justification,
+            observed_at=payload.observed_at,
+            supersedes_feedback_id=payload.supersedes_feedback_id,
+            idempotency_key=payload.idempotency_key,
+            now_dt=_utc_now(),
+        )
+    except ValueError as ve:
+        msg = str(ve)
+        if "Conflicting feedback" in msg or "rate limit" in msg.lower():
+            raise HTTPException(status_code=409, detail=msg)
+        raise HTTPException(status_code=422, detail=msg)
+
+
+@app.get("/api/v1/governance/detector-reliability")
+def get_detector_reliability(
+    detector_key: Optional[str] = None,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.adaptive_trust import compute_detector_reliability, load_adaptive_trust_config
+
+    cfg = load_adaptive_trust_config()
+    now_dt = _utc_now()
+    if detector_key:
+        rows = db.execute(
+            "SELECT DISTINCT os, detector_id, detector_revision, model_identity, detection_source FROM detector_feedback WHERE detector_key = ? LIMIT 1",
+            (detector_key,),
+        ).fetchall()
+        est = compute_detector_reliability(db, detector_key, eval_dt=now_dt, config=cfg)
+        if rows:
+            est["identity"] = dict(rows[0])
+        return {"config": cfg, "detectors": [est]}
+
+    keys = db.execute(
+        "SELECT DISTINCT detector_key, os, detector_id, detector_revision, model_identity, detection_source FROM detector_feedback ORDER BY detector_id ASC"
+    ).fetchall()
+    detectors = []
+    for k in keys:
+        est = compute_detector_reliability(db, k["detector_key"], eval_dt=now_dt, config=cfg)
+        est["identity"] = {
+            "os": k["os"],
+            "detector_id": k["detector_id"],
+            "detector_revision": k["detector_revision"],
+            "model_identity": k["model_identity"],
+            "detection_source": k["detection_source"],
+        }
+        detectors.append(est)
+    return {"config": cfg, "detectors": detectors}

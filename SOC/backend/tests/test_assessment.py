@@ -99,11 +99,11 @@ class TestAssessmentEngineDB(unittest.TestCase):
         self._add_mitre(inc_id, "T1071")
         self._add_mitre(inc_id, "T1059")
         # 3 distinct tech. C = min(1.0, 3 * 0.3) = 0.9
-        # Risk = (0.5 * 1.0 + 0.9 * 1.0) / 2.0 = 0.7
+        # severity_anchored_v2 (beta_C = 0.5): R_v2 = 0.5 + 0.5 * (1 - 0.5) * 0.9 = 0.725
 
         self.engine.process_incident(self.conn, inc_id)
         row = self.conn.execute("SELECT * FROM assessments WHERE incident_id = ?", (inc_id,)).fetchone()
-        self.assertAlmostEqual(row["risk_score"], 0.7)
+        self.assertAlmostEqual(row["risk_score"], 0.725)
         expl = json.loads(row["risk_explanation"])
         self.assertAlmostEqual(expl["normalized_C"], 0.9)
 
@@ -229,9 +229,11 @@ class TestAssessmentWorkerIntegration(unittest.TestCase):
         os.unlink(self.db_path)
 
     def test_worker_claim_and_process(self):
-        # Create incident
+        # Create incident with primary evidence
         now = "2026-10-04T12:00:00Z"
         self.conn.execute("INSERT INTO incidents (incident_id, created_at, updated_at, first_seen, last_seen, max_severity, status) VALUES ('w1', ?, ?, ?, ?, 'HIGH', 'OPEN')", (now, now, now, now))
+        self.conn.execute("INSERT INTO events (detection_event_id, data) VALUES ('ev_w1', ?)", (json.dumps({"detection_event_id": "ev_w1", "confidence": 0.8}),))
+        self.conn.execute("INSERT INTO incident_evidence (incident_id, detection_event_id) VALUES ('w1', 'ev_w1')")
         self.conn.execute("INSERT INTO assessment_state (incident_id, status, attempts, updated_at) VALUES ('w1', 'PENDING', 0, ?)", (now,))
         self.conn.commit()
 
@@ -248,6 +250,8 @@ class TestAssessmentWorkerIntegration(unittest.TestCase):
     def test_worker_stale_recovery(self):
         stale_time = "2020-01-01T12:00:00Z"
         self.conn.execute("INSERT INTO incidents (incident_id, created_at, updated_at, first_seen, last_seen, max_severity, status) VALUES ('w2', ?, ?, ?, ?, 'HIGH', 'OPEN')", (stale_time, stale_time, stale_time, stale_time))
+        self.conn.execute("INSERT INTO events (detection_event_id, data) VALUES ('ev_w2', ?)", (json.dumps({"detection_event_id": "ev_w2", "confidence": 0.8}),))
+        self.conn.execute("INSERT INTO incident_evidence (incident_id, detection_event_id) VALUES ('w2', 'ev_w2')")
         self.conn.execute("INSERT INTO assessment_state (incident_id, status, attempts, updated_at) VALUES ('w2', 'PROCESSING', 0, ?)", (stale_time,))
         self.conn.commit()
 

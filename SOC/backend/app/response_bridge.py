@@ -935,6 +935,7 @@ def dispatch_governed_response(
     target_action: Optional[str] = None,
     custom_params: Optional[Dict[str, Any]] = None,
     commit: bool = True,
+    decision_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Translates approved/autonomous mitigation recommendations into actionable endpoint_commands
@@ -964,9 +965,13 @@ def dispatch_governed_response(
         for rec in recommendations:
             r_type = rec.get("type", "").upper()
             if r_type and r_type in SUPPORTED_RESPONSE_ACTIONS:
+                rec_custom = custom_params
+                if rec_custom is None and isinstance(rec.get("target_params"), dict):
+                    rec_custom = rec.get("target_params")
                 actions_to_process.append({
                     "type": r_type,
-                    "reason": rec.get("reason", f"Governed recommendation {r_type} approved by {approved_by}")
+                    "reason": rec.get("reason", f"Governed recommendation {r_type} approved by {approved_by}"),
+                    "custom_params": rec_custom,
                 })
 
     dispatched = []
@@ -985,13 +990,16 @@ def dispatch_governed_response(
         conn.execute(f"SAVEPOINT {outer_sp}")
 
     try:
+        from app.governance_binding import compute_action_fingerprint, extract_target_key
+
         for action_item in actions_to_process:
             cmd_type = action_item["type"]
             reason = action_item["reason"]
+            item_custom_params = action_item.get("custom_params", custom_params)
 
             if cmd_type == "DISABLE_ACCOUNT":
                 # Cardinality and target validation strictly enforced: NEVER broadcast
-                params = build_endpoint_command_params(cmd_type, targets, reason, incident_id, custom_params)
+                params = build_endpoint_command_params(cmd_type, targets, reason, incident_id, item_custom_params)
                 params["approved_by"] = approved_by
 
                 if params.get("status") == "ESCALATION_REQUIRED":
@@ -1005,19 +1013,25 @@ def dispatch_governed_response(
                 if not target_agent:
                     raise ValueError(f"Missing target_agent_id for DISABLE_ACCOUNT in incident {incident_id}")
 
+                target_key = extract_target_key(cmd_type, params, target_agent)
+                action_fp = compute_action_fingerprint(cmd_type, target_agent, target_key, params)
+
                 # Savepoint per action to guarantee atomic lease reservation and rollback on conflict
                 sp_name = f"sp_lease_disable_{uuid.uuid4().hex[:8]}"
                 conn.execute(f"SAVEPOINT {sp_name}")
                 try:
-                    # 1. Check existing lease
+                    # 1. Check existing lease (exact target OR ambiguous legacy target_key='' lease)
                     lease_check = conn.execute(
-                        "SELECT lease_id FROM action_leases WHERE agent_id = ? AND incident_id = ? AND action_type = ?",
-                        (target_agent, incident_id, cmd_type)
+                        """
+                        SELECT lease_id, target_key FROM action_leases
+                        WHERE agent_id = ? AND incident_id = ? AND action_type = ? AND (target_key = ? OR target_key = '')
+                        """,
+                        (target_agent, incident_id, cmd_type, target_key)
                     ).fetchone()
                     if lease_check:
                         logger.info(
-                            f"Action lease already active for {cmd_type} on {target_agent} (incident {incident_id}). "
-                            f"Suppressing duplicate command."
+                            f"Action lease already active for {cmd_type} ({lease_check['target_key'] or 'legacy-ambiguous'}) "
+                            f"on {target_agent} (incident {incident_id}). Suppressing duplicate command."
                         )
                         conn.execute(f"RELEASE SAVEPOINT {sp_name}")
                         continue
@@ -1025,9 +1039,10 @@ def dispatch_governed_response(
                     # 2. Reserve lease BEFORE command insertion (Requirement 8: handle uniqueness conflicts without duplicate commands)
                     lease_id = str(uuid.uuid4())
                     conn.execute("""
-                        INSERT INTO action_leases (lease_id, agent_id, incident_id, action_type, command_id, granted_at)
-                        VALUES (?, ?, ?, ?, NULL, ?)
-                    """, (lease_id, target_agent, incident_id, cmd_type, now_iso))
+                        INSERT INTO action_leases (
+                            lease_id, agent_id, incident_id, action_type, target_key, decision_id, action_fingerprint, command_id, granted_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                    """, (lease_id, target_agent, incident_id, cmd_type, target_key, decision_id, action_fp, now_iso))
 
                     # 3. Create endpoint & command
                     ep_check = conn.execute("SELECT 1 FROM endpoints WHERE agent_id = ?", (target_agent,)).fetchone()
@@ -1042,9 +1057,9 @@ def dispatch_governed_response(
                     params_json = json.dumps(params)
                     conn.execute("""
                         INSERT INTO endpoint_commands (
-                            command_id, agent_id, command_type, parameters, status, result, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?)
-                    """, (cmd_id, target_agent, cmd_type, params_json, now_iso, now_iso))
+                            command_id, agent_id, command_type, parameters, status, result, incident_id, decision_id, action_fingerprint, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?)
+                    """, (cmd_id, target_agent, cmd_type, params_json, incident_id, decision_id, action_fp, now_iso, now_iso))
 
                     # 4. Bind command_id to lease
                     conn.execute("UPDATE action_leases SET command_id = ? WHERE lease_id = ?", (cmd_id, lease_id))
@@ -1083,18 +1098,28 @@ def dispatch_governed_response(
                         process_scoped_agents = eligible_proc_agents
 
                 for agent_id in process_scoped_agents:
+                    params = build_endpoint_command_params(
+                        cmd_type, targets, reason, incident_id, item_custom_params, target_agent_id=agent_id
+                    )
+                    params["approved_by"] = approved_by
+                    target_key = extract_target_key(cmd_type, params, agent_id)
+                    action_fp = compute_action_fingerprint(cmd_type, agent_id, target_key, params)
+
                     sp_name = f"sp_lease_{cmd_type}_{uuid.uuid4().hex[:8]}"
                     conn.execute(f"SAVEPOINT {sp_name}")
                     try:
-                        # 1. Check existing lease
+                        # 1. Check existing lease (exact target OR ambiguous legacy target_key='' lease)
                         lease_check = conn.execute(
-                            "SELECT lease_id FROM action_leases WHERE agent_id = ? AND incident_id = ? AND action_type = ?",
-                            (agent_id, incident_id, cmd_type)
+                            """
+                            SELECT lease_id, target_key FROM action_leases
+                            WHERE agent_id = ? AND incident_id = ? AND action_type = ? AND (target_key = ? OR target_key = '')
+                            """,
+                            (agent_id, incident_id, cmd_type, target_key)
                         ).fetchone()
                         if lease_check:
                             logger.info(
-                                f"Action lease already active for {cmd_type} on {agent_id} (incident {incident_id}). "
-                                f"Suppressing duplicate command."
+                                f"Action lease already active for {cmd_type} ({lease_check['target_key'] or 'legacy-ambiguous'}) "
+                                f"on {agent_id} (incident {incident_id}). Suppressing duplicate command."
                             )
                             conn.execute(f"RELEASE SAVEPOINT {sp_name}")
                             continue
@@ -1102,9 +1127,10 @@ def dispatch_governed_response(
                         # 2. Reserve lease BEFORE command insertion
                         lease_id = str(uuid.uuid4())
                         conn.execute("""
-                            INSERT INTO action_leases (lease_id, agent_id, incident_id, action_type, command_id, granted_at)
-                            VALUES (?, ?, ?, ?, NULL, ?)
-                        """, (lease_id, agent_id, incident_id, cmd_type, now_iso))
+                            INSERT INTO action_leases (
+                                lease_id, agent_id, incident_id, action_type, target_key, decision_id, action_fingerprint, command_id, granted_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                        """, (lease_id, agent_id, incident_id, cmd_type, target_key, decision_id, action_fp, now_iso))
 
                         # 3. Create endpoint & command
                         ep_check = conn.execute("SELECT 1 FROM endpoints WHERE agent_id = ?", (agent_id,)).fetchone()
@@ -1115,18 +1141,13 @@ def dispatch_governed_response(
                                 VALUES (?, ?, 'unknown', 'ONLINE', ?)
                             """, (agent_id, primary_host, now_iso))
 
-                        params = build_endpoint_command_params(
-                            cmd_type, targets, reason, incident_id, custom_params, target_agent_id=agent_id
-                        )
-                        params["approved_by"] = approved_by
-
                         cmd_id = str(uuid.uuid4())
                         params_json = json.dumps(params)
                         conn.execute("""
                             INSERT INTO endpoint_commands (
-                                command_id, agent_id, command_type, parameters, status, result, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?)
-                        """, (cmd_id, agent_id, cmd_type, params_json, now_iso, now_iso))
+                                command_id, agent_id, command_type, parameters, status, result, incident_id, decision_id, action_fingerprint, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?)
+                        """, (cmd_id, agent_id, cmd_type, params_json, incident_id, decision_id, action_fp, now_iso, now_iso))
 
                         # 4. Bind command_id to lease
                         conn.execute("UPDATE action_leases SET command_id = ? WHERE lease_id = ?", (cmd_id, lease_id))

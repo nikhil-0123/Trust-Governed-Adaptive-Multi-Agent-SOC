@@ -66,16 +66,19 @@ class TestGovernanceWorker(unittest.TestCase):
             """, (incident_id, det_id))
 
             # Insert assessment
+            snap = json.dumps({"confidence_coverage": 1.0, "confidence_coverage_complete": True})
             conn.execute("""
                 INSERT INTO assessments (assessment_id, incident_id, trust_score, risk_score, status, formula_version, config_version, input_snapshot, created_at)
-                VALUES (?, ?, 0.9, 0.1, ?, '1', '1', '{}', ?)
-            """, (assessment_id, incident_id, assessment_status, now_iso))
+                VALUES (?, ?, 0.9, 0.1, ?, '1', '1', ?, ?)
+            """, (assessment_id, incident_id, assessment_status, snap, now_iso))
 
             # Insert analysis
             analysis_output = json.dumps({
                 "status": analysis_status,
                 "recommendations": [{"type": "ISOLATE", "supporting_claims": ["c1"]}],
-                "verification_results": [{"claim_id": "c1", "verification_status": "VERIFIED"}]
+                "verification_results": [{"claim_id": "c1", "verification_status": "VERIFIED"}],
+                "uncertainty": {"overall_confidence": 0.9},
+                "_server_confidence_calibration": {"is_calibrated": True, "calibrator_version": "test-cal-v1"},
             })
             conn.execute("""
                 INSERT INTO analyses (analysis_id, incident_id, assessment_id, assessment_snapshot, status, model_provenance, prompt_versions, analysis_output, created_at)
@@ -212,6 +215,7 @@ class TestGovernanceWorker(unittest.TestCase):
         # 4. Valid config parses
         with tempfile.NamedTemporaryFile("w", delete=False) as f:
             cfg["severity_policy"] = {"LOW": "AUTO_APPROVE"}
+            cfg["verification_policy"] = {"VERIFIED": "AUTO_APPROVE", "CONTRADICTED": "REJECT"}
             json.dump(cfg, f)
             temp_path = f.name
 

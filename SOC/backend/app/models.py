@@ -181,14 +181,46 @@ class EndpointInfo(BaseModel):
     capabilities: List[str] = Field(default_factory=list)
 
 class GovernanceApprovalRequest(BaseModel):
+    decision_id: str = Field(..., min_length=1)
     action: Optional[str] = None  # Specific action to approve (e.g. ISOLATE_HOST or BLOCK_SOURCE), or None for all
     analyst_name: Optional[str] = "soc_analyst"
     reason: Optional[str] = "Analyst approved recommended mitigation"
     custom_params: Optional[Dict[str, Any]] = None
+    assessment_id: Optional[str] = None
+    analysis_id: Optional[str] = None
+    evidence_revision: Optional[str] = None
+    policy_version: Optional[str] = None
+    config_version: Optional[str] = None
+    recommendation_id: Optional[str] = None
+    target_agent_id: Optional[str] = None
+    expected_channel_epoch: Optional[int] = None
+    expected_target_key: Optional[str] = None
+
+    @field_validator("decision_id")
+    @classmethod
+    def validate_decision_id_non_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("decision_id must not be blank")
+        return cleaned
 
 class GovernanceRejectionRequest(BaseModel):
+    decision_id: str = Field(..., min_length=1)
     analyst_name: Optional[str] = "soc_analyst"
     reason: str = Field(default="Analyst rejected recommended mitigation", min_length=1)
+    assessment_id: Optional[str] = None
+    analysis_id: Optional[str] = None
+    evidence_revision: Optional[str] = None
+    policy_version: Optional[str] = None
+    config_version: Optional[str] = None
+
+    @field_validator("decision_id")
+    @classmethod
+    def validate_reject_decision_id_non_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("decision_id must not be blank")
+        return cleaned
 
     @field_validator("reason")
     @classmethod
@@ -202,8 +234,12 @@ class IncidentGovernanceStatus(BaseModel):
     incident_id: str
     decision_id: Optional[str] = None
     decision: Optional[str] = None
-    approval_status: str  # PENDING, AUTO_APPROVED, APPROVED, REJECTED, NOT_REQUIRED
+    approval_status: str  # PENDING, AUTO_APPROVED, APPROVED, REJECTED, EXPIRED, SUPERSEDED, NOT_REQUIRED
     reason: Optional[str] = None
+    expires_at: Optional[str] = None
+    evidence_revision: Optional[str] = None
+    policy_version: Optional[str] = None
+    config_version: Optional[str] = None
     recommendations: List[Dict[str, Any]] = Field(default_factory=list)
     dispatched_commands: List[EndpointCommand] = Field(default_factory=list)
     updated_at: Optional[str] = None

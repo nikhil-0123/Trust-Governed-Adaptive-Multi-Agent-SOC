@@ -1,20 +1,31 @@
+import math
 import threading
 import json
 import logging
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
+from typing import Callable, Optional
 
+from app.adaptive_trust import evaluate_incident_detector_reliability, load_adaptive_trust_config
+from app.canonical import compute_payload_hash
 from app.database import get_db_connection
 from app.governance import GovernancePolicyEngine, GovernanceDecision
+from app.governance_binding import (
+    build_authorized_action_set,
+    compute_incident_evidence_revision,
+    compute_policy_fingerprint,
+    is_approval_expired,
+)
 
 logger = logging.getLogger(__name__)
 
 class GovernanceWorker(threading.Thread):
-    def __init__(self, config_path: str = None):
+    def __init__(self, config_path: str = None, clock_fn: Optional[Callable[[], datetime]] = None):
         super().__init__(daemon=True, name="GovernanceWorker")
         self._stop_event = threading.Event()
+        self._clock_fn = clock_fn or (lambda: datetime.now(timezone.utc))
         
         self.config_path = config_path or "app/governance_config.json"
         self.is_valid = False
@@ -36,6 +47,12 @@ class GovernanceWorker(threading.Thread):
             
         if self.is_valid:
             self.engine = GovernancePolicyEngine(self.config)
+            try:
+                self.adaptive_trust_config = load_adaptive_trust_config()
+            except Exception as at_exc:
+                logger.warning(f"Failed to load adaptive_trust_config; defaulting disabled: {at_exc}")
+                self.adaptive_trust_config = None
+            self.approval_timeout_seconds = int(self.config.get("approval_timeout_seconds", 86400))
             ws = self.config.get("worker_settings", {})
             self.poll_interval = ws.get("poll_interval_seconds", 5)
             self.stale_timeout = ws.get("stale_processing_seconds", 3600)
@@ -43,6 +60,7 @@ class GovernanceWorker(threading.Thread):
             self.max_retries = max(1, int(ws.get("max_retries", 3)))
         else:
             self.engine = None
+            self.approval_timeout_seconds = 86400
             self.poll_interval = 5
             self.stale_timeout = 3600
             self.batch_size = 100
@@ -60,22 +78,28 @@ class GovernanceWorker(threading.Thread):
                 raise ValueError(f"Missing required config section: {k}")
 
         for k, v in self.config["trust_policy"].items():
-            if not isinstance(v, (int, float)) or not (0.0 <= v <= 1.0):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (0.0 <= float(v) <= 1.0):
                 raise ValueError(f"Trust policy value {k} out of range [0.0, 1.0]: {v}")
                 
         for k, v in self.config["risk_policy"].items():
-            if not isinstance(v, (int, float)) or not (0.0 <= v <= 1.0):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (0.0 <= float(v) <= 1.0):
                 raise ValueError(f"Risk policy value {k} out of range [0.0, 1.0]: {v}")
                 
         for k, v in self.config["confidence_threshold"].items():
-            if not isinstance(v, (int, float)) or not (0.0 <= v <= 1.0):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (0.0 <= float(v) <= 1.0):
                 raise ValueError(f"Confidence threshold value {k} out of range [0.0, 1.0]: {v}")
                 
         if not isinstance(self.config["severity_policy"], dict) or not self.config["severity_policy"]:
             raise ValueError("severity_policy must be a non-empty dictionary")
+
+        if not isinstance(self.config["verification_policy"], dict) or not self.config["verification_policy"]:
+            raise ValueError("verification_policy must be a non-empty dictionary")
             
         if not isinstance(self.config["autonomous_action_allowlist"], list):
             raise ValueError("autonomous_action_allowlist must be a list")
+
+        # Enforce mandatory security invariants at config load time
+        GovernancePolicyEngine(self.config)
 
     def start_worker(self):
         self.start()
@@ -93,14 +117,48 @@ class GovernanceWorker(threading.Thread):
             self._stop_event.wait(self.poll_interval)
         logger.info("GovernanceWorker stopped.")
 
+    def expire_pending_approvals(self, conn) -> int:
+        """Transition any PENDING approval whose deadline has passed to EXPIRED."""
+        now_dt = self._clock_fn()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_iso = now_dt.astimezone(timezone.utc).isoformat()
+        rows = conn.execute(
+            """
+            SELECT incident_id, decision_id, expires_at
+            FROM governance_state
+            WHERE status = 'DECIDED' AND approval_status = 'PENDING' AND expires_at IS NOT NULL
+            """
+        ).fetchall()
+        expired_count = 0
+        for row in rows:
+            if is_approval_expired(row["expires_at"], now_dt=now_dt):
+                cur = conn.execute(
+                    """
+                    UPDATE governance_state
+                    SET approval_status = 'EXPIRED', updated_at = ?
+                    WHERE incident_id = ? AND decision_id = ? AND approval_status = 'PENDING'
+                    """,
+                    (now_iso, row["incident_id"], row["decision_id"]),
+                )
+                expired_count += cur.rowcount
+        if expired_count > 0:
+            conn.commit()
+        return expired_count
+
     def run_once(self):
         if not getattr(self, 'is_valid', False):
             return
             
         with get_db_connection() as conn:
+            self.expire_pending_approvals(conn)
+
             # 1. Discover work - We need incidents that have a completed analysis but no governance_state yet
             # OR governance_state is PENDING/FAILED (below max_retries) or stale PROCESSING (or pointer moved).
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_dt = self._clock_fn()
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            now_iso = now_dt.astimezone(timezone.utc).isoformat()
             stale_window = f"-{int(self.stale_timeout)} seconds"
             
             # Find eligible incidents by looking at the incidents table latest pointers.
@@ -144,12 +202,23 @@ class GovernanceWorker(threading.Thread):
                             assessment_id = excluded.assessment_id,
                             analysis_id = excluded.analysis_id,
                             status = 'PROCESSING',
+                            approval_status = CASE
+                                WHEN governance_state.analysis_id != excluded.analysis_id
+                                  OR governance_state.assessment_id != excluded.assessment_id THEN 'SUPERSEDED'
+                                ELSE governance_state.approval_status
+                            END,
+                            expires_at = CASE
+                                WHEN governance_state.analysis_id != excluded.analysis_id
+                                  OR governance_state.assessment_id != excluded.assessment_id THEN NULL
+                                ELSE governance_state.expires_at
+                            END,
                             attempts = CASE
                                 WHEN governance_state.analysis_id != excluded.analysis_id THEN 1
                                 ELSE governance_state.attempts + 1
                             END,
                             updated_at = ?
                         WHERE analysis_id != excluded.analysis_id
+                           OR assessment_id != excluded.assessment_id
                            OR (
                                (
                                    status IN ('PENDING', 'FAILED')
@@ -216,9 +285,30 @@ class GovernanceWorker(threading.Thread):
         assessment_dict = dict(a_row)
         analysis_dict = json.loads(an_row["analysis_output"])
         severity = inc_row["max_severity"]
+        evidence_revision = compute_incident_evidence_revision(conn, incident_id)
+        policy_fingerprint = compute_policy_fingerprint(self.config, getattr(self, "adaptive_trust_config", None))
+        authorized_actions = build_authorized_action_set(
+            conn, incident_id, analysis_dict.get("recommendations", []) if isinstance(analysis_dict, dict) else []
+        )
+        authorized_actions_digest = compute_payload_hash({"authorized_actions": authorized_actions})
+
+        now_dt = self._clock_fn()
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.astimezone(timezone.utc)
+        now_iso = now_dt.isoformat()
+
+        adaptive_reliability = None
+        at_cfg = getattr(self, "adaptive_trust_config", None)
+        if isinstance(at_cfg, dict) and at_cfg.get("governance_mode") != "disabled":
+            adaptive_reliability = evaluate_incident_detector_reliability(
+                conn, incident_id, eval_dt=now_dt, config=at_cfg
+            )
         
         # Calculate decision purely in memory
-        decision_obj = self.engine.evaluate(analysis_dict, assessment_dict, severity)
+        decision_obj = self.engine.evaluate(
+            analysis_dict, assessment_dict, severity, adaptive_reliability=adaptive_reliability
+        )
         
         # Defense-in-depth: Reject incidents containing quarantined, retired, future-epoch, or LEGACY_UNVERIFIED evidence
         from app.response_bridge import check_incident_evidence_eligibility
@@ -250,15 +340,22 @@ class GovernanceWorker(threading.Thread):
                 )
 
         decision_id = str(uuid.uuid4())
-        
+
         approval_status = "NOT_REQUIRED"
+        expires_at = None
         if decision_obj.decision == "HUMAN_APPROVAL":
             approval_status = "PENDING"
-            
+            expires_at = (now_dt + timedelta(seconds=self.approval_timeout_seconds)).isoformat()
+
         input_snapshot = {
             "incident_id": incident_id,
             "assessment_id": assessment_id,
             "analysis_id": analysis_id,
+            "evidence_revision": evidence_revision,
+            "policy_fingerprint": policy_fingerprint,
+            "adaptive_reliability_snapshot": adaptive_reliability,
+            "authorized_actions": authorized_actions,
+            "authorized_actions_digest": authorized_actions_digest,
             "trust_score": assessment_dict["trust_score"],
             "risk_score": assessment_dict["risk_score"],
             "assessment_status": assessment_dict["status"],
@@ -269,24 +366,25 @@ class GovernanceWorker(threading.Thread):
             "authoritative_mitre_context": analysis_dict.get("authoritative_mitre_context"),
             "uncertainty": analysis_dict.get("uncertainty"),
             "policy_version": decision_obj.policy_version,
-            "config_version": decision_obj.config_version
+            "config_version": decision_obj.config_version,
+            "expires_at": expires_at,
         }
         
         try:
             conn.execute("BEGIN TRANSACTION")
             
-            now_iso = datetime.now(timezone.utc).isoformat()
-            
             # Persist historical decision immutably
             conn.execute("""
                 INSERT INTO governance_decisions (
                     decision_id, incident_id, assessment_id, analysis_id, 
-                    decision, reason, input_snapshot, policy_version, config_version, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    decision, reason, input_snapshot, policy_version, config_version,
+                    evidence_revision, expires_at, policy_fingerprint, authorized_actions_digest, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 decision_id, incident_id, assessment_id, analysis_id,
                 decision_obj.decision, decision_obj.reason,
-                json.dumps(input_snapshot), decision_obj.policy_version, decision_obj.config_version, now_iso
+                json.dumps(input_snapshot), decision_obj.policy_version, decision_obj.config_version,
+                evidence_revision, expires_at, policy_fingerprint, authorized_actions_digest, now_iso
             ))
             
             # Check A/B race before updating state pointer
@@ -306,6 +404,7 @@ class GovernanceWorker(threading.Thread):
                             recs,
                             approved_by="AUTONOMOUS_GOVERNANCE",
                             commit=False,
+                            decision_id=decision_id,
                         )
                     except Exception as bridge_err:
                         dispatch_error = f"DISPATCH_ERROR: {bridge_err}"
@@ -313,15 +412,72 @@ class GovernanceWorker(threading.Thread):
 
                 conn.execute("""
                     UPDATE governance_state
-                    SET status = 'DECIDED', decision_id = ?, approval_status = ?, last_error = ?, updated_at = ?
+                    SET status = 'DECIDED',
+                        decision_id = ?,
+                        approval_status = ?,
+                        expires_at = ?,
+                        evidence_revision = ?,
+                        policy_version = ?,
+                        config_version = ?,
+                        policy_fingerprint = ?,
+                        authorized_actions_digest = ?,
+                        last_error = ?,
+                        updated_at = ?
                     WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ?
-                """, (decision_id, approval_status, dispatch_error, now_iso, incident_id, assessment_id, analysis_id))
+                """, (
+                    decision_id, approval_status, expires_at, evidence_revision,
+                    decision_obj.policy_version, decision_obj.config_version,
+                    policy_fingerprint, authorized_actions_digest,
+                    dispatch_error, now_iso, incident_id, assessment_id, analysis_id
+                ))
             
             conn.commit()
         except sqlite3.IntegrityError:
             conn.rollback()
             logger.info(f"Duplicate governance processing prevented by uniqueness for {incident_id}/{assessment_id}/{analysis_id}")
-            # Mark processing as successfully completed since another worker did it
+            existing = conn.execute(
+                """
+                SELECT decision_id, decision, policy_version, config_version, evidence_revision, expires_at
+                FROM governance_decisions
+                WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ?
+                """,
+                (incident_id, assessment_id, analysis_id),
+            ).fetchone()
+            if existing:
+                conn.execute("BEGIN TRANSACTION")
+                conn.execute(
+                    """
+                    UPDATE governance_state
+                    SET status = 'DECIDED',
+                        decision_id = ?,
+                        approval_status = CASE
+                            WHEN governance_state.approval_status IN ('APPROVED', 'REJECTED', 'EXPIRED', 'SUPERSEDED', 'AUTO_APPROVED')
+                                THEN governance_state.approval_status
+                            WHEN ? = 'HUMAN_APPROVAL' THEN 'PENDING'
+                            ELSE 'NOT_REQUIRED'
+                        END,
+                        expires_at = COALESCE(governance_state.expires_at, ?),
+                        evidence_revision = COALESCE(governance_state.evidence_revision, ?),
+                        policy_version = COALESCE(governance_state.policy_version, ?),
+                        config_version = COALESCE(governance_state.config_version, ?),
+                        last_error = NULL,
+                        updated_at = ?
+                    WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ?
+                    """,
+                    (
+                        existing["decision_id"],
+                        existing["decision"],
+                        existing["expires_at"],
+                        existing["evidence_revision"],
+                        existing["policy_version"],
+                        existing["config_version"],
+                        now_iso,
+                        incident_id,
+                        assessment_id,
+                        analysis_id,
+                    ),
+                )
+                conn.commit()
         except Exception as e:
             conn.rollback()
             raise Exception(f"Persistence error: {e}")

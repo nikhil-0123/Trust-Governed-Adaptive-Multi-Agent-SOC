@@ -1,6 +1,7 @@
 {
-  "config_version": "v1.0-experimental",
-  "formula_version": "linear_weighted_v1",
+  "config_version": "v2.0-experimental",
+  "formula_version": "severity_anchored_v2",
+  "trust_formula_version": "evidence_quality_v1",
 
   "factors": {
     "trust": {
@@ -34,7 +35,8 @@
 
   "feature_normalization": {
     "evidence_volume_k_factor": 0.1,
-    "mitre_technique_base_weight": 0.3
+    "mitre_technique_base_weight": 0.3,
+    "mitre_context_uplift_beta": 0.5
   },
 
   "worker": {

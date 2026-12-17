@@ -1,0 +1,15 @@
+{
+  "config_version": "v1.0-experimental",
+  "formula_version": "decayed_beta_bernoulli_v1",
+  "prior_alpha": 5.0,
+  "prior_beta": 5.0,
+  "half_life_days": 30.0,
+  "min_unique_observations": 10,
+  "min_decayed_feedback_mass": 10.0,
+  "min_distinct_analysts": 1,
+  "governance_mode": "advisory",
+  "demotion_min_reliability": 0.35,
+  "rate_limit_max_per_analyst_hour": 60,
+  "rate_limit_max_per_principal_hour": 120,
+  "notes": "Illustrative experimental parameters (not empirically validated). governance_mode='advisory' by default until W3-D calibration."
+}

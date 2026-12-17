@@ -1,13 +1,12 @@
 {
     "environment": "DEVELOPMENT / EXPERIMENTAL",
-    "policy_version": "v1.0",
-    "config_version": "v1.0",
+    "policy_version": "v2.0",
+    "config_version": "v2.0",
     "trust_policy": {
         "global_reject_max_trust_threshold": 0.2,
         "auto_approve_min_trust": 0.35
     },
     "risk_policy": {
-        "global_reject_min_risk_threshold": 0.9,
         "auto_approve_max_risk": 0.4
     },
     "severity_policy": {

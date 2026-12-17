@@ -68,14 +68,16 @@ class TestP0WorkerReliability(unittest.TestCase):
             conn.execute("INSERT INTO incident_evidence (incident_id, detection_event_id) VALUES ('inc1', 'ev1')")
             conn.execute("INSERT INTO incident_entities (incident_id, entity_type, entity_value) VALUES ('inc1', 'agent_id', 'a1')")
             conn.execute(
-                "INSERT INTO assessments (assessment_id, incident_id, trust_score, risk_score, status, formula_version, config_version, input_snapshot, created_at) VALUES ('ass1', 'inc1', 0.9, 0.1, 'COMPLETED', '1', '1', '{}', ?)",
-                (now_iso,),
+                "INSERT INTO assessments (assessment_id, incident_id, trust_score, risk_score, status, formula_version, config_version, input_snapshot, created_at) VALUES ('ass1', 'inc1', 0.9, 0.1, 'COMPLETED', '1', '1', ?, ?)",
+                (json.dumps({"confidence_coverage": 1.0, "confidence_coverage_complete": True}), now_iso),
             )
             ana_out = json.dumps(
                 {
                     "status": "COMPLETED",
                     "recommendations": [{"type": "BLOCK_SOURCE", "supporting_claims": ["c1"]}],
                     "verification_results": [{"claim_id": "c1", "verification_status": "VERIFIED"}],
+                    "uncertainty": {"overall_confidence": 0.95},
+                    "_server_confidence_calibration": {"is_calibrated": True, "calibrator_version": "test-v1"},
                 }
             )
             conn.execute(

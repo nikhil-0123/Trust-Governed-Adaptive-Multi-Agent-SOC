@@ -54,12 +54,14 @@ class TestGovernanceEngine(unittest.TestCase):
                 }
             ],
             "authoritative_mitre_context": [],
-            "uncertainty": {"overall_confidence": 0.9}
+            "uncertainty": {"overall_confidence": 0.9},
+            "_server_confidence_calibration": {"is_calibrated": True, "calibrator_version": "test-cal-v1"},
         }
         self.base_assessment = {
             "status": "COMPLETED",
             "trust_score": 0.9,
-            "risk_score": 0.1
+            "risk_score": 0.1,
+            "input_snapshot": {"confidence_coverage": 1.0, "confidence_coverage_complete": True},
         }
         self.base_severity = "LOW"
 
@@ -74,10 +76,10 @@ class TestGovernanceEngine(unittest.TestCase):
         dec = self.engine.evaluate(self.base_analysis, self.base_assessment, self.base_severity)
         self.assertEqual(dec.decision, "REJECT")
 
-    def test_global_reject_risk(self):
+    def test_high_risk_escalates_not_reject(self):
         self.base_assessment["risk_score"] = 0.95
         dec = self.engine.evaluate(self.base_analysis, self.base_assessment, self.base_severity)
-        self.assertEqual(dec.decision, "REJECT")
+        self.assertEqual(dec.decision, "HUMAN_APPROVAL")
 
     # D: High Trust, High Risk (Downgrade to HUMAN_APPROVAL)
     def test_high_risk_downgrade(self):

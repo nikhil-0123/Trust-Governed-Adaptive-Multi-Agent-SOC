@@ -655,7 +655,7 @@ class TestMitreWP00Synchronization(unittest.TestCase):
             assessor.process_incident(conn, "inc-gov-recon")
             conn.commit()
             a_recon = dict(conn.execute("SELECT * FROM assessments WHERE incident_id = 'inc-gov-recon'").fetchone())
-            self.assertAlmostEqual(a_recon["risk_score"], (0.5 + 0.6) / 2.0, places=5)
+            self.assertAlmostEqual(a_recon["risk_score"], 0.5 + 0.5 * (1.0 - 0.5) * 0.6, places=5)
 
             # 2) Ubuntu shell process (T1059.004 Execution, HIGH) enforces HUMAN_APPROVAL via severity + Execution restriction
             self._seed(conn, "inc-gov-ub", "eu1", {

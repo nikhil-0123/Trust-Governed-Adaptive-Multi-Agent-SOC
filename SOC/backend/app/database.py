@@ -325,6 +325,32 @@ def init_db():
         ''')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_governance_state_status ON governance_state(status, updated_at)')
         conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_governance_decisions_identity ON governance_decisions(incident_id, assessment_id, analysis_id)')
+
+        for gov_state_col in (
+            "expires_at TIMESTAMP",
+            "evidence_revision TEXT",
+            "policy_version TEXT",
+            "config_version TEXT",
+            "policy_fingerprint TEXT",
+            "authorized_actions_digest TEXT",
+            "approved_by TEXT",
+            "decided_at TIMESTAMP",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE governance_state ADD COLUMN {gov_state_col}")
+            except sqlite3.OperationalError:
+                pass
+
+        for gov_dec_col in (
+            "evidence_revision TEXT",
+            "expires_at TIMESTAMP",
+            "policy_fingerprint TEXT",
+            "authorized_actions_digest TEXT",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE governance_decisions ADD COLUMN {gov_dec_col}")
+            except sqlite3.OperationalError:
+                pass
         
         conn.execute('''
             CREATE TRIGGER IF NOT EXISTS trg_gov_decisions_update_blocker
@@ -364,12 +390,25 @@ def init_db():
                 parameters TEXT,
                 status TEXT NOT NULL,
                 result TEXT,
+                incident_id TEXT,
+                decision_id TEXT,
+                action_fingerprint TEXT,
                 created_at TIMESTAMP NOT NULL,
                 updated_at TIMESTAMP NOT NULL,
                 FOREIGN KEY(agent_id) REFERENCES endpoints(agent_id)
             )
         ''')
+        for cmd_col in (
+            "incident_id TEXT",
+            "decision_id TEXT",
+            "action_fingerprint TEXT",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE endpoint_commands ADD COLUMN {cmd_col}")
+            except sqlite3.OperationalError:
+                pass
         conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_commands_agent ON endpoint_commands(agent_id, status)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_commands_incident ON endpoint_commands(incident_id, created_at)')
 
         # WP-1E Phase 5 Tables: Incident Anchors & Action Leases
         conn.execute('''
@@ -390,12 +429,41 @@ def init_db():
                 agent_id TEXT NOT NULL,
                 incident_id TEXT NOT NULL,
                 action_type TEXT NOT NULL,
+                target_key TEXT NOT NULL DEFAULT '',
+                decision_id TEXT,
+                action_fingerprint TEXT,
                 command_id TEXT,
                 granted_at TIMESTAMP NOT NULL,
-                UNIQUE(agent_id, incident_id, action_type)
+                UNIQUE(agent_id, incident_id, action_type, target_key)
             )
         ''')
-        conn.execute('CREATE INDEX IF NOT EXISTS idx_action_leases_lookup ON action_leases(agent_id, incident_id, action_type)')
+        # Migrate legacy action_leases table (which had UNIQUE(agent_id, incident_id, action_type) without target_key)
+        lease_cols = {r[1] for r in conn.execute("PRAGMA table_info(action_leases)").fetchall()}
+        if "target_key" not in lease_cols:
+            conn.execute('''
+                CREATE TABLE action_leases_v2 (
+                    lease_id TEXT PRIMARY KEY,
+                    agent_id TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    action_type TEXT NOT NULL,
+                    target_key TEXT NOT NULL DEFAULT '',
+                    decision_id TEXT,
+                    action_fingerprint TEXT,
+                    command_id TEXT,
+                    granted_at TIMESTAMP NOT NULL,
+                    UNIQUE(agent_id, incident_id, action_type, target_key)
+                )
+            ''')
+            conn.execute('''
+                INSERT INTO action_leases_v2 (
+                    lease_id, agent_id, incident_id, action_type, target_key, decision_id, action_fingerprint, command_id, granted_at
+                )
+                SELECT lease_id, agent_id, incident_id, action_type, '', NULL, NULL, command_id, granted_at
+                FROM action_leases
+            ''')
+            conn.execute('DROP TABLE action_leases')
+            conn.execute('ALTER TABLE action_leases_v2 RENAME TO action_leases')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_action_leases_lookup ON action_leases(agent_id, incident_id, action_type, target_key)')
 
         # WP-1E Phase 5: Explicit Historical Re-Evaluation Classification Column
         try:
@@ -481,6 +549,50 @@ def init_db():
             BEFORE DELETE ON ml_analyst_feedback
             BEGIN
                 SELECT RAISE(ABORT, 'ml_analyst_feedback is append-only');
+            END;
+        ''')
+
+        # W3-C: Append-only Verified Detector Ground-Truth Feedback Ledger
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS detector_feedback (
+                feedback_id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL,
+                detection_event_id TEXT NOT NULL,
+                detector_key TEXT NOT NULL,
+                os TEXT NOT NULL,
+                detector_id TEXT NOT NULL,
+                detector_revision TEXT NOT NULL,
+                model_identity TEXT NOT NULL,
+                detection_source TEXT NOT NULL,
+                evidence_fingerprint TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                supersedes_feedback_id TEXT,
+                idempotency_key TEXT UNIQUE,
+                analyst_id TEXT NOT NULL,
+                authorized_principal TEXT NOT NULL,
+                justification TEXT NOT NULL,
+                verification_status TEXT NOT NULL,
+                provenance TEXT NOT NULL,
+                observed_at TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(incident_id) REFERENCES incidents(incident_id)
+            )
+        ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_detector_feedback_key ON detector_feedback(detector_key, created_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_detector_feedback_inc ON detector_feedback(incident_id, detector_key)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_detector_feedback_sup ON detector_feedback(supersedes_feedback_id)')
+        conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS trg_detector_feedback_update_blocker
+            BEFORE UPDATE ON detector_feedback
+            BEGIN
+                SELECT RAISE(ABORT, 'detector_feedback is append-only');
+            END;
+        ''')
+        conn.execute('''
+            CREATE TRIGGER IF NOT EXISTS trg_detector_feedback_delete_blocker
+            BEFORE DELETE ON detector_feedback
+            BEGIN
+                SELECT RAISE(ABORT, 'detector_feedback is append-only');
             END;
         ''')
 

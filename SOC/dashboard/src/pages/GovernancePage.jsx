@@ -151,19 +151,35 @@ export function GovernancePage({
 
   // Handle mitigation approval (Human-in-the-Loop)
   const handleApproveMitigation = async (specificAction = null, customParams = null) => {
-    if (!activeIncident) return;
+    if (!activeIncident || !governanceStatus?.decision_id) {
+      setApprovalMessage({
+        type: 'error',
+        text: 'Cannot approve mitigation: missing bound governance decision_id.'
+      });
+      return;
+    }
     const targetIncidentId = activeIncident.incident_id;
     setIsApproving(true);
     setApprovalMessage(null);
     try {
       const { analystName } = getApiConfig();
       const payload = {
+        decision_id: governanceStatus.decision_id,
         action: specificAction,
         analyst_name: analystName || 'SOC Analyst',
         reason: customParams?.reason || (specificAction
           ? `Analyst approved specific action: ${specificAction}`
           : 'Analyst authorized recommended containment action via TGAM-SOC console.')
       };
+      if (governanceStatus.evidence_revision) {
+        payload.evidence_revision = governanceStatus.evidence_revision;
+      }
+      if (governanceStatus.policy_version) {
+        payload.policy_version = governanceStatus.policy_version;
+      }
+      if (governanceStatus.config_version) {
+        payload.config_version = governanceStatus.config_version;
+      }
       if (customParams) {
         payload.custom_params = customParams;
       }
@@ -223,15 +239,32 @@ export function GovernancePage({
 
   // Handle mitigation rejection
   const handleRejectMitigation = async () => {
-    if (!activeIncident) return;
+    if (!activeIncident || !governanceStatus?.decision_id) {
+      setApprovalMessage({
+        type: 'error',
+        text: 'Cannot reject mitigation: missing bound governance decision_id.'
+      });
+      return;
+    }
     const targetIncidentId = activeIncident.incident_id;
     setIsRejecting(true);
     try {
       const { analystName } = getApiConfig();
-      await api.rejectGovernanceMitigation(targetIncidentId, {
+      const rejectPayload = {
+        decision_id: governanceStatus.decision_id,
         analyst_name: analystName || 'SOC Analyst',
         reason: rejectionReason
-      });
+      };
+      if (governanceStatus.evidence_revision) {
+        rejectPayload.evidence_revision = governanceStatus.evidence_revision;
+      }
+      if (governanceStatus.policy_version) {
+        rejectPayload.policy_version = governanceStatus.policy_version;
+      }
+      if (governanceStatus.config_version) {
+        rejectPayload.config_version = governanceStatus.config_version;
+      }
+      await api.rejectGovernanceMitigation(targetIncidentId, rejectPayload);
       if (!isMountedRef.current || activeIncidentIdRef.current !== targetIncidentId) return;
       setIsRejectionModalOpen(false);
       setApprovalMessage({
