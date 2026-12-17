@@ -161,14 +161,50 @@ class EndpointCommand(BaseModel):
     agent_id: str
     command_type: str
     parameters: Optional[Dict[str, Any]] = None
-    status: str  # PENDING, SENT, EXECUTED, FAILED
+    status: str  # PENDING, SENT, ACKED, EXECUTING, EXECUTED, SIMULATED, FAILED, REJECTED, EXPIRED, REVOKED, CANCELLED, OUTCOME_UNKNOWN, VERIFICATION_FAILED, PARTIAL_SUCCESS
     result: Optional[Dict[str, Any]] = None
+    incident_id: Optional[str] = None
+    decision_id: Optional[str] = None
+    action_fingerprint: Optional[str] = None
+    contract_version: Optional[str] = None
+    execution_mode: Optional[str] = None
+    simulation_only: Optional[bool] = None
+    expires_at: Optional[str] = None
+    revocation_reason: Optional[str] = None
+    envelope_digest: Optional[str] = None
+    parent_command_id: Optional[str] = None
+    rollback_status: Optional[str] = None
+    rollback_command_id: Optional[str] = None
+    pre_action_state_digest: Optional[str] = None
+    verification_status: Optional[str] = None
+    verification: Optional[Dict[str, Any]] = None
     created_at: str
     updated_at: str
+
+class GovernanceRollbackRequest(BaseModel):
+    parent_command_id: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=3)
+    analyst_name: Optional[str] = "soc_analyst"
+    expected_affected_resource: Optional[str] = None
+    expected_pre_action_state_digest: Optional[str] = None
+
+class EndpointCommandAckRequest(BaseModel):
+    delivery_lease_id: str = Field(..., min_length=1)
+    action_fingerprint: str = Field(..., min_length=1)
+    envelope_digest: str = Field(..., min_length=1)
+
+class EndpointCommandExecuteAuthRequest(BaseModel):
+    delivery_lease_id: str = Field(..., min_length=1)
+    action_fingerprint: str = Field(..., min_length=1)
+    envelope_digest: str = Field(..., min_length=1)
 
 class EndpointCommandResult(BaseModel):
     status: str  # Terminal endpoint acknowledgment
     result: Dict[str, Any] = Field(default_factory=dict)
+    verification: Optional[Dict[str, Any]] = None
+    action_fingerprint: Optional[str] = None
+    execution_lease_id: Optional[str] = None
+    delivery_lease_id: Optional[str] = None
 
 class EndpointInfo(BaseModel):
     agent_id: str

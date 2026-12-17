@@ -37,22 +37,46 @@ export function summarizeCommandLifecycle(commands = []) {
     total: list.length,
     pending: 0,
     sent: 0,
+    acked: 0,
+    executing: 0,
     executed: 0,
     simulated: 0,
     failed: 0,
     rejected: 0,
+    expired: 0,
+    revoked: 0,
+    cancelled: 0,
+    outcomeUnknown: 0,
+    verificationFailed: 0,
+    partialSuccess: 0,
+    rolledBack: 0,
+    rollbackPending: 0,
+    rollbackFailed: 0,
     other: 0,
   };
 
   for (const cmd of list) {
     const status = String(cmd?.status || '').toUpperCase();
+    const rbStatus = String(cmd?.rollback_status || '').toUpperCase();
     if (status === 'PENDING') counts.pending += 1;
     else if (status === 'SENT') counts.sent += 1;
+    else if (status === 'ACKED') counts.acked += 1;
+    else if (status === 'EXECUTING') counts.executing += 1;
     else if (status === 'EXECUTED') counts.executed += 1;
     else if (status === 'SIMULATED') counts.simulated += 1;
     else if (status === 'FAILED') counts.failed += 1;
     else if (status === 'REJECTED') counts.rejected += 1;
+    else if (status === 'EXPIRED') counts.expired += 1;
+    else if (status === 'REVOKED') counts.revoked += 1;
+    else if (status === 'CANCELLED') counts.cancelled += 1;
+    else if (status === 'OUTCOME_UNKNOWN') counts.outcomeUnknown += 1;
+    else if (status === 'VERIFICATION_FAILED') counts.verificationFailed += 1;
+    else if (status === 'PARTIAL_SUCCESS') counts.partialSuccess += 1;
     else counts.other += 1;
+
+    if (rbStatus === 'ROLLED_BACK') counts.rolledBack += 1;
+    else if (rbStatus === 'ROLLBACK_PENDING' || rbStatus === 'ROLLBACK_AUTHORIZED' || rbStatus === 'ROLLBACK_EXECUTING') counts.rollbackPending += 1;
+    else if (rbStatus === 'ROLLBACK_FAILED' || rbStatus === 'ROLLBACK_OUTCOME_UNKNOWN' || rbStatus === 'ROLLBACK_PARTIAL') counts.rollbackFailed += 1;
   }
 
   return counts;

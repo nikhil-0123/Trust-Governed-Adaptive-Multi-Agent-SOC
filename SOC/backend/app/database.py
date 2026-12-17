@@ -1,6 +1,8 @@
 import sqlite3
 import os
 import contextlib
+import uuid
+from datetime import datetime, timezone
 from typing import Optional
 
 DB_PATH = os.getenv("SOC_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "soc_central.db"))
@@ -378,9 +380,19 @@ def init_db():
                 status TEXT NOT NULL DEFAULT 'ONLINE',
                 last_heartbeat TIMESTAMP NOT NULL,
                 agent_version TEXT,
-                capabilities TEXT
+                capabilities TEXT,
+                eligibility_status TEXT NOT NULL DEFAULT 'ACTIVE',
+                retired_at TIMESTAMP
             )
         ''')
+        for ep_col in (
+            "eligibility_status TEXT NOT NULL DEFAULT 'ACTIVE'",
+            "retired_at TIMESTAMP",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE endpoints ADD COLUMN {ep_col}")
+            except sqlite3.OperationalError:
+                pass
 
         conn.execute('''
             CREATE TABLE IF NOT EXISTS endpoint_commands (
@@ -393,6 +405,28 @@ def init_db():
                 incident_id TEXT,
                 decision_id TEXT,
                 action_fingerprint TEXT,
+                contract_version TEXT,
+                assessment_id TEXT,
+                analysis_id TEXT,
+                recommendation_id TEXT,
+                channel_epochs TEXT,
+                target_key TEXT,
+                evidence_revision TEXT,
+                policy_fingerprint TEXT,
+                envelope_digest TEXT,
+                execution_mode TEXT,
+                simulation_only INTEGER,
+                expires_at TIMESTAMP,
+                sent_at TIMESTAMP,
+                acked_at TIMESTAMP,
+                execution_started_at TIMESTAMP,
+                delivery_lease_id TEXT,
+                delivery_lease_expires_at TIMESTAMP,
+                execution_lease_id TEXT,
+                execution_lease_expires_at TIMESTAMP,
+                attempt_count INTEGER DEFAULT 0,
+                revocation_reason TEXT,
+                result_hash TEXT,
                 created_at TIMESTAMP NOT NULL,
                 updated_at TIMESTAMP NOT NULL,
                 FOREIGN KEY(agent_id) REFERENCES endpoints(agent_id)
@@ -402,6 +436,36 @@ def init_db():
             "incident_id TEXT",
             "decision_id TEXT",
             "action_fingerprint TEXT",
+            "contract_version TEXT",
+            "assessment_id TEXT",
+            "analysis_id TEXT",
+            "recommendation_id TEXT",
+            "channel_epochs TEXT",
+            "target_key TEXT",
+            "evidence_revision TEXT",
+            "policy_fingerprint TEXT",
+            "envelope_digest TEXT",
+            "execution_mode TEXT",
+            "simulation_only INTEGER",
+            "expires_at TIMESTAMP",
+            "sent_at TIMESTAMP",
+            "acked_at TIMESTAMP",
+            "execution_started_at TIMESTAMP",
+            "delivery_lease_id TEXT",
+            "delivery_lease_expires_at TIMESTAMP",
+            "execution_lease_id TEXT",
+            "execution_lease_expires_at TIMESTAMP",
+            "attempt_count INTEGER DEFAULT 0",
+            "revocation_reason TEXT",
+            "result_hash TEXT",
+            "parent_command_id TEXT",
+            "rollback_status TEXT",
+            "rollback_command_id TEXT",
+            "rollback_authorization_id TEXT",
+            "pre_action_state_digest TEXT",
+            "rollback_metadata TEXT",
+            "verification_status TEXT",
+            "verification_json TEXT",
         ):
             try:
                 conn.execute(f"ALTER TABLE endpoint_commands ADD COLUMN {cmd_col}")
@@ -409,6 +473,111 @@ def init_db():
                 pass
         conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_commands_agent ON endpoint_commands(agent_id, status)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_commands_incident ON endpoint_commands(incident_id, created_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_commands_expiry ON endpoint_commands(status, expires_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_commands_parent ON endpoint_commands(parent_command_id)')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS rollback_authorizations (
+                rollback_auth_id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL,
+                parent_command_id TEXT NOT NULL,
+                rollback_command_id TEXT,
+                agent_id TEXT NOT NULL,
+                original_action_type TEXT NOT NULL,
+                recovery_action_type TEXT NOT NULL,
+                affected_resource TEXT NOT NULL,
+                pre_action_state_digest TEXT NOT NULL,
+                recovery_params_json TEXT NOT NULL,
+                recovery_action_fingerprint TEXT NOT NULL,
+                recovery_policy_fingerprint TEXT NOT NULL,
+                authorized_by TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                status TEXT NOT NULL,
+                expires_at TIMESTAMP NOT NULL,
+                created_at TIMESTAMP NOT NULL,
+                updated_at TIMESTAMP NOT NULL
+            )
+        ''')
+        conn.execute('''
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_rollback_active_parent
+            ON rollback_authorizations(parent_command_id)
+            WHERE status IN ('AUTHORIZED', 'DISPATCHED', 'ROLLED_BACK')
+        ''')
+
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS endpoint_command_audit (
+                audit_id TEXT PRIMARY KEY,
+                command_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                from_status TEXT,
+                to_status TEXT,
+                actor TEXT,
+                reason TEXT,
+                details TEXT,
+                created_at TIMESTAMP NOT NULL
+            )
+        ''')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_endpoint_cmd_audit_cmd ON endpoint_command_audit(command_id, created_at)')
+
+        # Fail-closed legacy command migration (W4-A):
+        # Never fabricate missing authorization metadata and never requeue uncertain SENT containment commands.
+        mig_now = datetime.now(timezone.utc).isoformat()
+        legacy_pending = conn.execute(
+            """
+            SELECT command_id, agent_id FROM endpoint_commands
+            WHERE status = 'PENDING'
+              AND (incident_id IS NOT NULL OR UPPER(command_type) NOT IN ('PING', 'GET_HEALTH', 'GET_STATUS'))
+              AND (envelope_digest IS NULL OR expires_at IS NULL OR action_fingerprint IS NULL OR decision_id IS NULL)
+            """
+        ).fetchall()
+        for row in legacy_pending:
+            conn.execute(
+                """
+                UPDATE endpoint_commands
+                SET status = 'REVOKED',
+                    revocation_reason = 'LEGACY_UNBOUND_COMMAND_FAIL_CLOSED',
+                    updated_at = ?
+                WHERE command_id = ? AND status = 'PENDING'
+                """,
+                (mig_now, row["command_id"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO endpoint_command_audit (
+                    audit_id, command_id, agent_id, event_type, from_status, to_status, actor, reason, details, created_at
+                ) VALUES (?, ?, ?, 'LEGACY_MIGRATION_REVOKED', 'PENDING', 'REVOKED', 'DB_MIGRATION', ?, NULL, ?)
+                """,
+                (str(uuid.uuid4()), row["command_id"], row["agent_id"], "Legacy pending containment command lacked W4 authorization binding", mig_now),
+            )
+
+        legacy_sent = conn.execute(
+            """
+            SELECT command_id, agent_id FROM endpoint_commands
+            WHERE status = 'SENT'
+              AND (incident_id IS NOT NULL OR UPPER(command_type) NOT IN ('PING', 'GET_HEALTH', 'GET_STATUS'))
+              AND (delivery_lease_id IS NULL OR expires_at IS NULL OR envelope_digest IS NULL)
+            """
+        ).fetchall()
+        for row in legacy_sent:
+            conn.execute(
+                """
+                UPDATE endpoint_commands
+                SET status = 'OUTCOME_UNKNOWN',
+                    revocation_reason = 'LEGACY_SENT_UNCERTAIN_OUTCOME',
+                    updated_at = ?
+                WHERE command_id = ? AND status = 'SENT'
+                """,
+                (mig_now, row["command_id"]),
+            )
+            conn.execute(
+                """
+                INSERT INTO endpoint_command_audit (
+                    audit_id, command_id, agent_id, event_type, from_status, to_status, actor, reason, details, created_at
+                ) VALUES (?, ?, ?, 'LEGACY_MIGRATION_UNCERTAIN', 'SENT', 'OUTCOME_UNKNOWN', 'DB_MIGRATION', ?, NULL, ?)
+                """,
+                (str(uuid.uuid4()), row["command_id"], row["agent_id"], "Legacy SENT containment command preserved as OUTCOME_UNKNOWN", mig_now),
+            )
 
         # WP-1E Phase 5 Tables: Incident Anchors & Action Leases
         conn.execute('''

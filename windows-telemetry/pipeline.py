@@ -200,6 +200,7 @@ class WindowsDetectionPipeline:
             heartbeat_interval=15.0,
             channel_health_provider=self.get_channel_health_summaries
         )
+        self.refresh_capabilities()
 
         # Isolated Native ML Vector Transport (W1-D.2, disabled by default)
         self.ml_transport_enabled = (
@@ -473,6 +474,9 @@ class WindowsDetectionPipeline:
             caps.extend(["Sysmon_Event1", "Sysmon_Event3", "Sysmon_Event22"])
 
         caps.extend(["BLOCK_SOURCE", "KILL_PROCESS", "ISOLATE_HOST", "DISABLE_ACCOUNT"])
+        if getattr(getattr(self, "heartbeat_worker", None), "_w4_ready", False):
+            from response.contract import W4_ENDPOINT_CAPABILITY
+            caps.append(W4_ENDPOINT_CAPABILITY)
 
         seen = set()
         return [c for c in caps if not (c in seen or seen.add(c))]

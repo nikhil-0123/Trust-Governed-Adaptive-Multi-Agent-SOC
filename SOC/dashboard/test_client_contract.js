@@ -278,19 +278,35 @@ assert.strictEqual(
 const cmdCounts = summarizeCommandLifecycle([
   { status: 'PENDING' },
   { status: 'SENT' },
+  { status: 'ACKED' },
+  { status: 'EXECUTING' },
   { status: 'EXECUTED' },
   { status: 'SIMULATED' },
   { status: 'FAILED' },
   { status: 'REJECTED' },
+  { status: 'EXPIRED' },
+  { status: 'REVOKED' },
+  { status: 'OUTCOME_UNKNOWN' },
 ]);
 assert.deepStrictEqual(cmdCounts, {
-  total: 6,
+  total: 11,
   pending: 1,
   sent: 1,
+  acked: 1,
+  executing: 1,
   executed: 1,
   simulated: 1,
   failed: 1,
   rejected: 1,
+  expired: 1,
+  revoked: 1,
+  cancelled: 0,
+  outcomeUnknown: 1,
+  verificationFailed: 0,
+  partialSuccess: 0,
+  rolledBack: 0,
+  rollbackPending: 0,
+  rollbackFailed: 0,
   other: 0,
 });
 
@@ -443,5 +459,21 @@ try {
   resetApiConfig();
 }
 console.log('[PASS] Non-persistent Settings Test Link override contract verified.');
+
+// W4-D command lifecycle summary compatibility (verification & rollback states)
+const w4dSummary = summarizeCommandLifecycle([
+  { status: 'EXECUTED', verification_status: 'PASSED', rollback_status: 'ROLLED_BACK' },
+  { status: 'VERIFICATION_FAILED', verification_status: 'FAILED', rollback_status: 'ROLLBACK_OUTCOME_UNKNOWN' },
+  { status: 'PARTIAL_SUCCESS', verification_status: 'PARTIAL', rollback_status: 'ROLLBACK_PARTIAL' },
+  { status: 'OUTCOME_UNKNOWN', rollback_status: 'ROLLBACK_PENDING' },
+]);
+assert.strictEqual(w4dSummary.executed, 1);
+assert.strictEqual(w4dSummary.verificationFailed, 1);
+assert.strictEqual(w4dSummary.partialSuccess, 1);
+assert.strictEqual(w4dSummary.outcomeUnknown, 1);
+assert.strictEqual(w4dSummary.rolledBack, 1);
+assert.strictEqual(w4dSummary.rollbackPending, 1);
+assert.strictEqual(w4dSummary.rollbackFailed, 2);
+console.log('[PASS] W4-D verification and rollback lifecycle summary contract verified.');
 
 console.log('=== ALL CLIENT CONFIGURATION TESTS PASSED ===');

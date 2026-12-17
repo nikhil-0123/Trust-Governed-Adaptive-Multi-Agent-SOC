@@ -35,16 +35,17 @@ class TestWindowsResponseExecutor(unittest.TestCase):
     @patch("subprocess.run")
     def test_block_source_execution(self, mock_run):
         self.executor.simulation_mode = False  # Exercise the production result with subprocess mocked.
+        self.executor.firewall_inspector = lambda r: {"rule_exists": False, "inspection_status": "ABSENT"}
         mock_res = MagicMock()
         mock_res.returncode = 0
         mock_res.stdout = "Ok.\r\n"
         mock_res.stderr = ""
         mock_run.return_value = mock_res
 
-        res = self.executor.block_source({"ip": "203.0.113.50"})
+        res = self.executor.block_source({"ip": "203.0.113.50", "command_id": "cmd-test-exec"})
         self.assertTrue(res["applied"])
         self.assertEqual(res["target_ip"], "203.0.113.50")
-        self.assertEqual(res["rule_name"], "TGAM-SOC-Block-203.0.113.50")
+        self.assertEqual(res["rule_name"], "TGAM-SOC-Block-203.0.113.50-cmd-test-exec")
 
     def test_unblock_source_simulation(self):
         res = self.executor.unblock_source({"ip": "198.51.100.4", "simulate": True})

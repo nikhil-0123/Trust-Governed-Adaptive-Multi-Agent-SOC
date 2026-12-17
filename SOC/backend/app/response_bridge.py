@@ -41,13 +41,13 @@ def normalize_process_id(raw_pid: Any) -> Optional[str]:
 logger = logging.getLogger(__name__)
 
 # Canonical action types recognized by TGAM-SOC Response Engine
+# QUARANTINE_FILE remains disabled until implemented and validated on endpoints.
 SUPPORTED_RESPONSE_ACTIONS = {
     "ISOLATE_HOST",
     "BLOCK_SOURCE",
     "BLOCK_SOURCE_IP",
     "KILL_PROCESS",
     "DISABLE_ACCOUNT",
-    "QUARANTINE_FILE"
 }
 
 AUTHORIZED_RECOVERY_REASONS = {
@@ -975,7 +975,66 @@ def dispatch_governed_response(
                 })
 
     dispatched = []
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now_iso = now_dt.isoformat()
+
+    from app.command_lifecycle import (
+        COMMAND_CONTRACT_VERSION,
+        _extract_canonical_params,
+        _get_incident_agent_epochs,
+        build_governed_command_envelope,
+        compute_command_envelope_digest,
+        get_command_ttl_seconds,
+        is_real_action_allowed,
+        record_command_audit,
+        resolve_server_execution_mode,
+    )
+    from datetime import timedelta
+
+    exec_mode = resolve_server_execution_mode()
+    # Synthetic or simulated-test-fixture incidents can never authorize real containment
+    ev_rows = conn.execute(
+        """
+        SELECT e.data FROM events e
+        JOIN incident_evidence ie ON e.detection_event_id = ie.detection_event_id
+        WHERE ie.incident_id = ?
+        """,
+        (incident_id,),
+    ).fetchall()
+    has_synthetic_fixture = False
+    for er in ev_rows:
+        try:
+            ed = json.loads(er["data"]) if er["data"] else {}
+            ev_obj = ed.get("evidence") if isinstance(ed.get("evidence"), dict) else {}
+            if ev_obj.get("synthetic_fixture") is True or ev_obj.get("telemetry_origin") == "simulated_test_fixture":
+                has_synthetic_fixture = True
+                break
+        except Exception:
+            continue
+
+    expires_at_iso = (now_dt + timedelta(seconds=get_command_ttl_seconds())).isoformat()
+
+    gd_meta: Dict[str, Any] = {}
+    if decision_id:
+        gd_row = conn.execute(
+            """
+            SELECT assessment_id, analysis_id, evidence_revision, policy_fingerprint, input_snapshot
+            FROM governance_decisions WHERE decision_id = ?
+            """,
+            (decision_id,),
+        ).fetchone()
+        if gd_row:
+            try:
+                snap = json.loads(gd_row["input_snapshot"]) if gd_row["input_snapshot"] else {}
+            except Exception:
+                snap = {}
+            gd_meta = {
+                "assessment_id": gd_row["assessment_id"],
+                "analysis_id": gd_row["analysis_id"],
+                "evidence_revision": gd_row["evidence_revision"] or (snap.get("evidence_revision") if isinstance(snap, dict) else None),
+                "policy_fingerprint": gd_row["policy_fingerprint"] or (snap.get("policy_fingerprint") if isinstance(snap, dict) else None),
+                "authorized_actions": snap.get("authorized_actions") if isinstance(snap, dict) else None,
+            }
 
     # WP-1E Phase 5: Acquire immediate transaction lock or savepoint when caller owns transaction
     outer_sp = None
@@ -1055,11 +1114,68 @@ def dispatch_governed_response(
 
                     cmd_id = str(uuid.uuid4())
                     params_json = json.dumps(params)
+                    ch_epochs = _get_incident_agent_epochs(conn, incident_id, target_agent)
+                    rec_id = action_item.get("recommendation_id")
+                    if not rec_id and isinstance(gd_meta.get("authorized_actions"), list):
+                        for ba in gd_meta["authorized_actions"]:
+                            if isinstance(ba, dict) and ba.get("action_fingerprint") == action_fp:
+                                rec_id = ba.get("recommendation_id")
+                                if ba.get("channel_epochs"):
+                                    ch_epochs = list(ba["channel_epochs"])
+                                break
+                    rec_id = rec_id or "rec-1"
+                    env_digest = None
+                    if decision_id and gd_meta.get("assessment_id") and gd_meta.get("analysis_id") and gd_meta.get("evidence_revision") and gd_meta.get("policy_fingerprint"):
+                        envelope = build_governed_command_envelope(
+                            command_id=cmd_id,
+                            incident_id=incident_id,
+                            decision_id=decision_id,
+                            assessment_id=gd_meta["assessment_id"],
+                            analysis_id=gd_meta["analysis_id"],
+                            recommendation_id=rec_id,
+                            agent_id=target_agent,
+                            channel_epochs=ch_epochs,
+                            action_type=cmd_type,
+                            canonical_params=_extract_canonical_params(params),
+                            target_key=target_key,
+                            action_fingerprint=action_fp,
+                            evidence_revision=gd_meta["evidence_revision"],
+                            policy_fingerprint=gd_meta["policy_fingerprint"],
+                            created_at=now_iso,
+                            expires_at=expires_at_iso,
+                            execution_mode=exec_mode,
+                            simulation_only=(has_synthetic_fixture or (not is_real_action_allowed(cmd_type))),
+                        )
+                        env_digest = compute_command_envelope_digest(envelope)
+                    cmd_sim_only = has_synthetic_fixture or (not is_real_action_allowed(cmd_type))
+
                     conn.execute("""
                         INSERT INTO endpoint_commands (
-                            command_id, agent_id, command_type, parameters, status, result, incident_id, decision_id, action_fingerprint, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?)
-                    """, (cmd_id, target_agent, cmd_type, params_json, incident_id, decision_id, action_fp, now_iso, now_iso))
+                            command_id, agent_id, command_type, parameters, status, result,
+                            incident_id, decision_id, action_fingerprint, contract_version,
+                            assessment_id, analysis_id, recommendation_id, channel_epochs,
+                            target_key, evidence_revision, policy_fingerprint, envelope_digest,
+                            execution_mode, simulation_only, expires_at, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        cmd_id, target_agent, cmd_type, params_json,
+                        incident_id, decision_id, action_fp, COMMAND_CONTRACT_VERSION,
+                        gd_meta.get("assessment_id"), gd_meta.get("analysis_id"), rec_id, json.dumps(ch_epochs),
+                        target_key, gd_meta.get("evidence_revision"), gd_meta.get("policy_fingerprint"), env_digest,
+                        exec_mode, 1 if cmd_sim_only else 0, expires_at_iso, now_iso, now_iso,
+                    ))
+                    record_command_audit(
+                        conn,
+                        command_id=cmd_id,
+                        agent_id=target_agent,
+                        event_type="COMMAND_CREATED",
+                        from_status=None,
+                        to_status="PENDING",
+                        actor=approved_by,
+                        reason=reason,
+                        details={"decision_id": decision_id, "action_fingerprint": action_fp, "execution_mode": exec_mode, "simulation_only": cmd_sim_only},
+                        now_iso=now_iso,
+                    )
 
                     # 4. Bind command_id to lease
                     conn.execute("UPDATE action_leases SET command_id = ? WHERE lease_id = ?", (cmd_id, lease_id))
@@ -1143,11 +1259,68 @@ def dispatch_governed_response(
 
                         cmd_id = str(uuid.uuid4())
                         params_json = json.dumps(params)
+                        ch_epochs = _get_incident_agent_epochs(conn, incident_id, agent_id)
+                        rec_id = action_item.get("recommendation_id")
+                        if not rec_id and isinstance(gd_meta.get("authorized_actions"), list):
+                            for ba in gd_meta["authorized_actions"]:
+                                if isinstance(ba, dict) and ba.get("action_fingerprint") == action_fp:
+                                    rec_id = ba.get("recommendation_id")
+                                    if ba.get("channel_epochs"):
+                                        ch_epochs = list(ba["channel_epochs"])
+                                    break
+                        rec_id = rec_id or "rec-1"
+                        env_digest = None
+                        if decision_id and gd_meta.get("assessment_id") and gd_meta.get("analysis_id") and gd_meta.get("evidence_revision") and gd_meta.get("policy_fingerprint"):
+                            envelope = build_governed_command_envelope(
+                                command_id=cmd_id,
+                                incident_id=incident_id,
+                                decision_id=decision_id,
+                                assessment_id=gd_meta["assessment_id"],
+                                analysis_id=gd_meta["analysis_id"],
+                                recommendation_id=rec_id,
+                                agent_id=agent_id,
+                                channel_epochs=ch_epochs,
+                                action_type=cmd_type,
+                                canonical_params=_extract_canonical_params(params),
+                                target_key=target_key,
+                                action_fingerprint=action_fp,
+                                evidence_revision=gd_meta["evidence_revision"],
+                                policy_fingerprint=gd_meta["policy_fingerprint"],
+                                created_at=now_iso,
+                                expires_at=expires_at_iso,
+                                execution_mode=exec_mode,
+                                simulation_only=(has_synthetic_fixture or (not is_real_action_allowed(cmd_type))),
+                            )
+                            env_digest = compute_command_envelope_digest(envelope)
+                        cmd_sim_only = has_synthetic_fixture or (not is_real_action_allowed(cmd_type))
+
                         conn.execute("""
                             INSERT INTO endpoint_commands (
-                                command_id, agent_id, command_type, parameters, status, result, incident_id, decision_id, action_fingerprint, created_at, updated_at
-                            ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?)
-                        """, (cmd_id, agent_id, cmd_type, params_json, incident_id, decision_id, action_fp, now_iso, now_iso))
+                                command_id, agent_id, command_type, parameters, status, result,
+                                incident_id, decision_id, action_fingerprint, contract_version,
+                                assessment_id, analysis_id, recommendation_id, channel_epochs,
+                                target_key, evidence_revision, policy_fingerprint, envelope_digest,
+                                execution_mode, simulation_only, expires_at, created_at, updated_at
+                            ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """, (
+                            cmd_id, agent_id, cmd_type, params_json,
+                            incident_id, decision_id, action_fp, COMMAND_CONTRACT_VERSION,
+                            gd_meta.get("assessment_id"), gd_meta.get("analysis_id"), rec_id, json.dumps(ch_epochs),
+                            target_key, gd_meta.get("evidence_revision"), gd_meta.get("policy_fingerprint"), env_digest,
+                            exec_mode, 1 if cmd_sim_only else 0, expires_at_iso, now_iso, now_iso,
+                        ))
+                        record_command_audit(
+                            conn,
+                            command_id=cmd_id,
+                            agent_id=agent_id,
+                            event_type="COMMAND_CREATED",
+                            from_status=None,
+                            to_status="PENDING",
+                            actor=approved_by,
+                            reason=reason,
+                            details={"decision_id": decision_id, "action_fingerprint": action_fp, "execution_mode": exec_mode, "simulation_only": cmd_sim_only},
+                            now_iso=now_iso,
+                        )
 
                         # 4. Bind command_id to lease
                         conn.execute("UPDATE action_leases SET command_id = ? WHERE lease_id = ?", (cmd_id, lease_id))

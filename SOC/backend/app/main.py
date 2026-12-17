@@ -11,9 +11,35 @@ from typing import Dict, Any, Optional, List, Tuple
 import sqlite3
 import os
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from app.canonical import parse_raw_json, DuplicateKeyError, TGAMCanonicalizationError
+from app.canonical import parse_raw_json, compute_payload_hash, DuplicateKeyError, TGAMCanonicalizationError
+from app.governance_binding import compute_action_fingerprint, compute_policy_fingerprint, extract_target_key, parse_utc_iso
+from app.command_lifecycle import (
+    IRREVERSIBLE_RESPONSE_ACTIONS,
+    READ_ONLY_DIAGNOSTIC_COMMANDS,
+    RESULT_REPORTABLE_OUTCOMES,
+    ROLLBACK_ACTION_MAP,
+    ROLLBACK_CONTRACT_VERSION,
+    TERMINAL_COMMAND_STATUSES,
+    W4_ENDPOINT_CAPABILITY,
+    _extract_canonical_params,
+    build_governed_rollback_envelope,
+    compute_rollback_envelope_digest,
+    get_command_ttl_seconds,
+    get_delivery_lease_seconds,
+    get_execution_lease_seconds,
+    is_command_expired,
+    is_real_action_allowed,
+    is_real_containment_enabled,
+    record_command_audit,
+    resolve_server_execution_mode,
+    revalidate_governed_command,
+    revalidate_rollback_command,
+    sweep_expired_and_stale_commands,
+    transition_command_status_cas,
+    validate_verification_payload,
+)
 from app.epoch_governance import (
     ingest_event_transactional,
     process_channel_transition,
@@ -183,7 +209,7 @@ API_TOKEN = os.getenv("SOC_API_TOKEN", "dev-token-123")
 from app.models import (
     DetectionEvent, Incident, IncidentEntity, ThreatContext,
     Assessment, Analysis, GovernanceDecision, ProvenanceHistory, AnalystOverrideRequest,
-    EndpointHeartbeat, EndpointCommandCreate, EndpointCommand, EndpointCommandResult, EndpointInfo,
+    EndpointHeartbeat, EndpointCommandCreate, EndpointCommand, EndpointCommandAckRequest, EndpointCommandExecuteAuthRequest, EndpointCommandResult, EndpointInfo, GovernanceRollbackRequest,
     GovernanceApprovalRequest, GovernanceRejectionRequest, IncidentGovernanceStatus,
     GovernancePolicyResponse
 )
@@ -1734,6 +1760,238 @@ def reject_governance_mitigation(
         raise
 
 
+@app.post("/api/v1/incidents/{incident_id}/governance/rollback")
+def request_governed_rollback(
+    incident_id: str,
+    req: GovernanceRollbackRequest,
+    token: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    now_dt = _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_iso = now_dt.astimezone(timezone.utc).isoformat()
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        parent = db.execute(
+            "SELECT * FROM endpoint_commands WHERE command_id = ? AND incident_id = ?",
+            (req.parent_command_id, incident_id),
+        ).fetchone()
+        if not parent:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Parent command not found for this incident")
+
+        orig_action = str(parent["command_type"] or "").strip().upper()
+        if orig_action in IRREVERSIBLE_RESPONSE_ACTIONS:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=f"ROLLBACK_NOT_SUPPORTED: '{orig_action}' is irreversible")
+
+        recovery_action = ROLLBACK_ACTION_MAP.get(orig_action)
+        if not recovery_action:
+            db.rollback()
+            raise HTTPException(status_code=409, detail=f"Action '{orig_action}' has no governed rollback mapping")
+
+        if parent["parent_command_id"] is not None:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Cannot roll back a rollback command")
+
+        if parent["status"] not in ("EXECUTED", "PARTIAL_SUCCESS", "SIMULATED"):
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Parent command status '{parent['status']}' is not eligible for rollback",
+            )
+
+        pre_digest = parent["pre_action_state_digest"]
+        rb_meta: Dict[str, Any] = {}
+        if parent["rollback_metadata"]:
+            try:
+                rb_meta = json.loads(parent["rollback_metadata"])
+            except Exception:
+                rb_meta = {}
+        if not pre_digest or rb_meta.get("rollback_eligible") is not True:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Parent command lacks verified pre-action state / rollback eligibility")
+
+        if req.expected_pre_action_state_digest and req.expected_pre_action_state_digest != pre_digest:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Pre-action state digest mismatch")
+
+        affected_resource = str(rb_meta.get("affected_resource") or parent["target_key"] or "")
+        if req.expected_affected_resource and req.expected_affected_resource != affected_resource:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Affected resource identity mismatch")
+
+        ep = db.execute("SELECT eligibility_status FROM endpoints WHERE agent_id = ?", (parent["agent_id"],)).fetchone()
+        if not ep or str(ep["eligibility_status"] or "ACTIVE").strip().upper() != "ACTIVE":
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Target endpoint is not ACTIVE")
+
+        if parent["rollback_status"] in ("ROLLBACK_PENDING", "ROLLBACK_AUTHORIZED", "ROLLBACK_EXECUTING", "ROLLED_BACK"):
+            db.rollback()
+            raise HTTPException(status_code=409, detail=f"Rollback already in state '{parent['rollback_status']}'")
+
+        exec_mode = resolve_server_execution_mode()
+        parent_sim_only = bool(parent["simulation_only"]) if parent["simulation_only"] in (0, 1) else True
+        is_synthetic = bool(rb_meta.get("synthetic_state", False)) or parent["status"] == "SIMULATED"
+        sim_only = parent_sim_only or is_synthetic or (not is_real_action_allowed(recovery_action))
+
+        try:
+            orig_params = json.loads(parent["parameters"]) if parent["parameters"] else {}
+        except Exception:
+            orig_params = {}
+        recovery_params: Dict[str, Any] = {
+            "incident_id": incident_id,
+            "parent_command_id": parent["command_id"],
+            "pre_action_state_digest": pre_digest,
+            "reason": req.reason,
+            "approved_by": req.analyst_name or "soc_analyst",
+            "dispatched_at": now_iso,
+        }
+        if recovery_action == "UNBLOCK_SOURCE":
+            recovery_params["ip"] = orig_params.get("ip")
+            recovery_params["expected_rule_name"] = rb_meta.get("rule_name") or f"TGAM-SOC-Block-{orig_params.get('ip')}-{parent['command_id'][:8]}"
+        elif recovery_action == "ENABLE_ACCOUNT":
+            recovery_params["username"] = orig_params.get("username")
+            recovery_params["domain"] = orig_params.get("domain")
+            recovery_params["target_account_id"] = orig_params.get("target_account_id")
+            recovery_params["target_agent_id"] = parent["agent_id"]
+            recovery_params["target_hostname"] = orig_params.get("target_hostname")
+            if rb_meta.get("account_sid"):
+                recovery_params["account_sid"] = rb_meta["account_sid"]
+        elif recovery_action == "RESTORE_HOST":
+            recovery_params["expected_rule_names"] = rb_meta.get("rule_names") or []
+
+        target_key = extract_target_key(recovery_action, recovery_params, parent["agent_id"])
+        recovery_fp = compute_action_fingerprint(recovery_action, parent["agent_id"], target_key, recovery_params)
+
+        if (
+            governance_worker is not None
+            and getattr(governance_worker, "is_valid", False)
+            and getattr(governance_worker, "engine", None) is not None
+        ):
+            rec_pol_fp = compute_policy_fingerprint(
+                governance_worker.engine.config,
+                getattr(governance_worker, "adaptive_trust_config", None),
+            )
+        else:
+            rec_pol_fp = parent["policy_fingerprint"] or compute_policy_fingerprint({"policy_version": "v2.0", "config_version": "v2.0"})
+
+        expires_at_iso = (now_dt + timedelta(seconds=get_command_ttl_seconds())).isoformat()
+        rb_auth_id = str(uuid.uuid4())
+        rb_cmd_id = str(uuid.uuid4())
+
+        try:
+            epochs = json.loads(parent["channel_epochs"]) if parent["channel_epochs"] else []
+        except Exception:
+            epochs = []
+
+        envelope = build_governed_rollback_envelope(
+            command_id=rb_cmd_id,
+            parent_command_id=parent["command_id"],
+            rollback_auth_id=rb_auth_id,
+            incident_id=incident_id,
+            decision_id=parent["decision_id"] or "rollback-decision",
+            agent_id=parent["agent_id"],
+            channel_epochs=epochs,
+            action_type=recovery_action,
+            canonical_params=_extract_canonical_params(recovery_params),
+            target_key=target_key,
+            action_fingerprint=recovery_fp,
+            pre_action_state_digest=pre_digest,
+            policy_fingerprint=rec_pol_fp,
+            created_at=now_iso,
+            expires_at=expires_at_iso,
+            execution_mode=exec_mode,
+            simulation_only=sim_only,
+        )
+        env_digest = compute_rollback_envelope_digest(envelope)
+
+        try:
+            db.execute(
+                """
+                INSERT INTO rollback_authorizations (
+                    rollback_auth_id, incident_id, parent_command_id, rollback_command_id, agent_id,
+                    original_action_type, recovery_action_type, affected_resource, pre_action_state_digest,
+                    recovery_params_json, recovery_action_fingerprint, recovery_policy_fingerprint,
+                    authorized_by, reason, status, expires_at, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'AUTHORIZED', ?, ?, ?)
+                """,
+                (
+                    rb_auth_id, incident_id, parent["command_id"], rb_cmd_id, parent["agent_id"],
+                    orig_action, recovery_action, affected_resource, pre_digest,
+                    json.dumps(recovery_params, sort_keys=True), recovery_fp, rec_pol_fp,
+                    req.analyst_name or "soc_analyst", req.reason, expires_at_iso, now_iso, now_iso,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Concurrent or duplicate rollback authorization for parent command") from exc
+
+        db.execute(
+            """
+            INSERT INTO endpoint_commands (
+                command_id, agent_id, command_type, parameters, status, result,
+                incident_id, decision_id, action_fingerprint, contract_version,
+                channel_epochs, target_key, policy_fingerprint, envelope_digest,
+                execution_mode, simulation_only, expires_at,
+                parent_command_id, rollback_authorization_id, pre_action_state_digest,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 'PENDING', NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                rb_cmd_id, parent["agent_id"], recovery_action, json.dumps(recovery_params),
+                incident_id, parent["decision_id"] or "rollback-decision", recovery_fp, ROLLBACK_CONTRACT_VERSION,
+                json.dumps(epochs), target_key, rec_pol_fp, env_digest,
+                exec_mode, 1 if sim_only else 0, expires_at_iso,
+                parent["command_id"], rb_auth_id, pre_digest, now_iso, now_iso,
+            ),
+        )
+        db.execute(
+            """
+            UPDATE endpoint_commands
+            SET rollback_status = 'ROLLBACK_PENDING',
+                rollback_command_id = ?,
+                rollback_authorization_id = ?,
+                updated_at = ?
+            WHERE command_id = ?
+            """,
+            (rb_cmd_id, rb_auth_id, now_iso, parent["command_id"]),
+        )
+        record_command_audit(
+            db,
+            command_id=rb_cmd_id,
+            agent_id=parent["agent_id"],
+            event_type="ROLLBACK_COMMAND_CREATED",
+            from_status=None,
+            to_status="PENDING",
+            actor=req.analyst_name or "soc_analyst",
+            reason=req.reason,
+            details={"parent_command_id": parent["command_id"], "rollback_auth_id": rb_auth_id, "simulation_only": sim_only},
+            now_iso=now_iso,
+        )
+        db.commit()
+        return {
+            "acknowledged": True,
+            "rollback_auth_id": rb_auth_id,
+            "rollback_command_id": rb_cmd_id,
+            "parent_command_id": parent["command_id"],
+            "recovery_action_type": recovery_action,
+            "simulation_only": sim_only,
+            "status": "PENDING",
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
 # ---------------------------------------------------------
 # Telemetry Device Management & Remote Commands
 # ---------------------------------------------------------
@@ -1741,6 +1999,7 @@ def reject_governance_mitigation(
 @app.post("/api/v1/endpoints/heartbeat")
 def receive_heartbeat(
     payload: EndpointHeartbeat,
+    request: Request = None,
     auth_ctx: Tuple[Optional[str], str] = Depends(verify_endpoint_identity),
     db: sqlite3.Connection = Depends(get_db)
 ):
@@ -1750,8 +2009,12 @@ def receive_heartbeat(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Authenticated endpoint identity '{auth_agent_id}' does not match heartbeat agent '{payload.agent_id}'"
         )
-    now_str = datetime.now(timezone.utc).isoformat()
-    caps_json = json.dumps(payload.capabilities or [])
+    now_dt = _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_str = now_dt.astimezone(timezone.utc).isoformat()
+    caps_list = list(payload.capabilities or [])
+    caps_json = json.dumps(caps_list)
 
     try:
         db.execute("BEGIN IMMEDIATE")
@@ -1759,7 +2022,7 @@ def receive_heartbeat(
         pass
 
     try:
-        # Upsert endpoint registry
+        # Upsert endpoint registry while preserving administrative eligibility_status (ACTIVE/QUARANTINED/RETIRED)
         db.execute("""
             INSERT INTO endpoints (agent_id, hostname, os, ip_address, status, last_heartbeat, agent_version, capabilities)
             VALUES (?, ?, ?, ?, 'ONLINE', ?, ?, ?)
@@ -1773,6 +2036,9 @@ def receive_heartbeat(
                 capabilities = excluded.capabilities
         """, (payload.agent_id, payload.hostname, payload.os, payload.ip_address, now_str, payload.agent_version, caps_json))
 
+        # Expire overdue commands and stale leases before selecting deliverables
+        sweep_expired_and_stale_commands(db, now_dt=now_dt, actor="HEARTBEAT_SWEEP")
+
         # Retrieve pending commands for this agent
         cursor = db.execute("""
             SELECT * FROM endpoint_commands
@@ -1781,9 +2047,125 @@ def receive_heartbeat(
         """, (payload.agent_id,))
 
         pending_commands = []
-        cmd_ids_to_send = []
+        supports_w4_contract = W4_ENDPOINT_CAPABILITY in caps_list
+        delivery_lease_ttl = get_delivery_lease_seconds()
+
         for row in cursor.fetchall():
+            cmd_type = str(row["command_type"] or "").strip().upper()
+            is_diagnostic = (cmd_type in READ_ONLY_DIAGNOSTIC_COMMANDS) and (row["incident_id"] is None)
+
+            if is_diagnostic:
+                # Safe read-only diagnostic commands remain deliverable
+                if transition_command_status_cas(
+                    db,
+                    row["command_id"],
+                    payload.agent_id,
+                    ("PENDING",),
+                    "SENT",
+                    actor="HEARTBEAT_DIAGNOSTIC",
+                    event_type="DIAGNOSTIC_DELIVERED",
+                    extra_sets={"sent_at": now_str, "attempt_count": int(row["attempt_count"] or 0) + 1},
+                    now_iso=now_str,
+                ):
+                    d = dict(row)
+                    d["status"] = "SENT"
+                    if d.get("parameters"):
+                        try:
+                            d["parameters"] = json.loads(d["parameters"])
+                        except Exception:
+                            pass
+                    if d.get("result"):
+                        try:
+                            d["result"] = json.loads(d["result"])
+                        except Exception:
+                            pass
+                    pending_commands.append(d)
+                continue
+
+            # Governed containment command: strict per-agent auth, capability gate, and full W4-A revalidation
+            if auth_agent_id is None:
+                record_command_audit(
+                    db,
+                    command_id=row["command_id"],
+                    agent_id=payload.agent_id,
+                    event_type="DELIVERY_BLOCKED_SHARED_TOKEN",
+                    from_status="PENDING",
+                    to_status="PENDING",
+                    actor="HEARTBEAT_AUTH",
+                    reason="Shared SOC_API_TOKEN cannot authorize governed command delivery",
+                    now_iso=now_str,
+                )
+                continue
+
+            if not supports_w4_contract:
+                record_command_audit(
+                    db,
+                    command_id=row["command_id"],
+                    agent_id=payload.agent_id,
+                    event_type="DELIVERY_BLOCKED_INCOMPATIBLE_ENDPOINT",
+                    from_status="PENDING",
+                    to_status="PENDING",
+                    actor="HEARTBEAT_CAPABILITY_GATE",
+                    reason=f"Endpoint lacks required '{W4_ENDPOINT_CAPABILITY}' capability",
+                    now_iso=now_str,
+                )
+                continue
+
+            if request is not None and hasattr(request, "url"):
+                enforce_ml_transport_security(request)
+
+            if row["contract_version"] == ROLLBACK_CONTRACT_VERSION:
+                is_valid, fail_status, fail_reason, envelope = revalidate_rollback_command(
+                    db, row, governance_worker=governance_worker, now_dt=now_dt
+                )
+            else:
+                is_valid, fail_status, fail_reason, envelope = revalidate_governed_command(
+                    db, row, governance_worker=governance_worker, now_dt=now_dt
+                )
+            if not is_valid or envelope is None:
+                transition_command_status_cas(
+                    db,
+                    row["command_id"],
+                    payload.agent_id,
+                    ("PENDING",),
+                    fail_status or "REVOKED",
+                    actor="HEARTBEAT_REVALIDATION",
+                    event_type="COMMAND_REVALIDATION_FAILED",
+                    reason=fail_reason or "Delivery-time revalidation failed",
+                    now_iso=now_str,
+                )
+                continue
+
+            delivery_lease_id = str(uuid.uuid4())
+            delivery_lease_exp = (now_dt + timedelta(seconds=delivery_lease_ttl)).isoformat()
+            new_attempts = int(row["attempt_count"] or 0) + 1
+            if not transition_command_status_cas(
+                db,
+                row["command_id"],
+                payload.agent_id,
+                ("PENDING",),
+                "SENT",
+                actor=f"agent:{auth_agent_id}",
+                event_type="COMMAND_DELIVERED",
+                extra_sets={
+                    "sent_at": now_str,
+                    "delivery_lease_id": delivery_lease_id,
+                    "delivery_lease_expires_at": delivery_lease_exp,
+                    "attempt_count": new_attempts,
+                },
+                details={"delivery_lease_id": delivery_lease_id, "attempt_count": new_attempts},
+                now_iso=now_str,
+            ):
+                continue
+
             d = dict(row)
+            d["status"] = "SENT"
+            d["sent_at"] = now_str
+            d["delivery_lease_id"] = delivery_lease_id
+            d["delivery_lease_expires_at"] = delivery_lease_exp
+            d["attempt_count"] = new_attempts
+            d["envelope"] = envelope
+            d["simulation_only"] = bool(envelope["simulation_only"])
             if d.get("parameters"):
                 try:
                     d["parameters"] = json.loads(d["parameters"])
@@ -1795,15 +2177,6 @@ def receive_heartbeat(
                 except Exception:
                     pass
             pending_commands.append(d)
-            cmd_ids_to_send.append(d["command_id"])
-
-        # Mark dispatched commands as SENT
-        if cmd_ids_to_send:
-            placeholders = ",".join("?" for _ in cmd_ids_to_send)
-            db.execute(
-                f"UPDATE endpoint_commands SET status = 'SENT', updated_at = ? WHERE command_id IN ({placeholders})",
-                [now_str, *cmd_ids_to_send],
-            )
 
         db.commit()
     except Exception:
@@ -1933,11 +2306,232 @@ def dispatch_command(
     )
 
 
+@app.post("/api/v1/endpoints/{agent_id}/commands/{command_id}/ack")
+def acknowledge_endpoint_command(
+    agent_id: str,
+    command_id: str,
+    req: EndpointCommandAckRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    enforce_ml_transport_security(request)
+    auth_agent_id, _ = derive_authenticated_agent(authorization)
+    if auth_agent_id != agent_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Authenticated endpoint identity '{auth_agent_id}' does not match path agent '{agent_id}'",
+        )
+
+    now_dt = _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_str = now_dt.astimezone(timezone.utc).isoformat()
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        cur = db.execute(
+            "SELECT * FROM endpoint_commands WHERE command_id = ? AND agent_id = ?",
+            (command_id, agent_id),
+        )
+        raw_row = cur.fetchone()
+        if not raw_row:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Command not found for this agent")
+        cmd_row = dict(raw_row) if isinstance(raw_row, sqlite3.Row) else dict(zip([d[0] for d in cur.description], raw_row))
+
+        if (
+            cmd_row["delivery_lease_id"] != req.delivery_lease_id
+            or cmd_row["action_fingerprint"] != req.action_fingerprint
+            or cmd_row["envelope_digest"] != req.envelope_digest
+        ):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Command acknowledgement binding mismatch")
+
+        if cmd_row["status"] == "ACKED":
+            if is_command_expired(cmd_row["expires_at"], now_dt=now_dt):
+                transition_command_status_cas(
+                    db, command_id, agent_id, ("ACKED",), "EXPIRED",
+                    actor=f"agent:{auth_agent_id}", event_type="COMMAND_EXPIRED",
+                    reason="Command expired before execution start", now_iso=now_str,
+                )
+                db.commit()
+                raise HTTPException(status_code=409, detail="Command execution deadline expired")
+            db.rollback()
+            return {"acknowledged": True, "command_id": command_id, "status": "ACKED", "idempotent_duplicate": True}
+
+        if cmd_row["status"] != "SENT":
+            db.rollback()
+            raise HTTPException(status_code=409, detail=f"Cannot acknowledge command in status '{cmd_row['status']}'")
+
+        if is_command_expired(cmd_row["expires_at"], now_dt=now_dt) or is_command_expired(cmd_row["delivery_lease_expires_at"], now_dt=now_dt):
+            target_st = "EXPIRED" if is_command_expired(cmd_row["expires_at"], now_dt=now_dt) else "OUTCOME_UNKNOWN"
+            transition_command_status_cas(
+                db, command_id, agent_id, ("SENT",), target_st,
+                actor=f"agent:{auth_agent_id}",
+                event_type="ACK_REJECTED_EXPIRED",
+                reason="Command or delivery lease expired before receipt ACK",
+                now_iso=now_str,
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail=f"Command or delivery lease expired (status={target_st})")
+
+        if not transition_command_status_cas(
+            db,
+            command_id,
+            agent_id,
+            ("SENT",),
+            "ACKED",
+            actor=f"agent:{auth_agent_id}",
+            event_type="COMMAND_ACKED",
+            extra_sets={"acked_at": now_str},
+            details={"delivery_lease_id": req.delivery_lease_id},
+            now_iso=now_str,
+        ):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Concurrent command state transition detected")
+
+        db.commit()
+        return {"acknowledged": True, "command_id": command_id, "status": "ACKED", "idempotent_duplicate": False}
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
+@app.post("/api/v1/endpoints/{agent_id}/commands/{command_id}/authorize-execution")
+def authorize_command_execution(
+    agent_id: str,
+    command_id: str,
+    req: EndpointCommandExecuteAuthRequest,
+    request: Request,
+    authorization: Optional[str] = Header(None),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    enforce_ml_transport_security(request)
+    auth_agent_id, _ = derive_authenticated_agent(authorization)
+    if auth_agent_id != agent_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Authenticated endpoint identity '{auth_agent_id}' does not match path agent '{agent_id}'",
+        )
+
+    now_dt = _utc_now()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=timezone.utc)
+    now_str = now_dt.astimezone(timezone.utc).isoformat()
+
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
+
+    try:
+        cur = db.execute(
+            "SELECT * FROM endpoint_commands WHERE command_id = ? AND agent_id = ?",
+            (command_id, agent_id),
+        )
+        raw_row = cur.fetchone()
+        if not raw_row:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Command not found for this agent")
+        cmd_row = dict(raw_row) if isinstance(raw_row, sqlite3.Row) else dict(zip([d[0] for d in cur.description], raw_row))
+
+        if (
+            cmd_row["delivery_lease_id"] != req.delivery_lease_id
+            or cmd_row["action_fingerprint"] != req.action_fingerprint
+            or cmd_row["envelope_digest"] != req.envelope_digest
+        ):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Execution-start binding mismatch")
+
+        if cmd_row["status"] != "ACKED":
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Execution-start requires ACKED status (current status: '{cmd_row['status']}')",
+            )
+
+        if cmd_row["contract_version"] == ROLLBACK_CONTRACT_VERSION:
+            is_valid, fail_status, fail_reason, envelope = revalidate_rollback_command(
+                db, cmd_row, governance_worker=governance_worker, now_dt=now_dt
+            )
+        else:
+            is_valid, fail_status, fail_reason, envelope = revalidate_governed_command(
+                db, cmd_row, governance_worker=governance_worker, now_dt=now_dt
+            )
+        if not is_valid or envelope is None:
+            transition_command_status_cas(
+                db,
+                command_id,
+                agent_id,
+                ("ACKED",),
+                fail_status or "REVOKED",
+                actor=f"agent:{auth_agent_id}",
+                event_type="EXECUTION_START_DENIED",
+                reason=fail_reason or "Revalidation failed at execution start",
+                now_iso=now_str,
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail=fail_reason or "Command authorization no longer valid")
+
+        cmd_exp_dt = parse_utc_iso(cmd_row["expires_at"])
+        raw_exec_exp = now_dt + timedelta(seconds=get_execution_lease_seconds())
+        exec_lease_dt = min(cmd_exp_dt, raw_exec_exp) if cmd_exp_dt is not None else raw_exec_exp
+        exec_lease_id = str(uuid.uuid4())
+        exec_lease_exp = exec_lease_dt.isoformat()
+        if not transition_command_status_cas(
+            db,
+            command_id,
+            agent_id,
+            ("ACKED",),
+            "EXECUTING",
+            actor=f"agent:{auth_agent_id}",
+            event_type="EXECUTION_AUTHORIZED",
+            extra_sets={
+                "execution_started_at": now_str,
+                "execution_lease_id": exec_lease_id,
+                "execution_lease_expires_at": exec_lease_exp,
+            },
+            details={"execution_lease_id": exec_lease_id, "execution_lease_expires_at": exec_lease_exp},
+            now_iso=now_str,
+        ):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Concurrent command state transition detected")
+
+        if cmd_row["parent_command_id"]:
+            db.execute(
+                "UPDATE endpoint_commands SET rollback_status = 'ROLLBACK_EXECUTING', updated_at = ? WHERE command_id = ?",
+                (now_str, cmd_row["parent_command_id"]),
+            )
+        db.commit()
+        return {
+            "authorized": True,
+            "command_id": command_id,
+            "status": "EXECUTING",
+            "execution_lease_id": exec_lease_id,
+            "execution_lease_expires_at": exec_lease_exp,
+            "execution_mode": envelope["execution_mode"],
+            "simulation_only": bool(envelope["simulation_only"]),
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
+
+
 @app.post("/api/v1/endpoints/{agent_id}/commands/{command_id}/result")
 def submit_command_result(
     agent_id: str,
     command_id: str,
     res: EndpointCommandResult,
+    request: Request = None,
     token: Any = Depends(verify_endpoint_identity),
     db: sqlite3.Connection = Depends(get_db)
 ):
@@ -1947,25 +2541,233 @@ def submit_command_result(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Authenticated endpoint identity '{auth_agent_id}' does not match path agent '{agent_id}'"
         )
-    now_str = datetime.now(timezone.utc).isoformat()
-    outcome = res.status.upper()
-    if outcome not in {"EXECUTED", "FAILED", "SIMULATED", "REJECTED"}:
-        raise HTTPException(status_code=422, detail="A terminal endpoint outcome is required")
+
+    now_str = _utc_now().astimezone(timezone.utc).isoformat()
+    outcome = res.status.strip().upper()
+    if outcome not in RESULT_REPORTABLE_OUTCOMES:
+        raise HTTPException(status_code=422, detail="A valid terminal endpoint outcome is required")
     if outcome == "EXECUTED" and res.result.get("simulated") is True:
         outcome = "SIMULATED"
-    result_json = json.dumps(res.result or {})
 
-    cursor = db.execute("""
-        UPDATE endpoint_commands
-        SET status = ?, result = ?, updated_at = ?
-        WHERE command_id = ? AND agent_id = ?
-    """, (outcome, result_json, now_str, command_id, agent_id))
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError:
+        pass
 
-    if cursor.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Command not found for this agent")
+    try:
+        cur = db.execute(
+            "SELECT * FROM endpoint_commands WHERE command_id = ? AND agent_id = ?",
+            (command_id, agent_id),
+        )
+        raw_row = cur.fetchone()
+        if not raw_row:
+            db.rollback()
+            raise HTTPException(status_code=404, detail="Command not found for this agent")
+        cmd_row = dict(raw_row) if isinstance(raw_row, sqlite3.Row) else dict(zip([d[0] for d in cur.description], raw_row))
 
-    db.commit()
-    return {"acknowledged": True, "command_id": command_id, "status": outcome}
+        is_governed = (cmd_row["incident_id"] is not None) or (
+            str(cmd_row["command_type"] or "").strip().upper() not in READ_ONLY_DIAGNOSTIC_COMMANDS
+        )
+        if is_governed and auth_agent_id is None:
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Shared SOC_API_TOKEN cannot submit governed command execution results",
+            )
+        if is_governed and request is not None and hasattr(request, "url"):
+            if request is not None and hasattr(request, "url"):
+                enforce_ml_transport_security(request)
+
+        if is_governed and res.action_fingerprint is not None and cmd_row["action_fingerprint"] != res.action_fingerprint:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Submitted action_fingerprint does not match command")
+
+        if is_governed and res.execution_lease_id is not None and cmd_row["execution_lease_id"] != res.execution_lease_id:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Submitted execution_lease_id does not match command")
+
+        if is_governed and cmd_row["simulation_only"] == 1 and outcome in ("EXECUTED", "PARTIAL_SUCCESS", "VERIFICATION_FAILED") and res.result.get("simulated") is not True:
+            record_command_audit(
+                db,
+                command_id=command_id,
+                agent_id=agent_id,
+                event_type="SIMULATION_MODE_VIOLATION",
+                from_status=cmd_row["status"],
+                to_status=cmd_row["status"],
+                actor=f"agent:{auth_agent_id}",
+                reason=f"Real '{outcome}' outcome rejected for simulation_only command",
+                details={"reported_status": outcome, "result": res.result or {}},
+                now_iso=now_str,
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail=f"Simulation-only command cannot be accepted as real '{outcome}'")
+
+        result_payload = res.result or {}
+        verification_obj = (
+            res.verification
+            if res.verification is not None
+            else (result_payload.get("verification") if isinstance(result_payload, dict) else None)
+        )
+        v_ok, v_status, v_err = validate_verification_payload(
+            cmd_row, outcome, verification_obj, is_governed=is_governed
+        )
+        if not v_ok:
+            record_command_audit(
+                db,
+                command_id=command_id,
+                agent_id=agent_id,
+                event_type="VERIFICATION_CONTRACT_VIOLATION",
+                from_status=cmd_row["status"],
+                to_status=cmd_row["status"],
+                actor=f"agent:{auth_agent_id}" if auth_agent_id else "shared_token",
+                reason=v_err or "Invalid verification evidence",
+                details={"reported_status": outcome, "verification": verification_obj},
+                now_iso=now_str,
+            )
+            db.commit()
+            raise HTTPException(status_code=409, detail=v_err or "Invalid verification evidence")
+
+        result_json = json.dumps(result_payload)
+        verification_json_str = json.dumps(verification_obj, sort_keys=True) if verification_obj is not None else None
+        res_hash = compute_payload_hash({"status": outcome, "result": result_payload})
+        current_status = cmd_row["status"]
+
+        if current_status in TERMINAL_COMMAND_STATUSES:
+            stored_hash = cmd_row["result_hash"]
+            if not stored_hash and cmd_row["result"] is not None:
+                try:
+                    stored_hash = compute_payload_hash({"status": current_status, "result": json.loads(cmd_row["result"])})
+                except Exception:
+                    stored_hash = None
+            if current_status == outcome and stored_hash == res_hash:
+                db.rollback()
+                return {
+                    "acknowledged": True,
+                    "command_id": command_id,
+                    "status": outcome,
+                    "idempotent_duplicate": True,
+                }
+
+            audit_event = (
+                "LATE_EXECUTION_EVIDENCE"
+                if current_status in ("EXPIRED", "REVOKED", "OUTCOME_UNKNOWN")
+                else "CONFLICTING_RESULT"
+            )
+            record_command_audit(
+                db,
+                command_id=command_id,
+                agent_id=agent_id,
+                event_type=audit_event,
+                from_status=current_status,
+                to_status=current_status,
+                actor=f"agent:{auth_agent_id}" if auth_agent_id else "shared_token",
+                reason=f"Result '{outcome}' arrived while command already in terminal state '{current_status}'",
+                details={"reported_status": outcome, "result": result_payload, "result_hash": res_hash},
+                now_iso=now_str,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot overwrite terminal command status '{current_status}' with '{outcome}'",
+            )
+
+        if is_governed:
+            if outcome in ("REJECTED", "FAILED"):
+                allowed_from = ("SENT", "ACKED", "EXECUTING")
+            else:
+                allowed_from = ("EXECUTING",)
+        else:
+            allowed_from = ("PENDING", "SENT", "EXECUTING")
+
+        if current_status not in allowed_from:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail=f"Invalid result transition from '{current_status}' to '{outcome}'",
+            )
+
+        if not transition_command_status_cas(
+            db,
+            command_id,
+            agent_id,
+            allowed_from,
+            outcome,
+            actor=f"agent:{auth_agent_id}" if auth_agent_id else "shared_token",
+            event_type="COMMAND_RESULT_RECORDED",
+            extra_sets={
+                "result": result_json,
+                "result_hash": res_hash,
+                "verification_status": v_status,
+                "verification_json": verification_json_str,
+            },
+            details={"result_hash": res_hash, "verification_status": v_status},
+            now_iso=now_str,
+            allow_diagnostic_pending=(not is_governed),
+        ):
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Concurrent command state transition detected")
+
+        if is_governed:
+            if cmd_row["parent_command_id"]:
+                rb_st = (
+                    "ROLLED_BACK"
+                    if outcome in ("EXECUTED", "SIMULATED")
+                    else (
+                        "ROLLBACK_PARTIAL"
+                        if outcome == "PARTIAL_SUCCESS"
+                        else ("ROLLBACK_OUTCOME_UNKNOWN" if outcome in ("OUTCOME_UNKNOWN", "VERIFICATION_FAILED") else "ROLLBACK_FAILED")
+                    )
+                )
+                db.execute(
+                    "UPDATE endpoint_commands SET rollback_status = ?, updated_at = ? WHERE command_id = ?",
+                    (rb_st, now_str, cmd_row["parent_command_id"]),
+                )
+                if cmd_row["rollback_authorization_id"]:
+                    db.execute(
+                        "UPDATE rollback_authorizations SET status = ?, updated_at = ? WHERE rollback_auth_id = ?",
+                        (rb_st, now_str, cmd_row["rollback_authorization_id"]),
+                    )
+            else:
+                cmd_t = str(cmd_row["command_type"] or "").strip().upper()
+                if cmd_t in IRREVERSIBLE_RESPONSE_ACTIONS:
+                    db.execute(
+                        "UPDATE endpoint_commands SET rollback_status = 'ROLLBACK_NOT_SUPPORTED', updated_at = ? WHERE command_id = ?",
+                        (now_str, command_id),
+                    )
+                elif outcome in ("EXECUTED", "SIMULATED", "PARTIAL_SUCCESS"):
+                    pre_dig = result_payload.get("pre_action_state_digest")
+                    rb_meta = result_payload.get("rollback_metadata")
+                    rb_eligible = bool(pre_dig) and isinstance(rb_meta, dict) and rb_meta.get("rollback_eligible") is True
+                    db.execute(
+                        """
+                        UPDATE endpoint_commands
+                        SET rollback_status = ?,
+                            pre_action_state_digest = COALESCE(pre_action_state_digest, ?),
+                            rollback_metadata = COALESCE(rollback_metadata, ?),
+                            updated_at = ?
+                        WHERE command_id = ?
+                        """,
+                        (
+                            "ELIGIBLE" if rb_eligible else "NOT_ELIGIBLE",
+                            pre_dig,
+                            json.dumps(rb_meta, sort_keys=True) if isinstance(rb_meta, dict) else None,
+                            now_str,
+                            command_id,
+                        ),
+                    )
+
+        db.commit()
+        return {
+            "acknowledged": True,
+            "command_id": command_id,
+            "status": outcome,
+            "idempotent_duplicate": False,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+        raise
 
 
 @app.get("/api/v1/endpoints/{agent_id}/commands", response_model=List[EndpointCommand])
@@ -1993,6 +2795,11 @@ def get_endpoint_commands(
         if d.get("result"):
             try:
                 d["result"] = json.loads(d["result"])
+            except Exception:
+                pass
+        if d.get("verification_json"):
+            try:
+                d["verification"] = json.loads(d["verification_json"])
             except Exception:
                 pass
         commands.append(EndpointCommand(**d))

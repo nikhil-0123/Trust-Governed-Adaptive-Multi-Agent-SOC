@@ -689,9 +689,14 @@ export function GovernancePage({
                   <span>Queued: {commandSummary.total}</span>
                   <span>Pending: {commandSummary.pending}</span>
                   <span>Sent: {commandSummary.sent}</span>
+                  <span>Acked: {commandSummary.acked}</span>
+                  <span>Executing: {commandSummary.executing}</span>
                   <span>Executed: {commandSummary.executed}</span>
                   <span>Simulated: {commandSummary.simulated}</span>
                   <span>Failed: {commandSummary.failed}</span>
+                  {commandSummary.expired > 0 && <span>Expired: {commandSummary.expired}</span>}
+                  {commandSummary.revoked > 0 && <span>Revoked: {commandSummary.revoked}</span>}
+                  {commandSummary.outcomeUnknown > 0 && <span>Unknown: {commandSummary.outcomeUnknown}</span>}
                 </div>
               </div>
             )}
@@ -840,10 +845,12 @@ export function GovernancePage({
                             ? 'text-emerald-400 bg-emerald-950/60 border-emerald-800/60'
                             : cmdStatus === 'SIMULATED'
                             ? 'text-cyan-300 bg-cyan-950/60 border-cyan-800/60'
-                            : cmdStatus === 'SENT'
+                            : cmdStatus === 'SENT' || cmdStatus === 'ACKED' || cmdStatus === 'EXECUTING'
                             ? 'text-blue-300 bg-blue-950/60 border-blue-800/60'
-                            : cmdStatus === 'FAILED' || cmdStatus === 'REJECTED'
+                            : cmdStatus === 'FAILED' || cmdStatus === 'REJECTED' || cmdStatus === 'REVOKED' || cmdStatus === 'VERIFICATION_FAILED' || cmdStatus === 'OUTCOME_UNKNOWN'
                             ? 'text-rose-400 bg-rose-950/60 border-rose-800/60'
+                            : cmdStatus === 'EXPIRED' || cmdStatus === 'CANCELLED'
+                            ? 'text-slate-300 bg-slate-800/70 border-slate-600/60'
                             : 'text-amber-400 bg-amber-950/60 border-amber-800/60';
 
                         return (
@@ -861,10 +868,23 @@ export function GovernancePage({
                               {typeof cmd.parameters === 'object' ? JSON.stringify(cmd.parameters) : cmd.parameters}
                             </td>
                             <td className="py-2 px-3">
-                              <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border ${statusColor}`}>
-                                <span className="w-1.5 h-1.5 rounded-full bg-current" />
-                                {cmd.status}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-1">
+                                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold border ${statusColor}`}>
+                                  <span className="w-1.5 h-1.5 rounded-full bg-current" />
+                                  {cmd.status}
+                                </span>
+                                {cmd.verification_status && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-slate-800 text-slate-300 border border-slate-700">
+                                    V:{cmd.verification_status}
+                                  </span>
+                                )}
+                                {cmd.rollback_status && cmd.rollback_status !== 'NONE' && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-semibold bg-slate-800 text-amber-300 border border-slate-700">
+                                    RB:{cmd.rollback_status}
+                                    {cmd.rollback_status === 'ROLLED_BACK' && (cmd.simulation_only || cmdStatus === 'SIMULATED') ? ' (SIM)' : ''}
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-2 px-3 text-right">
                               <button

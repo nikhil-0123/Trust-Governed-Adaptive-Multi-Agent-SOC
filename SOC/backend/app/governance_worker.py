@@ -152,6 +152,10 @@ class GovernanceWorker(threading.Thread):
             
         with get_db_connection() as conn:
             self.expire_pending_approvals(conn)
+            from app.command_lifecycle import sweep_expired_and_stale_commands
+            sweep_counts = sweep_expired_and_stale_commands(conn, now_dt=self._clock_fn(), actor="GOVERNANCE_WORKER_SWEEP")
+            if sweep_counts["expired"] > 0 or sweep_counts["outcome_unknown"] > 0:
+                conn.commit()
 
             # 1. Discover work - We need incidents that have a completed analysis but no governance_state yet
             # OR governance_state is PENDING/FAILED (below max_retries) or stale PROCESSING (or pointer moved).
