@@ -1,5 +1,8 @@
 import logging
+import os
 from typing import Dict, Any
+
+from app.reasoning.validation_guards import CONTAINMENT_RECOMMENDATION_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,55 @@ class GovernancePolicyEngine:
         if not recommendations:
             return GovernanceDecision("HOLD", "No recommendations provided in analysis.", self.policy_version, self.config_version)
 
+        prov = analysis_dict.get("reasoning_provenance")
+        exec_mode = (os.getenv("EXECUTION_MODE") or os.getenv("SOC_EXECUTION_MODE") or "").strip().upper()
+        is_auto_fallback = False
+        is_explicit_mock = False
+        contradictory_omitted = False
+        incomplete_ver_claims: set[str] = set()
+        if isinstance(prov, dict):
+            is_auto_fallback = (
+                bool(prov.get("fallback_used"))
+                or prov.get("provider_type") in ("mock_fallback", "mixed_fallback")
+                or (
+                    prov.get("requested_provider") == "ollama"
+                    and prov.get("real_local_inference") is False
+                )
+            )
+            is_explicit_mock = (
+                prov.get("provider_type") == "mock"
+                or prov.get("requested_provider") == "mock"
+                or prov.get("real_local_inference") is False
+            )
+            ctx_summary = prov.get("context_budget_summary")
+            if isinstance(ctx_summary, dict):
+                contradictory_omitted = bool(ctx_summary.get("contradictory_evidence_omitted"))
+            ver_prov = (prov.get("node_provenance") or {}).get("verification_node")
+            if isinstance(ver_prov, dict):
+                claim_calls = ver_prov.get("claim_calls")
+                if isinstance(claim_calls, list) and claim_calls:
+                    for cc in claim_calls:
+                        if isinstance(cc, dict):
+                            cov = cc.get("context_coverage") or {}
+                            if (
+                                cov.get("context_coverage_complete") is False
+                                or cov.get("supporting_evidence_omitted") is True
+                                or cov.get("contradictory_evidence_omitted") is True
+                            ):
+                                cid = str(cc.get("claim_id") or "")
+                                if cid:
+                                    incomplete_ver_claims.add(cid)
+                else:
+                    cov = ver_prov.get("context_coverage") or {}
+                    if (
+                        cov.get("context_coverage_complete") is False
+                        or cov.get("supporting_evidence_omitted") is True
+                        or cov.get("contradictory_evidence_omitted") is True
+                    ):
+                        for vr in analysis_dict.get("verification_results", []):
+                            if isinstance(vr, dict) and vr.get("claim_id"):
+                                incomplete_ver_claims.add(str(vr["claim_id"]))
+
         # For simplicity, we evaluate the first recommendation (or aggregate them).
         # We will aggregate by taking the most restrictive decision.
         # Order of restrictiveness: REJECT > HOLD > HUMAN_APPROVAL > AUTO_APPROVE
@@ -49,7 +101,14 @@ class GovernancePolicyEngine:
         overall_reason = "All recommendations satisfied auto-approve criteria."
         
         for rec in recommendations:
-            dec, reason = self._evaluate_single_recommendation(rec, analysis_dict, assessment_dict, severity)
+            dec, reason = self._evaluate_single_recommendation(
+                rec,
+                analysis_dict,
+                assessment_dict,
+                severity,
+                incomplete_ver_claims=incomplete_ver_claims,
+                contradictory_omitted=contradictory_omitted,
+            )
             
             # Precedence application across multiple recommendations
             if dec == "REJECT":
@@ -60,10 +119,35 @@ class GovernancePolicyEngine:
             elif dec == "HUMAN_APPROVAL" and overall_decision not in ("REJECT", "HOLD"):
                 overall_decision = "HUMAN_APPROVAL"
                 overall_reason = reason
+
+        if is_auto_fallback and overall_decision in ("AUTO_APPROVE", "HUMAN_APPROVAL"):
+            return GovernanceDecision(
+                "HOLD",
+                "Automatic fallback reasoning output is degraded/simulated and not eligible for operational containment.",
+                self.policy_version,
+                self.config_version,
+            )
+
+        if exec_mode == "PRODUCTION" and is_explicit_mock and overall_decision in ("AUTO_APPROVE", "HUMAN_APPROVAL"):
+            return GovernanceDecision(
+                "HOLD",
+                "Mock reasoning output is not eligible for operational authorization in PRODUCTION mode.",
+                self.policy_version,
+                self.config_version,
+            )
                 
         return GovernanceDecision(overall_decision, overall_reason, self.policy_version, self.config_version)
 
-    def _evaluate_single_recommendation(self, rec: Dict[str, Any], analysis_dict: Dict[str, Any], assessment_dict: Dict[str, Any], severity: str) -> tuple[str, str]:
+    def _evaluate_single_recommendation(
+        self,
+        rec: Dict[str, Any],
+        analysis_dict: Dict[str, Any],
+        assessment_dict: Dict[str, Any],
+        severity: str,
+        *,
+        incomplete_ver_claims: set[str] | None = None,
+        contradictory_omitted: bool = False,
+    ) -> tuple[str, str]:
         rec_type = rec.get("type")
         
         # Precedence 6: Unknown action
@@ -121,6 +205,14 @@ class GovernancePolicyEngine:
         # Precedence 7, 8: UNVERIFIED, INSUFFICIENT_EVIDENCE
         if lowest_status_name in ("UNVERIFIED", "INSUFFICIENT_EVIDENCE"):
             return "HOLD", f"Recommendation supporting claims are {lowest_status_name}."
+
+        if rec_type in CONTAINMENT_RECOMMENDATION_TYPES and (
+            contradictory_omitted or (incomplete_ver_claims and (set(supporting_claim_ids) & incomplete_ver_claims))
+        ):
+            return (
+                "HOLD",
+                "Containment recommendation depends on claims with incomplete verification coverage or omitted contradictory evidence.",
+            )
             
         # Precedence 11: MITRE restriction
         auth_mitre = analysis_dict.get("authoritative_mitre_context", [])

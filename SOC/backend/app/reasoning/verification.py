@@ -9,10 +9,19 @@ from app.reasoning_models import Claim, VerificationOutputSchema, VerificationRe
 from app.reasoning_provider import (
     LLMProvider,
     LLMProviderError,
+    OllamaLLMProvider,
+    extract_call_metadata,
     load_prompt_cached,
     supports_response_format,
 )
 from app.evidence_validator import EvidenceValidator
+from app.reasoning.context_budget import (
+    build_budgeted_verification_payload,
+    compute_user_token_budget,
+    estimate_tokens,
+    wrap_untrusted_telemetry,
+)
+from app.reasoning.validation_guards import dedup_preserve_order
 
 class VerificationInput(BaseModel):
     """
@@ -51,6 +60,14 @@ class VerificationAgent:
     def verify_claim(self, input_data: VerificationInput, conn: sqlite3.Connection) -> VerificationResult:
         # Pre-validation check 1: Incident scoping
         if input_data.claim.incident_id != input_data.incident_id:
+            self.last_call_metadata = {
+                "provider": None,
+                "model": None,
+                "request_id": "deterministic-scope-reject",
+                "real_local_inference": False,
+                "skipped": True,
+                "skip_reason": "CLAIM_INCIDENT_MISMATCH",
+            }
             return self._build_deterministic_result(
                 input_data.claim.claim_id,
                 "UNVERIFIED",
@@ -63,6 +80,14 @@ class VerificationAgent:
         if not val_res.valid:
             # If the deterministic validator rejects structural evidence references, 
             # do not even ask the LLM to verify. Safe downgrade.
+            self.last_call_metadata = {
+                "provider": None,
+                "model": None,
+                "request_id": "deterministic-evidence-reject",
+                "real_local_inference": False,
+                "skipped": True,
+                "skip_reason": "DETERMINISTIC_VALIDATION_FAILED",
+            }
             return self._build_deterministic_result(
                 input_data.claim.claim_id,
                 "INSUFFICIENT_EVIDENCE",
@@ -81,7 +106,71 @@ class VerificationAgent:
         except FileNotFoundError:
             raise VerificationAgentConfigurationError(f"Configured prompt version '{safe_version}' not found at {prompt_path}.")
 
-        user_prompt = input_data.model_dump_json()
+        is_ollama = isinstance(self.provider, OllamaLLMProvider)
+        supplied_ids = {ev.get("detection_event_id") for ev in input_data.evidence if isinstance(ev.get("detection_event_id"), str) and ev.get("detection_event_id").strip()}
+        supplied_ids.update(eid for eid in input_data.claim.supporting_evidence if isinstance(eid, str) and eid.strip())
+
+        schema_for_budget = None
+        if supports_response_format(self.provider):
+            schema_for_budget = VerificationOutputSchema.model_json_schema()
+            if is_ollama:
+                v_props = schema_for_budget.get("properties", {})
+                if supplied_ids:
+                    sorted_ids = sorted(supplied_ids)
+                    v_props["supporting_evidence"]["items"]["enum"] = sorted_ids
+                    v_props["contradictory_evidence"]["items"]["enum"] = sorted_ids
+                else:
+                    v_props["supporting_evidence"]["maxItems"] = 0
+                    v_props["contradictory_evidence"]["maxItems"] = 0
+
+        if is_ollama:
+            avail_tok, avail_chars, budget_meta = compute_user_token_budget(
+                num_ctx=self.provider.num_ctx,
+                max_tokens=self.provider.max_tokens,
+                system_prompt=system_prompt,
+                schema_obj=schema_for_budget,
+                max_prompt_chars=self.provider.max_prompt_chars,
+            )
+            payload_json, context_coverage = build_budgeted_verification_payload(
+                incident_id=input_data.incident_id,
+                assessment_id=input_data.assessment_id,
+                claim_dict=input_data.claim.model_dump(),
+                evidence=input_data.evidence,
+                authoritative_mitre_context=input_data.authoritative_mitre_context,
+                assessment_snapshot=input_data.assessment_snapshot,
+                avail_tokens=avail_tok,
+                avail_chars=avail_chars,
+            )
+            context_coverage["budget_breakdown"] = budget_meta
+            if context_coverage.get("supporting_evidence_omitted") or context_coverage.get("contradictory_evidence_omitted"):
+                self.last_call_metadata = {
+                    "provider": None,
+                    "model": None,
+                    "request_id": "budget-incomplete-abstain",
+                    "real_local_inference": False,
+                    "skipped": True,
+                    "skip_reason": "INCOMPLETE_VERIFICATION_CONTEXT",
+                    "context_coverage": context_coverage,
+                }
+                return self._build_deterministic_result(
+                    input_data.claim.claim_id,
+                    "INSUFFICIENT_EVIDENCE",
+                    "Incomplete verification context: supporting or contradictory evidence omitted by context budget.",
+                    [],
+                )
+            user_prompt = wrap_untrusted_telemetry(payload_json)
+        else:
+            user_prompt = input_data.model_dump_json()
+            context_coverage = {
+                "included_evidence_ids": sorted(supplied_ids),
+                "omitted_evidence_ids": [],
+                "context_coverage_complete": True,
+                "supporting_evidence_omitted": False,
+                "contradictory_evidence_omitted": False,
+                "estimated_user_tokens": estimate_tokens(user_prompt),
+                "user_chars": len(user_prompt),
+            }
+
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
 
@@ -93,22 +182,15 @@ class VerificationAgent:
                 "model": model_name,
                 "timeout_seconds": timeout,
             }
-            if supports_response_format(self.provider):
-                gen_kwargs["response_format"] = VerificationOutputSchema.model_json_schema()
+            if schema_for_budget is not None:
+                gen_kwargs["response_format"] = schema_for_budget
             response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error without fabricating claims
             raise e
 
-        self.last_call_metadata = {
-            "provider": response.provider,
-            "model": response.model,
-            "request_id": response.request_id,
-            "real_local_inference": bool((response.metadata or {}).get("real_local_inference", response.provider == "ollama")),
-            "eval_count": (response.metadata or {}).get("eval_count"),
-            "prompt_eval_count": (response.metadata or {}).get("prompt_eval_count"),
-            "latency_ms": (response.metadata or {}).get("latency_ms"),
-        }
+        self.last_call_metadata = extract_call_metadata(response)
+        self.last_call_metadata["context_coverage"] = context_coverage
 
         # JSON Parsing
         try:
@@ -158,6 +240,34 @@ class VerificationAgent:
                 f"Model referenced unsupplied evidence IDs: {', '.join(invented)}",
                 list(set(input_data.claim.supporting_evidence) & supplied_ids)
             )
+
+        supporting = dedup_preserve_order([ev for ev in supporting])
+        contradictory = dedup_preserve_order([ev for ev in contradictory])
+
+        overlap = set(supporting) & set(contradictory)
+        if overlap:
+            return self._build_deterministic_result(
+                input_data.claim.claim_id,
+                "INSUFFICIENT_EVIDENCE",
+                f"Conflicting supporting and contradictory evidence IDs: {', '.join(sorted(overlap))}",
+                [],
+            )
+
+        if is_ollama or self.config.get("strict_verification_invariants", False):
+            if status in ("VERIFIED", "PARTIALLY_VERIFIED") and not supporting:
+                return self._build_deterministic_result(
+                    input_data.claim.claim_id,
+                    "INSUFFICIENT_EVIDENCE",
+                    f"{status} status requires identifiable supporting_evidence.",
+                    [],
+                )
+            if status == "CONTRADICTED" and not contradictory:
+                return self._build_deterministic_result(
+                    input_data.claim.claim_id,
+                    "INSUFFICIENT_EVIDENCE",
+                    "CONTRADICTED status requires identifiable contradictory_evidence.",
+                    list(set(input_data.claim.supporting_evidence) & supplied_ids),
+                )
 
         # Build valid final result using reasoning_models
         return VerificationResult(

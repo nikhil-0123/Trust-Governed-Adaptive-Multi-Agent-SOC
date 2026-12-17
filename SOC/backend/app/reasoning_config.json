@@ -6,8 +6,8 @@
   "stale_processing_timeout_seconds": 300,
   "prompt_versions": {
     "analysis": "analysis_v2",
-    "verification": "verification_v1",
-    "synthesis": "synthesis_v1"
+    "verification": "verification_v2",
+    "synthesis": "synthesis_v2"
   },
   "ollama": {
     "base_url": "http://127.0.0.1:11434",
@@ -17,6 +17,7 @@
     "max_tokens": 1024,
     "max_retries": 1,
     "max_prompt_chars": 48000,
+    "keep_alive": "5m",
     "fallback_to_mock": true
   },
   "langgraph": {

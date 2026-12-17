@@ -231,6 +231,24 @@ class GovernanceWorker(threading.Thread):
                 config_version=getattr(decision_obj, "config_version", "v1.0")
             )
 
+        # Defense-in-depth: Never allow mock or fallback reasoning to authorize endpoint dispatch in PRODUCTION
+        exec_mode = (os.getenv("EXECUTION_MODE") or os.getenv("SOC_EXECUTION_MODE") or "").strip().upper()
+        prov = analysis_dict.get("reasoning_provenance") if isinstance(analysis_dict, dict) else None
+        if exec_mode == "PRODUCTION" and isinstance(prov, dict):
+            is_non_real = (
+                bool(prov.get("fallback_used"))
+                or prov.get("provider_type") in ("mock", "mock_fallback", "mixed_fallback")
+                or prov.get("requested_provider") == "mock"
+                or prov.get("real_local_inference") is False
+            )
+            if is_non_real and decision_obj.decision in ("AUTO_APPROVE", "HUMAN_APPROVAL"):
+                decision_obj = GovernanceDecision(
+                    decision="HOLD",
+                    reason="Mock or fallback reasoning output cannot authorize operational actions in PRODUCTION mode.",
+                    policy_version=getattr(decision_obj, "policy_version", "v1.0"),
+                    config_version=getattr(decision_obj, "config_version", "v1.0"),
+                )
+
         decision_id = str(uuid.uuid4())
         
         approval_status = "NOT_REQUIRED"

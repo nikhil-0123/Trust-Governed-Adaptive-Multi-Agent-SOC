@@ -10,10 +10,18 @@ from app.reasoning_provider import (
     LLMProvider,
     LLMProviderError,
     OllamaLLMProvider,
+    extract_call_metadata,
     load_prompt_cached,
     supports_response_format,
 )
 from app.evidence_validator import EvidenceValidator
+from app.reasoning.context_budget import (
+    build_budgeted_analysis_payload,
+    compute_user_token_budget,
+    estimate_tokens,
+    wrap_untrusted_telemetry,
+)
+from app.reasoning.validation_guards import filter_valid_technique_ids
 
 class AnalysisInput(BaseModel):
     """
@@ -79,8 +87,7 @@ class AnalysisAgent:
         except FileNotFoundError:
             raise AnalysisAgentConfigurationError(f"Configured prompt version '{safe_version}' not found at {prompt_path}.")
 
-        user_prompt = input_data.model_dump_json()
-
+        is_ollama = isinstance(self.provider, OllamaLLMProvider)
         allowed_evidence_ids = {
             ev["detection_event_id"]
             for ev in input_data.evidence
@@ -88,13 +95,58 @@ class AnalysisAgent:
             and ev["detection_event_id"].strip()
         }
 
-        if isinstance(self.provider, OllamaLLMProvider):
+        if is_ollama:
             system_prompt += (
                 "\nExact incident ID: " + input_data.incident_id
                 + "\nAllowed evidence IDs: "
                 + json.dumps(sorted(allowed_evidence_ids))
                 + "\nDo not copy schema placeholders."
             )
+
+        schema_for_budget = None
+        if supports_response_format(self.provider):
+            schema_for_budget = AnalysisOutputSchema.model_json_schema()
+            if is_ollama:
+                props = schema_for_budget["$defs"]["Claim"]["properties"]
+                props["incident_id"]["enum"] = [input_data.incident_id]
+                if allowed_evidence_ids:
+                    props["supporting_evidence"]["items"]["enum"] = sorted(allowed_evidence_ids)
+                    props["supporting_evidence"]["minItems"] = 1
+                else:
+                    schema_for_budget["properties"]["claims"]["maxItems"] = 0
+
+        context_coverage: Dict[str, Any]
+        if is_ollama:
+            avail_tok, avail_chars, budget_meta = compute_user_token_budget(
+                num_ctx=self.provider.num_ctx,
+                max_tokens=self.provider.max_tokens,
+                system_prompt=system_prompt,
+                schema_obj=schema_for_budget,
+                max_prompt_chars=self.provider.max_prompt_chars,
+            )
+            payload_json, context_coverage = build_budgeted_analysis_payload(
+                incident_id=input_data.incident_id,
+                assessment_id=input_data.assessment_id,
+                incident_summary=input_data.incident_summary,
+                evidence=input_data.evidence,
+                authoritative_mitre_context=input_data.authoritative_mitre_context,
+                assessment_snapshot=input_data.assessment_snapshot,
+                avail_tokens=avail_tok,
+                avail_chars=avail_chars,
+            )
+            context_coverage["budget_breakdown"] = budget_meta
+            user_prompt = wrap_untrusted_telemetry(payload_json)
+        else:
+            user_prompt = input_data.model_dump_json()
+            context_coverage = {
+                "included_evidence_ids": sorted(allowed_evidence_ids),
+                "omitted_evidence_ids": [],
+                "context_coverage_complete": True,
+                "contradictory_evidence_omitted": False,
+                "estimated_user_tokens": estimate_tokens(user_prompt),
+                "user_chars": len(user_prompt),
+            }
+
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
 
@@ -106,36 +158,15 @@ class AnalysisAgent:
                 "model": model_name,
                 "timeout_seconds": timeout,
             }
-            if supports_response_format(self.provider):
-                schema = AnalysisOutputSchema.model_json_schema()
-
-                if isinstance(self.provider, OllamaLLMProvider):
-                    props = schema["$defs"]["Claim"]["properties"]
-                    props["incident_id"]["enum"] = [input_data.incident_id]
-
-                    if allowed_evidence_ids:
-                        props["supporting_evidence"]["items"]["enum"] = sorted(
-                            allowed_evidence_ids
-                        )
-                        props["supporting_evidence"]["minItems"] = 1
-                    else:
-                        schema["properties"]["claims"]["maxItems"] = 0
-
-                gen_kwargs["response_format"] = schema
+            if schema_for_budget is not None:
+                gen_kwargs["response_format"] = schema_for_budget
             response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error without fabricating claims
             raise e
 
-        self.last_call_metadata = {
-            "provider": response.provider,
-            "model": response.model,
-            "request_id": response.request_id,
-            "real_local_inference": bool((response.metadata or {}).get("real_local_inference", response.provider == "ollama")),
-            "eval_count": (response.metadata or {}).get("eval_count"),
-            "prompt_eval_count": (response.metadata or {}).get("prompt_eval_count"),
-            "latency_ms": (response.metadata or {}).get("latency_ms"),
-        }
+        self.last_call_metadata = extract_call_metadata(response)
+        self.last_call_metadata["context_coverage"] = context_coverage
 
         # JSON Parsing
         try:
@@ -152,6 +183,7 @@ class AnalysisAgent:
 
         accepted = []
         rejected = []
+        seen_claim_ids = set()
 
         # Claim Validation
         for raw in raw_claims:
@@ -165,6 +197,15 @@ class AnalysisAgent:
                 reasons = [err.get("msg", "Validation error") for err in e.errors()]
                 rejected.append(RejectedClaim(raw_claim=raw, reasons=reasons))
                 continue
+
+            if claim.claim_id in seen_claim_ids:
+                raw["status"] = "UNSUPPORTED"
+                rejected.append(RejectedClaim(raw_claim=raw, reasons=["DUPLICATE_CLAIM_ID"]))
+                continue
+            seen_claim_ids.add(claim.claim_id)
+
+            valid_tids, _ = filter_valid_technique_ids(claim.mitre_techniques)
+            claim.mitre_techniques = valid_tids
 
             # Check Incident Scope
             if claim.incident_id != input_data.incident_id:

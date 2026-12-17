@@ -10,8 +10,20 @@ from app.reasoning_provider import (
     LLMProvider,
     LLMProviderError,
     OllamaLLMProvider,
+    extract_call_metadata,
     load_prompt_cached,
     supports_response_format,
+)
+from app.reasoning.context_budget import (
+    build_budgeted_synthesis_payload,
+    compute_user_token_budget,
+    estimate_tokens,
+    wrap_untrusted_telemetry,
+)
+from app.reasoning.validation_guards import (
+    ALLOWED_RECOMMENDATION_TYPES,
+    validate_proposed_mitre_context,
+    validate_recommendation_action_suitability,
 )
 
 
@@ -117,8 +129,7 @@ class SynthesisAgent:
         except FileNotFoundError:
             raise SynthesisAgentConfigurationError(f"Configured prompt version '{safe_version}' not found at {prompt_path}.")
 
-        user_prompt = input_data.model_dump_json()
-
+        is_ollama = isinstance(self.provider, OllamaLLMProvider)
         rejected_ids = {
             c.claim_id for c in input_data.rejected_claims
         }
@@ -141,13 +152,16 @@ class SynthesisAgent:
 
         allowed_ids = sorted(eligible_claim_ids)
 
-        if isinstance(self.provider, OllamaLLMProvider):
+        if is_ollama:
             system_prompt += (
                 "\n\nSTRICT RECOMMENDATION REFERENCE RULES:\n"
                 "supporting_claims must contain exact claim IDs, "
                 "never claim statements or descriptive text.\n"
                 "Allowed verified supporting claim IDs: "
                 + json.dumps(allowed_ids)
+                + "\n"
+                "Allowed recommendation types: "
+                + json.dumps(sorted(ALLOWED_RECOMMENDATION_TYPES))
                 + "\n"
                 "Every recommendation requires at least one allowed claim ID.\n"
                 "Rejected and unverified claims cannot support recommendations.\n"
@@ -157,6 +171,64 @@ class SynthesisAgent:
                 "Do not invent IDs or force unsupported actions.\n"
                 "Return no recommendation when evidence is insufficient.\n"
             )
+
+        schema_for_budget = None
+        if supports_response_format(self.provider):
+            schema_cls = (
+                SynthesisCompactOutputSchema
+                if is_ollama
+                else SynthesisOutputSchema
+            )
+            schema_for_budget = schema_cls.model_json_schema()
+            if is_ollama:
+                schema_for_budget = restrict_supporting_claim_ids(
+                    schema_for_budget,
+                    allowed_ids,
+                )
+                rec_defs = schema_for_budget.get("$defs", {}).get("Recommendation", {}).get("properties", {})
+                if isinstance(rec_defs.get("type"), dict):
+                    rec_defs["type"]["enum"] = sorted(ALLOWED_RECOMMENDATION_TYPES)
+                if not allowed_ids:
+                    schema_for_budget["properties"]["recommendations"]["maxItems"] = 0
+
+        if is_ollama:
+            avail_tok, avail_chars, budget_meta = compute_user_token_budget(
+                num_ctx=self.provider.num_ctx,
+                max_tokens=self.provider.max_tokens,
+                system_prompt=system_prompt,
+                schema_obj=schema_for_budget,
+                max_prompt_chars=self.provider.max_prompt_chars,
+            )
+            payload_json, context_coverage = build_budgeted_synthesis_payload(
+                analysis_id=input_data.analysis_id,
+                incident_id=input_data.incident_id,
+                assessment_id=input_data.assessment_id,
+                incident_context=input_data.incident_context,
+                evidence=input_data.evidence,
+                candidate_claims=[c.model_dump() for c in input_data.candidate_claims],
+                rejected_claims=[c.model_dump() for c in input_data.rejected_claims],
+                verification_results=[v.model_dump() for v in input_data.verification_results],
+                authoritative_mitre_context=input_data.authoritative_mitre_context,
+                assessment_snapshot=input_data.assessment_snapshot,
+                avail_tokens=avail_tok,
+                avail_chars=avail_chars,
+            )
+            context_coverage["budget_breakdown"] = budget_meta
+            user_prompt = wrap_untrusted_telemetry(payload_json)
+        else:
+            user_prompt = input_data.model_dump_json()
+            context_coverage = {
+                "included_evidence_ids": [
+                    str(ev.get("detection_event_id") or "")
+                    for ev in input_data.evidence
+                    if ev.get("detection_event_id")
+                ],
+                "omitted_evidence_ids": [],
+                "context_coverage_complete": True,
+                "contradictory_evidence_omitted": False,
+                "estimated_user_tokens": estimate_tokens(user_prompt),
+                "user_chars": len(user_prompt),
+            }
 
         model_name = self.config.get("model", "mock-model")
         timeout = self.config.get("timeout_seconds", 30)
@@ -169,45 +241,15 @@ class SynthesisAgent:
                 "model": model_name,
                 "timeout_seconds": timeout,
             }
-            if supports_response_format(self.provider):
-                is_ollama = isinstance(
-                    self.provider, OllamaLLMProvider
-                )
-
-                schema_cls = (
-                    SynthesisCompactOutputSchema
-                    if is_ollama
-                    else SynthesisOutputSchema
-                )
-
-                response_schema = schema_cls.model_json_schema()
-
-                if is_ollama:
-                    response_schema = restrict_supporting_claim_ids(
-                        response_schema,
-                        allowed_ids,
-                    )
-
-                    if not allowed_ids:
-                        response_schema["properties"][
-                            "recommendations"
-                        ]["maxItems"] = 0
-
-                gen_kwargs["response_format"] = response_schema
+            if schema_for_budget is not None:
+                gen_kwargs["response_format"] = schema_for_budget
             response = self.provider.generate(**gen_kwargs)
         except LLMProviderError as e:
             # Wrap or propagate provider error
             raise e
 
-        self.last_call_metadata = {
-            "provider": response.provider,
-            "model": response.model,
-            "request_id": response.request_id,
-            "real_local_inference": bool((response.metadata or {}).get("real_local_inference", response.provider == "ollama")),
-            "eval_count": (response.metadata or {}).get("eval_count"),
-            "prompt_eval_count": (response.metadata or {}).get("prompt_eval_count"),
-            "latency_ms": (response.metadata or {}).get("latency_ms"),
-        }
+        self.last_call_metadata = extract_call_metadata(response)
+        self.last_call_metadata["context_coverage"] = context_coverage
 
         # JSON Parsing
         try:
@@ -298,6 +340,14 @@ class SynthesisAgent:
         # Check recommendations
         recommendations = []
         invalid_support_found = False
+        rejected_invalid_rec_types: List[str] = []
+        rejected_unsuitable_recs: List[Dict[str, str]] = []
+        claims_by_id = {c.claim_id: c for c in input_data.candidate_claims}
+        evidence_by_id = {
+            str(ev.get("detection_event_id")): ev
+            for ev in input_data.evidence
+            if ev.get("detection_event_id")
+        }
         raw_recs = parsed.get("recommendations", [])
         if isinstance(raw_recs, list):
             for raw_rec in raw_recs:
@@ -305,7 +355,11 @@ class SynthesisAgent:
                     if raw_rec.get("status") and raw_rec.get("status") != "RECOMMENDED":
                         raise SynthesisAgentParsingError(f"Model attempted to change recommendation status to {raw_rec.get('status')}")
                     r = Recommendation.model_validate(raw_rec)
-                    
+                    if (is_ollama or self.config.get("strict_recommendation_types")) and r.type not in ALLOWED_RECOMMENDATION_TYPES:
+                        rejected_invalid_rec_types.append(str(r.type))
+                        invalid_support_found = True
+                        continue
+
                     for c_id in r.supporting_claims:
                         if c_id not in allowed_claim_ids:
                             raise SynthesisAgentParsingError(f"Model invented claim ID in recommendation: {c_id}")
@@ -318,6 +372,17 @@ class SynthesisAgent:
                         invalid_support_found = True
                         continue
 
+                    if is_ollama or self.config.get("strict_recommendation_types"):
+                        suitable, suit_reason = validate_recommendation_action_suitability(
+                            r.type,
+                            r.supporting_claims,
+                            claims_by_id,
+                            evidence_by_id,
+                        )
+                        if not suitable:
+                            rejected_unsuitable_recs.append({"type": r.type, "reason": suit_reason})
+                            continue
+
                     recommendations.append(r)
                 except ValidationError:
                     pass
@@ -325,6 +390,19 @@ class SynthesisAgent:
         # Fail closed for the entire recommendation batch.
         if invalid_support_found:
             recommendations = []
+        if rejected_invalid_rec_types:
+            self.last_call_metadata["rejected_invalid_recommendation_types"] = rejected_invalid_rec_types
+        if rejected_unsuitable_recs:
+            self.last_call_metadata["rejected_unsuitable_recommendations"] = rejected_unsuitable_recs
+
+        # Validate proposed_mitre_context against local ATT&CK catalog & verified support (advisory-only)
+        accepted_proposed_mitre, rejected_proposed_mitre = validate_proposed_mitre_context(
+            parsed.get("proposed_mitre_context", []),
+            allowed_evidence_ids=allowed_evidence_ids,
+            eligible_claim_ids=eligible_claim_ids,
+        )
+        if rejected_proposed_mitre:
+            self.last_call_metadata["rejected_proposed_mitre"] = rejected_proposed_mitre
 
         # Uncertainty handling
         uncertainty = parsed.get("uncertainty", {})
@@ -346,7 +424,7 @@ class SynthesisAgent:
             unsupported_claims=unsupported_claims,
             verification_results=final_verification,
             authoritative_mitre_context=final_auth_mitre,
-            proposed_mitre_context=parsed.get("proposed_mitre_context", []),
+            proposed_mitre_context=accepted_proposed_mitre,
             uncertainty=uncertainty,
             recommendations=recommendations,
             model_provenance=f"{response.provider}/{response.model}",

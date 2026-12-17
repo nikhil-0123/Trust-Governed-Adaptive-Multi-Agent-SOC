@@ -55,11 +55,11 @@ class AnalysisOutputSchema(BaseModel):
 
 
 class VerificationOutputSchema(BaseModel):
-    """Constrained JSON schema for VerificationAgent model responses."""
-    verification_status: Literal["VERIFIED", "PARTIALLY_VERIFIED", "UNVERIFIED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE"]
+    """Constrained JSON schema for VerificationAgent model responses (reason & evidence before status)."""
     verification_reason: str
     supporting_evidence: List[str]
     contradictory_evidence: List[str]
+    verification_status: Literal["VERIFIED", "PARTIALLY_VERIFIED", "UNVERIFIED", "CONTRADICTED", "INSUFFICIENT_EVIDENCE"]
     confidence: float = Field(ge=0.0, le=1.0)
 
 

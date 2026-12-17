@@ -2,14 +2,48 @@ import abc
 import hashlib
 import inspect
 import json
+import math
 import os
+import re
 import threading
 import time
 import urllib.parse
 import uuid
-from typing import Dict, Any, Optional, Tuple, Union
+from typing import Dict, Any, List, Optional, Tuple, Union
 import httpx
 from pydantic import BaseModel
+
+_KEEP_ALIVE_RE = re.compile(r"^(?:-1|\d+(?:ns|us|µs|ms|s|m|h)?)$")
+
+
+def ns_to_ms(value: Any) -> Optional[float]:
+    """Convert Ollama nanosecond duration to milliseconds, returning None when unavailable."""
+    if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        return None
+    return round(fval / 1_000_000.0, 2)
+
+
+def validate_keep_alive(value: Any) -> Optional[Union[int, str]]:
+    """Validate Ollama keep_alive setting (None, int >= -1, or duration string like '5m', '0s')."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise LLMProviderConfigurationError("Ollama keep_alive cannot be a boolean")
+    if isinstance(value, int):
+        if value < -1:
+            raise LLMProviderConfigurationError(f"Ollama keep_alive integer must be >= -1, got {value}")
+        return value
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not _KEEP_ALIVE_RE.match(cleaned):
+            raise LLMProviderConfigurationError(f"Invalid Ollama keep_alive duration '{value}'")
+        return cleaned
+    raise LLMProviderConfigurationError(f"Unsupported Ollama keep_alive type: {type(value).__name__}")
 
 _PROMPT_CACHE_LOCK = threading.Lock()
 _PROMPT_CACHE: Dict[str, Tuple[int, int, str]] = {}
@@ -434,6 +468,7 @@ class OllamaLLMProvider(LLMProvider):
         max_tokens: int = 2048,
         max_retries: int = 1,
         max_prompt_chars: int = 48000,
+        keep_alive: Optional[Union[int, str]] = "5m",
     ):
         clean_url = (base_url or "http://127.0.0.1:11434").strip().rstrip("/")
         parsed = urllib.parse.urlparse(clean_url)
@@ -447,8 +482,13 @@ class OllamaLLMProvider(LLMProvider):
         self.max_tokens = max(128, min(int(max_tokens), 8192))
         self.max_retries = max(0, min(int(max_retries), 3))
         self.max_prompt_chars = max(2000, min(int(max_prompt_chars), 128000))
+        self.keep_alive = validate_keep_alive(keep_alive)
         self._client_lock = threading.Lock()
         self._client: Optional[httpx.Client] = None
+        self._meta_lock = threading.Lock()
+        self._cached_ollama_version: Optional[str] = None
+        self._version_checked: bool = False
+        self._cached_model_digests: Dict[str, Optional[str]] = {}
 
     def _get_client(self) -> httpx.Client:
         with self._client_lock:
@@ -509,6 +549,62 @@ class OllamaLLMProvider(LLMProvider):
                 "detail": str(exc),
             }
 
+    def _get_daemon_metadata(self, model: str) -> Tuple[Optional[str], Optional[str]]:
+        """Best-effort read-only lookup of Ollama daemon version and model digest."""
+        clean_model = model.strip()
+        with self._meta_lock:
+            ver = self._cached_ollama_version
+            ver_checked = self._version_checked
+            digest_present = clean_model in self._cached_model_digests
+            digest = self._cached_model_digests.get(clean_model)
+
+        if not ver_checked:
+            try:
+                vresp = self._get_client().get(f"{self.base_url}/api/version", timeout=1.5)
+                if vresp.status_code == 200:
+                    vdata = vresp.json()
+                    if isinstance(vdata, dict) and isinstance(vdata.get("version"), str):
+                        ver = vdata["version"].strip() or None
+            except Exception:
+                ver = None
+            with self._meta_lock:
+                self._cached_ollama_version = ver
+                self._version_checked = True
+
+        if not digest_present:
+            try:
+                tresp = self._get_client().get(f"{self.base_url}/api/tags", timeout=1.5)
+                if tresp.status_code == 200:
+                    tdata = tresp.json()
+                    for m in tdata.get("models", []) if isinstance(tdata, dict) else []:
+                        if isinstance(m, dict) and m.get("name") == clean_model:
+                            d = m.get("digest")
+                            digest = str(d).strip() if isinstance(d, str) and d.strip() else None
+                            break
+            except Exception:
+                digest = None
+            with self._meta_lock:
+                if len(self._cached_model_digests) > 32:
+                    self._cached_model_digests.clear()
+                self._cached_model_digests[clean_model] = digest
+
+        return ver, digest
+
+    def unload_model(self, model: str, timeout_seconds: float = 10.0) -> bool:
+        """Request immediate model unload (`keep_alive=0`) for reproducible cold-start benchmarks."""
+        clean_model = (model or "").strip()
+        if not clean_model:
+            return False
+        try:
+            resp = self._get_client().post(
+                f"{self.base_url}/api/generate",
+                json={"model": clean_model, "keep_alive": 0},
+                timeout=float(timeout_seconds),
+            )
+            return resp.status_code == 200
+        except Exception:
+            return False
+
     def generate(
         self,
         system_prompt: str,
@@ -516,15 +612,18 @@ class OllamaLLMProvider(LLMProvider):
         model: str,
         timeout_seconds: int,
         response_format: Optional[Union[str, Dict[str, Any]]] = None,
+        keep_alive: Optional[Union[int, str]] = None,
     ) -> ProviderResponse:
         self._validate_inputs(system_prompt, user_prompt, model, timeout_seconds)
-        if len(system_prompt) + len(user_prompt) > self.max_prompt_chars:
+        prompt_chars = len(system_prompt) + len(user_prompt)
+        if prompt_chars > self.max_prompt_chars:
             raise LLMProviderError(
-                f"Bounded prompt size exceeded ({len(system_prompt) + len(user_prompt)} > {self.max_prompt_chars} chars)"
+                f"Bounded prompt size exceeded ({prompt_chars} > {self.max_prompt_chars} chars)"
             )
 
+        effective_keep_alive = validate_keep_alive(keep_alive) if keep_alive is not None else self.keep_alive
         schema_format = response_format if isinstance(response_format, (dict, str)) else "json"
-        payload = {
+        payload: Dict[str, Any] = {
             "model": model.strip(),
             "stream": False,
             "format": schema_format,
@@ -539,8 +638,23 @@ class OllamaLLMProvider(LLMProvider):
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if effective_keep_alive is not None:
+            payload["keep_alive"] = effective_keep_alive
+
+        ollama_version, model_digest = self._get_daemon_metadata(model)
+        gen_params = {
+            "num_ctx": self.num_ctx,
+            "max_tokens": self.max_tokens,
+            "temperature": 0.0,
+            "think": False,
+            "keep_alive": effective_keep_alive,
+            "max_prompt_chars": self.max_prompt_chars,
+            "prompt_chars": prompt_chars,
+            "response_format_kind": "json_schema" if isinstance(response_format, dict) else "json",
+        }
 
         last_exc: Optional[Exception] = None
+        attempt_provenance: List[Dict[str, Any]] = []
         url = f"{self.base_url}/api/chat"
         for attempt in range(self.max_retries + 1):
             t0 = time.perf_counter()
@@ -548,45 +662,152 @@ class OllamaLLMProvider(LLMProvider):
                 resp = self._get_client().post(url, json=payload, timeout=float(timeout_seconds))
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 if resp.status_code >= 500 or resp.status_code == 429:
+                    attempt_provenance.append({
+                        "attempt": attempt + 1,
+                        "status": "FAILED",
+                        "error_type": f"HTTP_{resp.status_code}",
+                        "http_status": resp.status_code,
+                        "latency_ms": latency_ms,
+                    })
                     raise LLMProviderError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
                 if resp.status_code != 200:
+                    attempt_provenance.append({
+                        "attempt": attempt + 1,
+                        "status": "FAILED_NON_RETRYABLE",
+                        "error_type": f"HTTP_{resp.status_code}",
+                        "http_status": resp.status_code,
+                        "latency_ms": latency_ms,
+                    })
                     raise _NonRetryableProviderError(f"Ollama HTTP {resp.status_code}: {resp.text[:200]}")
 
                 body = resp.json()
                 msg = body.get("message") if isinstance(body, dict) else None
                 raw_content = msg.get("content") if isinstance(msg, dict) else None
                 if not isinstance(raw_content, str) or not raw_content.strip():
+                    attempt_provenance.append({
+                        "attempt": attempt + 1,
+                        "status": "FAILED",
+                        "error_type": "EMPTY_CONTENT",
+                        "http_status": 200,
+                        "latency_ms": latency_ms,
+                    })
                     raise LLMProviderError("Ollama returned empty or invalid message.content")
                 clean_content = self._strip_markdown_fences(raw_content)
+
+                eval_count_raw = body.get("eval_count")
+                prompt_eval_count_raw = body.get("prompt_eval_count")
+                eval_count = int(eval_count_raw) if isinstance(eval_count_raw, int) and not isinstance(eval_count_raw, bool) else None
+                prompt_eval_count = int(prompt_eval_count_raw) if isinstance(prompt_eval_count_raw, int) and not isinstance(prompt_eval_count_raw, bool) else None
+
+                total_dur_ms = ns_to_ms(body.get("total_duration"))
+                load_dur_ms = ns_to_ms(body.get("load_duration"))
+                prompt_eval_dur_ms = ns_to_ms(body.get("prompt_eval_duration"))
+                eval_dur_ns = body.get("eval_duration")
+                eval_dur_ms = ns_to_ms(eval_dur_ns)
+                tps = (
+                    round(float(eval_count) / (float(eval_dur_ns) / 1_000_000_000.0), 2)
+                    if eval_count is not None and isinstance(eval_dur_ns, (int, float)) and not isinstance(eval_dur_ns, bool) and float(eval_dur_ns) > 0.0
+                    else None
+                )
+                truncation_risk = bool(prompt_eval_count is not None and prompt_eval_count >= self.num_ctx)
+                req_id = f"ollama-{uuid.uuid4().hex[:16]}"
+                attempt_provenance.append({
+                    "attempt": attempt + 1,
+                    "status": "SUCCESS",
+                    "error_type": None,
+                    "http_status": 200,
+                    "latency_ms": latency_ms,
+                    "request_id": req_id,
+                })
 
                 return ProviderResponse(
                     content=clean_content,
                     provider="ollama",
                     model=model.strip(),
-                    request_id=f"ollama-{uuid.uuid4().hex[:16]}",
+                    request_id=req_id,
                     metadata={
                         "deterministic": False,
                         "real_local_inference": True,
                         "base_url": self.base_url,
+                        "ollama_version": ollama_version,
+                        "model_digest": model_digest,
                         "latency_ms": latency_ms,
+                        "total_duration_ms": total_dur_ms,
+                        "load_duration_ms": load_dur_ms,
+                        "prompt_eval_duration_ms": prompt_eval_dur_ms,
+                        "eval_duration_ms": eval_dur_ms,
                         "attempt": attempt + 1,
-                        "eval_count": body.get("eval_count"),
-                        "prompt_eval_count": body.get("prompt_eval_count"),
+                        "retry_attempts": attempt,
+                        "attempt_provenance": attempt_provenance,
+                        "eval_count": eval_count,
+                        "prompt_eval_count": prompt_eval_count,
+                        "generation_tokens_per_sec": tps,
+                        "prompt_truncation_risk": truncation_risk,
+                        "generation_params": gen_params,
                     },
                 )
             except httpx.TimeoutException as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                attempt_provenance.append({
+                    "attempt": attempt + 1,
+                    "status": "FAILED",
+                    "error_type": "TIMEOUT",
+                    "latency_ms": latency_ms,
+                })
                 last_exc = LLMProviderTimeoutError(f"Ollama request timed out after {timeout_seconds}s: {exc}")
             except httpx.RequestError as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                attempt_provenance.append({
+                    "attempt": attempt + 1,
+                    "status": "FAILED",
+                    "error_type": "CONNECTION_ERROR",
+                    "latency_ms": latency_ms,
+                })
                 last_exc = LLMProviderError(f"Ollama connection error at {self.base_url}: {exc}")
-            except _NonRetryableProviderError:
+            except _NonRetryableProviderError as exc:
+                setattr(exc, "attempt_provenance", attempt_provenance)
                 raise
             except LLMProviderError as exc:
                 last_exc = exc
             except json.JSONDecodeError as exc:
+                latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                attempt_provenance.append({
+                    "attempt": attempt + 1,
+                    "status": "FAILED",
+                    "error_type": "INVALID_HTTP_JSON",
+                    "latency_ms": latency_ms,
+                })
                 last_exc = LLMProviderError(f"Ollama returned non-JSON HTTP envelope: {exc}")
 
         assert last_exc is not None
+        setattr(last_exc, "attempt_provenance", attempt_provenance)
         raise last_exc
+
+
+def extract_call_metadata(response: ProviderResponse) -> Dict[str, Any]:
+    """Build normalized bounded per-call provenance dictionary from a ProviderResponse."""
+    meta = response.metadata if isinstance(response.metadata, dict) else {}
+    return {
+        "provider": response.provider,
+        "model": response.model,
+        "request_id": response.request_id,
+        "real_local_inference": bool(meta.get("real_local_inference", response.provider == "ollama")),
+        "ollama_version": meta.get("ollama_version"),
+        "model_digest": meta.get("model_digest"),
+        "eval_count": meta.get("eval_count"),
+        "prompt_eval_count": meta.get("prompt_eval_count"),
+        "latency_ms": meta.get("latency_ms"),
+        "total_duration_ms": meta.get("total_duration_ms"),
+        "load_duration_ms": meta.get("load_duration_ms"),
+        "prompt_eval_duration_ms": meta.get("prompt_eval_duration_ms"),
+        "eval_duration_ms": meta.get("eval_duration_ms"),
+        "generation_tokens_per_sec": meta.get("generation_tokens_per_sec"),
+        "attempt": meta.get("attempt"),
+        "retry_attempts": meta.get("retry_attempts"),
+        "attempt_provenance": meta.get("attempt_provenance"),
+        "prompt_truncation_risk": meta.get("prompt_truncation_risk"),
+        "generation_params": meta.get("generation_params"),
+    }
 
 
 def get_llm_provider(config: Dict[str, Any]) -> LLMProvider:
@@ -605,6 +826,7 @@ def get_llm_provider(config: Dict[str, Any]) -> LLMProvider:
             max_tokens=int(ollama_cfg.get("max_tokens", config.get("max_tokens", 2048))),
             max_retries=int(ollama_cfg.get("max_retries", config.get("max_retries", 1))),
             max_prompt_chars=int(ollama_cfg.get("max_prompt_chars", config.get("max_prompt_chars", 48000))),
+            keep_alive=ollama_cfg.get("keep_alive", config.get("keep_alive", "5m")),
         )
 
     raise LLMProviderConfigurationError(f"Unsupported provider requested: {config.get('provider')}")

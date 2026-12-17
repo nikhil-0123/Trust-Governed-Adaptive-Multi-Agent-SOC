@@ -67,6 +67,11 @@ class ReasoningWorker(threading.Thread):
             ollama_cfg = dict(self.config.get("ollama") or {})
             ollama_cfg["base_url"] = env_base_url
             self.config["ollama"] = ollama_cfg
+        env_keep_alive = os.getenv("OLLAMA_KEEP_ALIVE", "").strip()
+        if env_keep_alive:
+            ollama_cfg = dict(self.config.get("ollama") or {})
+            ollama_cfg["keep_alive"] = env_keep_alive
+            self.config["ollama"] = ollama_cfg
 
         worker_cfg = self.config.get("worker") if isinstance(self.config.get("worker"), dict) else {}
         self.poll_interval = worker_cfg.get("poll_interval_seconds", self.config.get("poll_interval_seconds", 5))
@@ -99,6 +104,8 @@ class ReasoningWorker(threading.Thread):
         self.batch_size = max(1, int(worker_cfg.get("batch_size", self.config.get("batch_size", 100))))
         self.max_retries = max(1, int(worker_cfg.get("max_retries", self.config.get("max_retries", 3))))
 
+        self.config.setdefault("strict_recommendation_types", True)
+        self.config.setdefault("strict_verification_invariants", True)
         self.provider = get_llm_provider(self.config)
         self.evidence_validator = EvidenceValidator()
         self.analysis_agent = AnalysisAgent(self.provider, self.evidence_validator, self.config)

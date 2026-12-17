@@ -26,5 +26,6 @@ Additional requirements:
 - Never invent attacker identities or malicious intent.
 - Never use placeholder values such as string.
 - Do not claim a successful attack from process execution alone.
+- If an incident contains contradictory audit evidence (e.g. `is_contradicted: true`) or only a single low-confidence uncorroborated observation, note the contradiction/uncertainty explicitly or return an empty claims array rather than overstating an attack.
 - Use an empty claims array if evidence is insufficient.
 - Never fabricate a claim to satisfy the output schema.

@@ -18,12 +18,13 @@ from app.reasoning.verification import (
     VerificationAgentParsingError,
     VerificationInput,
 )
+from app.reasoning.validation_guards import CONTAINMENT_RECOMMENDATION_TYPES
 from app.reasoning_agents import (
     AnalysisAgent,
     AnalysisAgentParsingError,
     AnalysisInput,
 )
-from app.reasoning_models import Claim, FinalAnalysis, VerificationResult
+from app.reasoning_models import Claim, FinalAnalysis, Recommendation, VerificationResult
 from app.reasoning_provider import LLMProviderError, MockLLMProvider
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,7 @@ class ReasoningWorkflowRunner:
             t0 = time.perf_counter()
             accepted_models = [Claim.model_validate(c) for c in (state.get("accepted_claims") or [])]
             v_results: List[Dict[str, Any]] = []
+            claim_calls: List[Dict[str, Any]] = []
             for claim in accepted_models:
                 try:
                     v_input = VerificationInput(
@@ -152,7 +154,12 @@ class ReasoningWorkflowRunner:
                     )
                     res = verification_agent.verify_claim(v_input, conn)
                     v_results.append(res.model_dump())
-                except VerificationAgentParsingError:
+                    claim_calls.append({
+                        "claim_id": claim.claim_id,
+                        "verification_status": res.verification_status,
+                        **dict(getattr(verification_agent, "last_call_metadata", None) or {}),
+                    })
+                except VerificationAgentParsingError as verr:
                     fallback_vr = VerificationResult(
                         claim_id=claim.claim_id,
                         verification_status="UNVERIFIED",
@@ -163,6 +170,12 @@ class ReasoningWorkflowRunner:
                         verifier_agent_id="VerificationAgent",
                     )
                     v_results.append(fallback_vr.model_dump())
+                    claim_calls.append({
+                        "claim_id": claim.claim_id,
+                        "verification_status": "UNVERIFIED",
+                        "parsing_error": str(verr)[:200],
+                        **dict(getattr(verification_agent, "last_call_metadata", None) or {}),
+                    })
 
             timings = dict(state.get("node_timings_ms") or {})
             timings["verification_node"] = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -175,12 +188,28 @@ class ReasoningWorkflowRunner:
                     "real_local_inference": False,
                     "skipped": True,
                     "skip_reason": "NO_ACCEPTED_CLAIMS",
+                    "claim_calls": [],
                 }
             else:
-                v_meta = dict(
-                    getattr(verification_agent, "last_call_metadata", None)
-                    or {}
-                )
+                def _sum_opt(key: str) -> Optional[float]:
+                    vals = [c.get(key) for c in claim_calls if c.get(key) is not None]
+                    return round(sum(float(x) for x in vals), 2) if vals else None
+
+                def _sum_int_opt(key: str) -> Optional[int]:
+                    vals = [c.get(key) for c in claim_calls if c.get(key) is not None]
+                    return sum(int(x) for x in vals) if vals else None
+
+                v_meta = dict(getattr(verification_agent, "last_call_metadata", None) or {})
+                v_meta["claim_calls"] = claim_calls
+                v_meta["claims_evaluated"] = len(claim_calls)
+                v_meta["eval_count"] = _sum_int_opt("eval_count")
+                v_meta["prompt_eval_count"] = _sum_int_opt("prompt_eval_count")
+                v_meta["latency_ms"] = _sum_opt("latency_ms")
+                v_meta["load_duration_ms"] = _sum_opt("load_duration_ms")
+                v_meta["prompt_eval_duration_ms"] = _sum_opt("prompt_eval_duration_ms")
+                v_meta["eval_duration_ms"] = _sum_opt("eval_duration_ms")
+                v_meta["total_duration_ms"] = _sum_opt("total_duration_ms")
+                v_meta["prompt_truncation_risk"] = any(bool(c.get("prompt_truncation_risk")) for c in claim_calls)
             node_prov["verification_node"] = v_meta
             pv = dict(state.get("prompt_versions") or {})
             pv["verification"] = (verification_agent.config.get("prompt_versions") or {}).get("verification", "verification_v1")
@@ -317,9 +346,16 @@ class ReasoningWorkflowRunner:
 
         fallback_used = False
         fallback_reason: Optional[str] = None
+        failure_classification: Optional[str] = None
+        partial_ollama_provenance: Optional[Dict[str, Any]] = None
         active_provider_type = requested_provider
         active_model = requested_model
         real_local_inference = False
+
+        # Reset per-run metadata on primary agents so partial failures record only this run's calls
+        for ag in (self.analysis_agent, self.verification_agent, self.synthesis_agent):
+            if hasattr(ag, "last_call_metadata"):
+                ag.last_call_metadata = {}
 
         t_start = time.perf_counter()
         try:
@@ -332,6 +368,15 @@ class ReasoningWorkflowRunner:
             )
             real_local_inference = requested_provider == "ollama"
         except (LLMProviderError, AnalysisAgentParsingError, SynthesisAgentParsingError) as exc:
+            failure_classification = type(exc).__name__
+            if requested_provider == "ollama":
+                partial_ollama_provenance = {
+                    "failure_classification": failure_classification,
+                    "failed_attempt_provenance": getattr(exc, "attempt_provenance", None),
+                    "analysis_node": dict(getattr(self.analysis_agent, "last_call_metadata", None) or {}) or None,
+                    "verification_node": dict(getattr(self.verification_agent, "last_call_metadata", None) or {}) or None,
+                    "synthesis_node": dict(getattr(self.synthesis_agent, "last_call_metadata", None) or {}) or None,
+                }
             if requested_provider == "ollama" and fallback_to_mock:
                 fallback_used = True
                 fallback_reason = str(exc)
@@ -364,12 +409,14 @@ class ReasoningWorkflowRunner:
         accepted_claims = out_state.get("accepted_claims") or []
         rejected_claims = out_state.get("rejected_claims") or []
         ver_results = out_state.get("verification_results") or []
-        verified_count = sum(1 for v in ver_results if v.get("verification_status") in ("VERIFIED", "PARTIALLY_VERIFIED"))
+        fully_verified_count = sum(1 for v in ver_results if v.get("verification_status") == "VERIFIED")
+        partially_verified_count = sum(1 for v in ver_results if v.get("verification_status") == "PARTIALLY_VERIFIED")
         validation_outcome = {
             "accepted_claims": len(accepted_claims),
             "rejected_claims": len(rejected_claims),
-            "verified_claims": verified_count,
-            "unverified_or_contradicted_claims": len(ver_results) - verified_count,
+            "verified_claims": fully_verified_count,
+            "partially_verified_claims": partially_verified_count,
+            "unverified_or_contradicted_claims": len(ver_results) - fully_verified_count - partially_verified_count,
         }
         node_provenance = out_state.get("node_provenance") or {}
         inference_nodes = [
@@ -377,7 +424,7 @@ class ReasoningWorkflowRunner:
             if not (
                 n == "verification_node"
                 and node_provenance.get(n, {}).get("skipped") is True
-                and node_provenance.get(n, {}).get("request_id") == "no-claims-skipped"
+                and node_provenance.get(n, {}).get("request_id") in ("no-claims-skipped", "budget-incomplete-abstain")
             )
         ]
         node_real_flags = [
@@ -396,6 +443,30 @@ class ReasoningWorkflowRunner:
         else:
             real_local_inference = False
 
+        any_trunc_risk = any(
+            bool(node_provenance.get(n, {}).get("prompt_truncation_risk"))
+            for n in ("analysis_node", "verification_node", "synthesis_node")
+        )
+        any_ctx_incomplete = any(
+            (node_provenance.get(n, {}).get("context_coverage") or {}).get("context_coverage_complete") is False
+            for n in ("analysis_node", "verification_node", "synthesis_node")
+        )
+        any_contra_omitted = any(
+            bool((node_provenance.get(n, {}).get("context_coverage") or {}).get("contradictory_evidence_omitted"))
+            for n in ("analysis_node", "verification_node", "synthesis_node")
+        )
+        context_budget_summary = {
+            "num_ctx": ollama_cfg.get("num_ctx", self.config.get("num_ctx")),
+            "max_tokens": ollama_cfg.get("max_tokens", self.config.get("max_tokens")),
+            "max_prompt_chars": ollama_cfg.get("max_prompt_chars", self.config.get("max_prompt_chars")),
+            "keep_alive": ollama_cfg.get("keep_alive", self.config.get("keep_alive")),
+            "any_prompt_truncation_risk": any_trunc_risk,
+            "any_context_coverage_incomplete": any_ctx_incomplete,
+            "contradictory_evidence_omitted": any_contra_omitted,
+            "evidence_events_supplied": len(evidence_list),
+            "claims_verified_count": len(ver_results),
+        }
+
         provenance_meta = {
             "graph_version": self.graph_version,
             "engine": "langgraph.StateGraph",
@@ -407,7 +478,10 @@ class ReasoningWorkflowRunner:
             "real_local_inference": real_local_inference,
             "fallback_used": fallback_used,
             "fallback_reason": fallback_reason,
+            "failure_classification": failure_classification,
+            "partial_ollama_provenance": partial_ollama_provenance,
             "node_provenance": node_provenance,
+            "context_budget_summary": context_budget_summary,
             "evidence_validation_outcome": validation_outcome,
             "execution_time_ms": total_ms,
             "node_timings_ms": out_state.get("node_timings_ms") or {},
@@ -428,6 +502,111 @@ class ReasoningWorkflowRunner:
             final_analysis.model_provenance = (
                 f"{self.graph_version}|{active_provider_type}/{active_model}|real_inference=false"
             )
+
+        # Incomplete verification coverage guard for containment recommendations:
+        # Global synthesis omission of already-summarized raw events does not invalidate
+        # verified claims, but containment must never depend on claims whose own
+        # verification coverage was incomplete or where contradictory evidence was omitted.
+        ver_node_prov = node_provenance.get("verification_node") or {}
+        incomplete_verification_claims: set[str] = set()
+        claim_calls_list = ver_node_prov.get("claim_calls")
+        if isinstance(claim_calls_list, list) and claim_calls_list:
+            for cc in claim_calls_list:
+                cc_cov = cc.get("context_coverage") or {}
+                if (
+                    cc_cov.get("context_coverage_complete") is False
+                    or cc_cov.get("supporting_evidence_omitted") is True
+                    or cc_cov.get("contradictory_evidence_omitted") is True
+                ):
+                    cid = str(cc.get("claim_id") or "")
+                    if cid:
+                        incomplete_verification_claims.add(cid)
+        else:
+            vn_cov = ver_node_prov.get("context_coverage") or {}
+            if (
+                vn_cov.get("context_coverage_complete") is False
+                or vn_cov.get("supporting_evidence_omitted") is True
+                or vn_cov.get("contradictory_evidence_omitted") is True
+            ):
+                incomplete_verification_claims.update(
+                    str(vr.claim_id) for vr in final_analysis.verification_results
+                )
+
+        if incomplete_verification_claims or any_contra_omitted:
+            kept_recs: List[Recommendation] = []
+            suppressed_recs: List[Dict[str, Any]] = []
+            for rec in final_analysis.recommendations:
+                if rec.type in CONTAINMENT_RECOMMENDATION_TYPES and (
+                    any_contra_omitted or set(rec.supporting_claims) & incomplete_verification_claims
+                ):
+                    suppressed_recs.append(
+                        {
+                            "type": rec.type,
+                            "reason": "INCOMPLETE_VERIFICATION_COVERAGE_OR_CONTRADICTORY_OMITTED",
+                            "supporting_claims": list(rec.supporting_claims),
+                        }
+                    )
+                    continue
+                kept_recs.append(rec)
+            if suppressed_recs:
+                final_analysis.recommendations = kept_recs
+                provenance_meta["ineligible_containment_suppressed"] = suppressed_recs
+
+        # Automatic fallback safety:
+        # Never present simulated fallback claims as genuinely VERIFIED findings,
+        # and never emit fallback-generated containment recommendations.
+        if fallback_used or active_provider_type in ("mock_fallback", "mixed_fallback"):
+            downgraded_vrs: List[VerificationResult] = []
+            for vr in final_analysis.verification_results:
+                if vr.verification_status in ("VERIFIED", "PARTIALLY_VERIFIED"):
+                    reason_text = vr.verification_reason
+                    if not reason_text.startswith("FALLBACK_SIMULATED_UNVERIFIED:"):
+                        reason_text = f"FALLBACK_SIMULATED_UNVERIFIED: {reason_text}"
+                    downgraded_vrs.append(
+                        vr.model_copy(
+                            update={
+                                "verification_status": "UNVERIFIED",
+                                "verification_reason": reason_text,
+                            }
+                        )
+                    )
+                else:
+                    downgraded_vrs.append(vr)
+            final_analysis.verification_results = downgraded_vrs
+
+            existing_unsup_ids = {c.claim_id for c in final_analysis.unsupported_claims}
+            for vc in final_analysis.verified_claims:
+                if vc.claim_id not in existing_unsup_ids:
+                    final_analysis.unsupported_claims.append(vc.model_copy(update={"status": "UNVERIFIED"}))
+                    existing_unsup_ids.add(vc.claim_id)
+            final_analysis.verified_claims = []
+
+            validation_outcome["verified_claims"] = 0
+            validation_outcome["partially_verified_claims"] = 0
+            validation_outcome["unverified_or_contradicted_claims"] = len(final_analysis.verification_results)
+
+            safe_recs = [
+                r for r in final_analysis.recommendations
+                if r.type not in CONTAINMENT_RECOMMENDATION_TYPES
+            ]
+            containment_stripped = len(safe_recs) < len(final_analysis.recommendations)
+            if containment_stripped and not safe_recs:
+                fallback_support_ids = [
+                    str(c.get("claim_id")) for c in accepted_claims[:1] if isinstance(c, dict) and c.get("claim_id")
+                ]
+                safe_recs.append(
+                    Recommendation(
+                        type="COLLECT_MORE_EVIDENCE",
+                        status="RECOMMENDED",
+                        reason=(
+                            "Automatic fallback occurred after real inference failure; "
+                            "simulated claims are unverified and manual evidence collection is required."
+                        ),
+                        supporting_claims=fallback_support_ids,
+                    )
+                )
+            final_analysis.recommendations = safe_recs
+            provenance_meta["fallback_containment_suppressed"] = containment_stripped
 
         final_analysis.prompt_versions = out_state.get("prompt_versions") or final_analysis.prompt_versions
         final_analysis.reasoning_provenance = provenance_meta
