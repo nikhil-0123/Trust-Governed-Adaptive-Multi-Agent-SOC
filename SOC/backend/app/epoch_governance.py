@@ -32,6 +32,181 @@ from app.models import DetectionEvent
 
 logger = logging.getLogger(__name__)
 
+MAX_INGEST_PAYLOAD_BYTES = 262144
+VALID_CORRELATION_COVERAGE_STATUSES = frozenset(
+    {
+        "COMPLETE_WINDOW",
+        "PARTIAL_EVICTION_OCCURRED",
+        "PARTIAL_COLD_START",
+        "PARTIAL_GAP_OCCURRED",
+    }
+)
+W5_CORRELATION_DETECTION_TYPES = frozenset(
+    {
+        "windows_password_spray",
+        "windows_auth_failure_success",
+        "windows_process_network_correlation",
+        "windows_discovery_burst",
+        "windows_dns_failure_burst",
+    }
+)
+
+
+def _parse_iso_utc(val: Any) -> Optional[datetime]:
+    if not isinstance(val, str) or not val.strip():
+        return None
+    s = val.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return None
+    return dt.astimezone(timezone.utc)
+
+
+def validate_correlation_evidence_contract(
+    parsed_dict: Dict[str, Any],
+    *,
+    resolved_channel: Optional[str] = None,
+    resolved_epoch: Optional[int] = None,
+) -> Optional[str]:
+    """
+    Validate `w5_correlation_v1` payloads at central ingestion.
+    Returns an error detail string when invalid, or None when valid / not applicable.
+    """
+    det_type = str(parsed_dict.get("detection_type") or "").strip()
+    evidence = parsed_dict.get("evidence")
+    if not isinstance(evidence, dict):
+        if det_type in W5_CORRELATION_DETECTION_TYPES:
+            return "Correlation detection missing object 'evidence'"
+        return None
+
+    has_corr_marker = (
+        "correlation_schema_version" in evidence
+        or "correlation_id" in evidence
+        or det_type in W5_CORRELATION_DETECTION_TYPES
+    )
+    if not has_corr_marker:
+        return None
+
+    if evidence.get("correlation_schema_version") != "w5_correlation_v1":
+        return f"Unsupported or missing correlation_schema_version: {evidence.get('correlation_schema_version')!r}"
+
+    corr_id = evidence.get("correlation_id")
+    if not isinstance(corr_id, str) or not corr_id.strip() or len(corr_id.strip()) > 128:
+        return "Missing or invalid correlation_id"
+
+    det_rev = evidence.get("detector_revision") or parsed_dict.get("detector_revision")
+    if not isinstance(det_rev, str) or not det_rev.strip():
+        return "Missing or invalid detector_revision in correlation evidence"
+
+    source_event_id = str(parsed_dict.get("source_event_id") or "").strip()
+    anchor_event_id = evidence.get("anchor_event_id")
+    if not isinstance(anchor_event_id, str) or not anchor_event_id.strip():
+        return "Missing or invalid anchor_event_id"
+    if source_event_id and anchor_event_id.strip() != source_event_id:
+        return f"anchor_event_id '{anchor_event_id}' does not match source_event_id '{source_event_id}'"
+
+    related = evidence.get("related_source_event_ids")
+    if not isinstance(related, list) or len(related) == 0 or len(related) > 64:
+        return "related_source_event_ids must be a non-empty list of at most 64 IDs"
+    cleaned_related: List[str] = []
+    for item in related:
+        if not isinstance(item, str) or not item.strip():
+            return "related_source_event_ids contains empty or non-string ID"
+        cleaned_related.append(item.strip())
+    if len(set(cleaned_related)) != len(cleaned_related):
+        return "related_source_event_ids must contain unique source event IDs"
+    if anchor_event_id.strip() not in cleaned_related:
+        return "anchor_event_id must be present in related_source_event_ids"
+
+    sup_count = evidence.get("supporting_observation_count")
+    if isinstance(sup_count, bool) or not isinstance(sup_count, int) or sup_count < 1:
+        return "supporting_observation_count must be a positive integer"
+    if sup_count < len(cleaned_related) or (sup_count <= 64 and sup_count != len(cleaned_related)):
+        return (
+            f"supporting_observation_count ({sup_count}) is inconsistent with "
+            f"related_source_event_ids length ({len(cleaned_related)})"
+        )
+
+    dist_count = evidence.get("distinct_entity_count")
+    if isinstance(dist_count, bool) or not isinstance(dist_count, int) or dist_count < 1:
+        return "distinct_entity_count must be a positive integer"
+    if dist_count > sup_count:
+        return f"distinct_entity_count ({dist_count}) cannot exceed supporting_observation_count ({sup_count})"
+
+    min_requirements = {
+        "windows_password_spray": (3, 3),
+        "windows_auth_failure_success": (1, 4),
+        "windows_process_network_correlation": (1, 2),
+        "windows_discovery_burst": (3, 3),
+        "windows_dns_failure_burst": (1, 5),
+    }
+    if det_type in min_requirements:
+        min_dist, min_sup = min_requirements[det_type]
+        if dist_count < min_dist or sup_count < min_sup:
+            return (
+                f"Detector '{det_type}' requires distinct_entity_count>={min_dist} and "
+                f"supporting_observation_count>={min_sup} (got {dist_count}, {sup_count})"
+            )
+    if det_type == "windows_discovery_burst":
+        cats = evidence.get("distinct_discovery_categories") or evidence.get("distinct_categories")
+        if cats is not None and (not isinstance(cats, list) or len(cats) < 3):
+            return "Detector 'windows_discovery_burst' requires at least 3 distinct discovery categories"
+
+    corr_entity = evidence.get("correlation_entity")
+    if not isinstance(corr_entity, str) or not corr_entity.strip() or len(corr_entity.strip()) > 512:
+        return "Missing or invalid correlation_entity"
+
+    w_start = _parse_iso_utc(evidence.get("window_start_utc"))
+    w_end = _parse_iso_utc(evidence.get("window_end_utc"))
+    if w_start is None or w_end is None:
+        return "window_start_utc and window_end_utc must be valid timezone-aware ISO-8601 timestamps"
+    if w_start > w_end:
+        return "window_start_utc must not be after window_end_utc"
+
+    ch_epochs = evidence.get("channel_epochs")
+    if not isinstance(ch_epochs, dict) or not ch_epochs:
+        return "channel_epochs must be a non-empty dictionary"
+    for ch_name, ch_ep in ch_epochs.items():
+        if not isinstance(ch_name, str) or not ch_name.strip():
+            return "channel_epochs contains invalid channel key"
+        if isinstance(ch_ep, bool) or not isinstance(ch_ep, int) or ch_ep < 1:
+            return f"channel_epochs['{ch_name}'] must be a positive integer"
+    if resolved_channel and resolved_epoch is not None and resolved_channel in ch_epochs:
+        if ch_epochs[resolved_channel] != resolved_epoch:
+            return (
+                f"channel_epochs['{resolved_channel}']={ch_epochs[resolved_channel]} "
+                f"conflicts with event epoch {resolved_epoch}"
+            )
+
+    cov_status = evidence.get("coverage_status")
+    if not isinstance(cov_status, str) or cov_status not in VALID_CORRELATION_COVERAGE_STATUSES:
+        return f"Invalid coverage_status: {cov_status!r}"
+    if sup_count > len(cleaned_related) and cov_status == "COMPLETE_WINDOW":
+        return "Truncated related_source_event_ids cannot be marked COMPLETE_WINDOW"
+
+    det_name = str(parsed_dict.get("detector_name") or "").strip()
+    if sup_count == len(cleaned_related) and det_name:
+        expected_corr_id = compute_payload_hash(
+            {
+                "anchor_event_id": anchor_event_id.strip(),
+                "correlation_schema_version": "w5_correlation_v1",
+                "detector_name": det_name,
+                "entity_key": corr_entity.strip(),
+                "related_source_event_ids": sorted(cleaned_related),
+                "window_end_utc": str(evidence.get("window_end_utc")),
+                "window_start_utc": str(evidence.get("window_start_utc")),
+            }
+        )
+        if corr_id.strip() != expected_corr_id:
+            return f"correlation_id mismatch: expected canonical {expected_corr_id}"
+
+    return None
+
 
 def ingest_event_transactional(
     conn: sqlite3.Connection,
@@ -43,6 +218,9 @@ def ingest_event_transactional(
     Returns (status_code, response_data).
     """
     # Step 1: Parse raw bytes with duplicate key detection
+    if len(raw_bytes) > MAX_INGEST_PAYLOAD_BYTES:
+        return 422, {"detail": f"Event payload exceeds maximum allowed size ({MAX_INGEST_PAYLOAD_BYTES} bytes)"}
+
     try:
         parsed_dict = parse_raw_json(raw_bytes)
     except DuplicateKeyError as e:
@@ -155,6 +333,15 @@ def ingest_event_transactional(
                 is_channel_ambiguous = True
             elif not is_channel_ambiguous:
                 channel = validated_channels[0][1]
+
+    # 4C. Validate w5_correlation_v1 contract when present
+    corr_err = validate_correlation_evidence_contract(
+        parsed_dict,
+        resolved_channel=channel,
+        resolved_epoch=event_epoch,
+    )
+    if corr_err is not None:
+        return 422, {"detail": f"Invalid w5_correlation_v1 contract: {corr_err}"}
 
     # Step 5: Begin atomic transaction
     try:

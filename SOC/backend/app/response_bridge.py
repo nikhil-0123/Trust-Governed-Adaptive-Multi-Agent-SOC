@@ -601,6 +601,41 @@ def check_incident_evidence_eligibility(conn, incident_id: str) -> Tuple[bool, O
                 else:
                     return False, f"evidence {event_id} has retired epoch {epoch} (active: {ch_epoch})"
 
+        # W5 correlation evidence eligibility: validate all supporting channel_epochs and require COMPLETE_WINDOW
+        if ev_evidence.get("correlation_schema_version") == "w5_correlation_v1" or "correlation_id" in ev_evidence:
+            cov_status = ev_evidence.get("coverage_status")
+            if cov_status != "COMPLETE_WINDOW":
+                return False, f"correlation evidence {event_id} has incomplete coverage_status '{cov_status}'"
+            corr_epochs = ev_evidence.get("channel_epochs")
+            if not isinstance(corr_epochs, dict) or not corr_epochs:
+                return False, f"correlation evidence {event_id} missing valid channel_epochs"
+            for supp_ch_raw, supp_ep in corr_epochs.items():
+                if not isinstance(supp_ch_raw, str) or not supp_ch_raw.strip():
+                    return False, f"correlation evidence {event_id} has invalid supporting channel key"
+                supp_ch = supp_ch_raw.strip()
+                if isinstance(supp_ep, bool) or not isinstance(supp_ep, int) or supp_ep < 1:
+                    return False, f"correlation evidence {event_id} has invalid epoch '{supp_ep}' for channel '{supp_ch}'"
+                supp_key = (clean_agent_id, supp_ch)
+                if supp_key not in channel_cache:
+                    channel_cache[supp_key] = conn.execute(
+                        "SELECT current_epoch, status FROM agent_channel_epochs WHERE agent_id = ? AND channel = ?",
+                        (clean_agent_id, supp_ch),
+                    ).fetchone()
+                supp_row = channel_cache[supp_key]
+                if not supp_row:
+                    return False, f"correlation evidence {event_id} has no authoritative channel epoch record for {clean_agent_id}/{supp_ch}"
+                supp_cur = supp_row["current_epoch"]
+                supp_status = supp_row["status"]
+                if supp_cur is None or isinstance(supp_cur, bool) or not isinstance(supp_cur, int) or supp_cur < 1:
+                    return False, f"correlation evidence {event_id} supporting channel '{supp_ch}' has invalid current_epoch '{supp_cur}'"
+                if supp_status not in ACCEPTED_CHANNEL_STATES:
+                    return False, f"correlation evidence {event_id} supporting channel '{supp_ch}' has unaccepted status '{supp_status}'"
+                if q_status == "ACTIVE_VERIFIED":
+                    if supp_ep != supp_cur:
+                        return False, f"correlation evidence {event_id} supporting channel '{supp_ch}' epoch {supp_ep} != active {supp_cur}"
+                elif supp_ep > supp_cur:
+                    return False, f"correlation evidence {event_id} supporting channel '{supp_ch}' has future epoch {supp_ep} > active {supp_cur}"
+
         # RELEASED check:
         # Both active-epoch (epoch == ch_epoch) and retired-epoch (epoch < ch_epoch) evidence
         # MUST pass through the common strict provenance validation path:

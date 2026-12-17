@@ -11,6 +11,36 @@ ALLOWED_TECHNIQUES_BY_DETECTION_TYPE: Dict[str, Set[str]] = {
     "windows_reconnaissance": {"T1082", "T1033", "T1087", "T1018"},
     "windows_user_discovery": {"T1033", "T1082"},
     "windows_defense_evasion": {"T1562.001", "T1070.001", "T1490"},
+    "windows_log_cleared": {"T1070.001"},
+    "windows_account_privilege_change": {"T1098", "T1136.001"},
+    "windows_persistence_execution": {"T1053.005", "T1543.003", "T1547.001"},
+    "windows_password_spray": {"T1110.003"},
+    "windows_discovery_burst": {"T1082", "T1033", "T1087", "T1018", "T1016", "T1049", "T1057"},
+}
+
+INTENTIONALLY_UNMAPPED_DETECTION_TYPES: Set[str] = {
+    "windows_dns_anomaly",
+    "windows_auth_failure_success",
+    "windows_process_network_correlation",
+    "windows_dns_failure_burst",
+    "windows_suspicious_process_relationship",
+}
+
+DISCOVERY_CATEGORY_TO_TECHNIQUE: Dict[str, str] = {
+    "system_info": "T1082",
+    "system_info_discovery": "T1082",
+    "user_discovery": "T1033",
+    "user_priv_discovery": "T1033",
+    "account_discovery": "T1087",
+    "local_admin_discovery": "T1087",
+    "domain_user_discovery": "T1087",
+    "remote_system_discovery": "T1018",
+    "domain_trust_discovery": "T1018",
+    "network_config": "T1016",
+    "network_config_discovery": "T1016",
+    "network_connections": "T1049",
+    "process_discovery": "T1057",
+    "process_service_discovery": "T1057",
 }
 
 # Narrowly scoped exception: DefenseEvasionRule emits detection_type 'windows_defense_evasion'
@@ -67,6 +97,129 @@ def _has_recovery_inhibition_evidence(evidence: Any) -> bool:
     if "delete shadow copies" in tamper or "inhibit system recovery" in tamper:
         return True
     return False
+
+
+def _non_empty_evidence_str(evidence: dict, *keys: str) -> str:
+    for k in keys:
+        val = evidence.get(k)
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s.lower() not in {"unknown", "missing", "unavailable", "none", "null"}:
+                return s
+    return ""
+
+
+def _resolve_w5_evidence_rules(det_type: str, evidence: Any, rules_by_tech: Dict[str, Dict[str, Any]]) -> Tuple[bool, list]:
+    """
+    Deterministic evidence-predicate gate for W5 detection types.
+    Returns (handled_by_w5_gate, list_of_matching_catalog_rules).
+    An empty list means explicitly UNMAPPED.
+    """
+    if det_type in INTENTIONALLY_UNMAPPED_DETECTION_TYPES:
+        return True, []
+
+    if not isinstance(evidence, dict):
+        if det_type in {
+            "windows_log_cleared",
+            "windows_account_privilege_change",
+            "windows_persistence_execution",
+            "windows_password_spray",
+            "windows_discovery_burst",
+        }:
+            return True, []
+        return False, []
+
+    if det_type == "windows_log_cleared":
+        affected = _non_empty_evidence_str(evidence, "affected_channel", "target_log")
+        if not affected:
+            return True, []
+        rule = rules_by_tech.get("T1070.001")
+        return True, ([rule] if rule else [])
+
+    if det_type == "windows_account_privilege_change":
+        win_id = evidence.get("windows_event_id")
+        cat = str(evidence.get("change_category") or "").strip().lower()
+        if win_id == 4672 or cat == "privileged_logon_context":
+            return True, []
+        if win_id == 4720 or cat == "account_creation":
+            dom_status = str(evidence.get("domain_status") or "").strip().upper()
+            acct_scope = str(evidence.get("account_scope") or "").strip().lower()
+            if dom_status == "UNVERIFIED" or acct_scope == "ambiguous":
+                return True, []
+            if _non_empty_evidence_str(evidence, "target_sid", "target_user", "target_account_id"):
+                rule = rules_by_tech.get("T1136.001")
+                return True, ([rule] if rule else [])
+            return True, []
+        if win_id in (4728, 4732) or cat in ("privileged_group_membership_change", "group_membership_change"):
+            has_member = bool(_non_empty_evidence_str(evidence, "member_sid", "member_name"))
+            has_group = bool(_non_empty_evidence_str(evidence, "target_sid", "target_group", "target_user", "target_account_id"))
+            if has_member and has_group:
+                rule = rules_by_tech.get("T1098")
+                return True, ([rule] if rule else [])
+            return True, []
+        return True, []
+
+    if det_type == "windows_persistence_execution":
+        mech = str(evidence.get("persistence_mechanism") or "").strip().lower()
+        proc = _non_empty_evidence_str(evidence, "process_name")
+        cmd = _non_empty_evidence_str(evidence, "command_line")
+        if not (proc and cmd):
+            return True, []
+        cmd_lower = cmd.lower()
+        if mech == "registry_run_key":
+            if "winlogon" in cmd_lower or ("\\run" not in cmd_lower and "\\runonce" not in cmd_lower):
+                return True, []
+        mech_map = {
+            "scheduled_task": "T1053.005",
+            "windows_service": "T1543.003",
+            "registry_run_key": "T1547.001",
+        }
+        tid = mech_map.get(mech)
+        if not tid:
+            return True, []
+        rule = rules_by_tech.get(tid)
+        return True, ([rule] if rule else [])
+
+    if det_type == "windows_password_spray":
+        src_ip = _non_empty_evidence_str(evidence, "source_ip")
+        try:
+            distinct_cnt = int(evidence.get("distinct_entity_count") or len(evidence.get("distinct_target_accounts") or []))
+            obs_cnt = int(evidence.get("supporting_observation_count") or evidence.get("failure_count") or 0)
+        except (TypeError, ValueError):
+            return True, []
+        if src_ip and distinct_cnt >= 3 and obs_cnt >= 3:
+            rule = rules_by_tech.get("T1110.003")
+            return True, ([rule] if rule else [])
+        return True, []
+
+    if det_type == "windows_discovery_burst":
+        raw_cats = evidence.get("distinct_categories") or evidence.get("distinct_discovery_categories")
+        if not isinstance(raw_cats, list) or len(raw_cats) < 2:
+            return True, []
+        if "distinct_entity_count" in evidence:
+            try:
+                if int(evidence["distinct_entity_count"]) < 2:
+                    return True, []
+            except (TypeError, ValueError):
+                return True, []
+        if "supporting_observation_count" in evidence:
+            try:
+                if int(evidence["supporting_observation_count"]) < 2:
+                    return True, []
+            except (TypeError, ValueError):
+                return True, []
+        matched_rules = []
+        seen_tids = set()
+        for cat in sorted({str(c).strip().lower() for c in raw_cats if isinstance(c, str)}):
+            tid = DISCOVERY_CATEGORY_TO_TECHNIQUE.get(cat)
+            if tid and tid not in seen_tids:
+                r = rules_by_tech.get(tid)
+                if r:
+                    seen_tids.add(tid)
+                    matched_rules.append(r)
+        return True, matched_rules
+
+    return False, []
 
 
 class MitreCatalogError(Exception):
@@ -180,6 +333,43 @@ class MitreEngine:
         # explicit Unix shell execution indicators exist.
         if det_type == "suspicious_process_execution" and not _has_ubuntu_unix_shell_evidence(evidence):
             return "UNMAPPED"
+
+        # Evidence-predicate gate for W5 detection types (never relies on detector name/severity/confidence alone,
+        # and rejects endpoint overrides for intentionally unmapped or unsupported types).
+        w5_handled, w5_rules = _resolve_w5_evidence_rules(det_type or "", evidence, self.rules_by_tech)
+        if w5_handled:
+            if not w5_rules:
+                return "UNMAPPED"
+            cursor = conn.execute("SELECT incident_id FROM incident_evidence WHERE detection_event_id = ?", (detection_event_id,))
+            inc_row = cursor.fetchone()
+            if not inc_row:
+                raise ValueError(f"Event {detection_event_id} is not attached to any incident. Run Evidence Fusion first.")
+            incident_id = inc_row["incident_id"]
+            for w5_rule in w5_rules:
+                technique_id = w5_rule["technique_id"]
+                c_row = conn.execute(
+                    "SELECT context_id FROM threat_context WHERE incident_id = ? AND technique_id = ?",
+                    (incident_id, technique_id),
+                ).fetchone()
+                if c_row:
+                    context_id = c_row["context_id"]
+                else:
+                    context_id = str(uuid.uuid4())
+                    conn.execute(
+                        """
+                        INSERT INTO threat_context (context_id, incident_id, technique_id, technique_name, tactic, mitre_version, mapping_method)
+                        VALUES (?, ?, ?, ?, ?, ?, 'deterministic_rule')
+                        """,
+                        (context_id, incident_id, technique_id, w5_rule["technique_name"], w5_rule["tactic"], self.mitre_version),
+                    )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO threat_context_evidence (context_id, detection_event_id, mapping_rule_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (context_id, detection_event_id, w5_rule["mapping_rule_id"]),
+                )
+            return "MAPPED"
 
         # 2. Check catalog: validate explicit mitre_technique_id override against base detection_type
         default_rule = self.rules_by_type.get(det_type) if det_type else None

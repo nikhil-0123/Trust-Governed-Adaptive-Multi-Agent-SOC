@@ -25,7 +25,7 @@ from typing import Any, Deque, Dict, FrozenSet, Iterable, List, Mapping, Optiona
 
 WINDOWS_NATIVE_SCHEMA_VERSION = "windows_native_features_v1"
 WINDOWS_NATIVE_EXTRACTOR_VERSION = "1.1.0"
-WINDOWS_NATIVE_SEMANTICS_TAG = "strict_causal_t_minus_W_before_t_utc_scoped_gap_aware"
+WINDOWS_NATIVE_SEMANTICS_TAG = "strict_causal_t_minus_W_before_t_utc_scoped_gap_aware_w5_channel_aware_v2"
 
 PRIVILEGE_ACCOUNT_EVENT_IDS = frozenset({4672, 4673, 4720, 4722, 4724, 4728, 4732})
 AUTH_EVENT_IDS = frozenset({4624, 4625})
@@ -579,6 +579,14 @@ class WindowsNativeFeatureExtractor:
         event_type = str(event.get("event_type") or "")
         is_detection = event.get("detection_type") is not None
 
+        channel_lower = channel.strip().lower()
+        provider_lower = str(evidence.get("provider") or "").strip().lower()
+        has_non_sysmon_ctx = (
+            (bool(channel_lower) and "sysmon" not in channel_lower and channel_lower in ("system", "security", "application"))
+            or (bool(provider_lower) and "sysmon" not in provider_lower)
+        )
+        is_sysmon_ctx = ("sysmon" in channel_lower or "sysmon" in provider_lower or evidence.get("sysmon_event_id") in (1, 3, 22)) and not has_non_sysmon_ctx
+
         if is_detection and win_eid is None and event_type not in (
             "windows_process_event",
             "windows_network_event",
@@ -592,13 +600,13 @@ class WindowsNativeFeatureExtractor:
         elif win_eid in PRIVILEGE_ACCOUNT_EVENT_IDS:
             family = "priv_acct"
             family_code = 2.0
-        elif event_type == "windows_process_event" or win_eid == 1:
+        elif event_type == "windows_process_event" or (win_eid == 1 and is_sysmon_ctx):
             family = "sysmon_proc"
             family_code = 3.0
-        elif event_type == "windows_network_event" or win_eid == 3:
+        elif event_type == "windows_network_event" or (win_eid == 3 and is_sysmon_ctx):
             family = "sysmon_net"
             family_code = 4.0
-        elif event_type == "windows_dns_event" or win_eid == 22:
+        elif event_type == "windows_dns_event" or (win_eid == 22 and is_sysmon_ctx):
             family = "sysmon_dns"
             family_code = 5.0
         elif is_detection:

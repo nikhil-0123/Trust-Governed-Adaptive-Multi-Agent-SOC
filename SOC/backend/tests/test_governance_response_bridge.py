@@ -9,6 +9,9 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional, Dict, Any
 
+import tempfile
+import app.database as app_db
+import app.main as app_main
 from app.database import init_db, get_db_connection
 from app.main import (
     API_TOKEN,
@@ -88,9 +91,15 @@ class DirectApiClient:
 class TestGovernanceResponseBridge(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        init_db()
+        pass
 
     def setUp(self):
+        self._orig_db_path = app_db.DB_PATH
+        self._orig_gov_worker = getattr(app_main, "governance_worker", None)
+        app_main.governance_worker = None
+        self._db_fd, self._db_path = tempfile.mkstemp(suffix=".db")
+        app_db.DB_PATH = self._db_path
+        app_db.init_db()
         self.client = DirectApiClient()
         self.headers = {"Authorization": f"Bearer {API_TOKEN}"}
         self.incident_id = str(uuid.uuid4())
@@ -147,6 +156,19 @@ class TestGovernanceResponseBridge(unittest.TestCase):
             """, (self.incident_id,))
 
             conn.commit()
+
+    def tearDown(self):
+        app_main.governance_worker = self._orig_gov_worker
+        app_db.DB_PATH = self._orig_db_path
+        try:
+            os.close(self._db_fd)
+        except OSError:
+            pass
+        if os.path.exists(self._db_path):
+            try:
+                os.unlink(self._db_path)
+            except OSError:
+                pass
 
     def test_get_incident_endpoint_targets(self):
         with get_db_connection() as conn:

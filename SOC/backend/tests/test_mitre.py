@@ -510,7 +510,7 @@ class TestMitreWP00Synchronization(unittest.TestCase):
         conn.commit()
 
     def test_17_evidence_supported_windows_and_ubuntu_mappings(self):
-        self.assertEqual(self.engine.catalog_version, "1.1")
+        self.assertEqual(self.engine.catalog_version, "1.2")
         self.assertEqual(self.engine.mitre_version, "v15.0")
 
         with get_db_connection() as conn:

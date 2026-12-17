@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timezone
 import uuid
 import os
-from typing import Optional, List, Tuple
+from typing import Any, Optional, List, Tuple
 from app.models import DetectionEvent
 
 logger = logging.getLogger(__name__)
@@ -80,6 +80,10 @@ class EvidenceFusionEngine:
             endpoint_account = f"{event.agent_id}|{raw_username}"
             entities.append(("endpoint_account", endpoint_account))
 
+        pguid = evidence.get("process_guid")
+        if isinstance(pguid, str) and pguid.strip():
+            entities.append(("process_guid", pguid.strip()))
+
         # WP-1E Phase 5: Check incident_anchors for historical anchor or re-evaluation
         if event.agent_id and event.source_event_id:
             try:
@@ -95,13 +99,21 @@ class EvidenceFusionEngine:
             except sqlite3.OperationalError:
                 pass
 
-        candidate_incident_id = self._find_candidate_incident(
-            hostname=hostname,
-            source_ip=source_ip,
-            event_time=event_time,
+        candidate_incident_id = self._find_lineage_candidate_incident(
             agent_id=event.agent_id,
-            domain_account=domain_account
+            hostname=hostname,
+            source_event_id=event.source_event_id,
+            related_source_event_ids=evidence.get("related_source_event_ids"),
+            event_time=event_time,
         )
+        if not candidate_incident_id:
+            candidate_incident_id = self._find_candidate_incident(
+                hostname=hostname,
+                source_ip=source_ip,
+                event_time=event_time,
+                agent_id=event.agent_id,
+                domain_account=domain_account
+            )
 
         if candidate_incident_id:
             incident_id = candidate_incident_id
@@ -173,6 +185,84 @@ class EvidenceFusionEngine:
             
         valid_candidates.sort(key=lambda x: (x["diff"], -x["last_seen"].timestamp(), x["incident_id"]))
         return valid_candidates[0]["incident_id"]
+
+    def _find_lineage_candidate_incident(
+        self,
+        *,
+        agent_id: Optional[str],
+        hostname: str,
+        source_event_id: Optional[str],
+        related_source_event_ids: Any,
+        event_time: datetime,
+    ) -> Optional[str]:
+        """
+        Deterministically associate overlapping single-event and correlation detections
+        via validated source-event lineage, scoped strictly to the same agent_id, hostname,
+        OPEN incident, and fusion time window.
+        """
+        if not agent_id:
+            return None
+
+        candidate_rows = []
+        rel_ids = [
+            str(x).strip()
+            for x in (related_source_event_ids if isinstance(related_source_event_ids, list) else [])
+            if isinstance(x, str) and x.strip()
+        ]
+
+        # 1. Correlation event referencing a source_event_id already anchored on an OPEN same-host incident
+        if rel_ids:
+            placeholders = ",".join("?" for _ in rel_ids)
+            try:
+                rows = self.conn.execute(
+                    f"""
+                    SELECT DISTINCT i.incident_id, i.first_seen, i.last_seen
+                    FROM incident_anchors ia
+                    JOIN incidents i ON ia.incident_id = i.incident_id
+                    JOIN incident_entities ie ON i.incident_id = ie.incident_id
+                    WHERE ia.agent_id = ?
+                      AND ia.source_event_id IN ({placeholders})
+                      AND i.status = 'OPEN'
+                      AND ie.entity_type = 'hostname' AND ie.entity_value = ?
+                    """,
+                    [agent_id, *rel_ids, hostname],
+                ).fetchall()
+                candidate_rows.extend(rows)
+            except sqlite3.OperationalError:
+                pass
+
+        # 2. Single-event detection whose source_event_id is in related_source_event_ids of an attached correlation event
+        if source_event_id:
+            try:
+                rows = self.conn.execute(
+                    """
+                    SELECT DISTINCT i.incident_id, i.first_seen, i.last_seen, e.data
+                    FROM incidents i
+                    JOIN incident_entities ie ON i.incident_id = ie.incident_id
+                    JOIN incident_evidence iev ON i.incident_id = iev.incident_id
+                    JOIN events e ON iev.detection_event_id = e.detection_event_id
+                    WHERE i.status = 'OPEN'
+                      AND ie.entity_type = 'hostname' AND ie.entity_value = ?
+                      AND e.agent_id = ?
+                      AND COALESCE(iev.classification, 'PRIMARY_DETECTION') = 'PRIMARY_DETECTION'
+                    """,
+                    (hostname, agent_id),
+                ).fetchall()
+                for r in rows:
+                    try:
+                        edata = json.loads(r["data"]) if r["data"] else {}
+                        ev = edata.get("evidence") if isinstance(edata, dict) else {}
+                        ev_rel = ev.get("related_source_event_ids") if isinstance(ev, dict) else None
+                        if isinstance(ev_rel, list) and source_event_id in ev_rel:
+                            candidate_rows.append(r)
+                    except Exception:
+                        continue
+            except sqlite3.OperationalError:
+                pass
+
+        if not candidate_rows:
+            return None
+        return self._filter_and_rank_candidates(candidate_rows, event_time)
 
     def _find_candidate_incident(
         self,

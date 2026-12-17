@@ -1,4 +1,5 @@
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
+from collections import OrderedDict
 from datetime import datetime, timedelta
 import re
 import time
@@ -441,12 +442,12 @@ class SuspiciousPowerShellRule:
         self.detector_name = "windows_powershell_rule"
         self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
         self.patterns = [
-            (r'(?i)-(?:e|enc|encodedcommand)\s+[a-zA-Z0-9+/=]{6,}', "Base64 EncodedCommand"),
-            (r'(?i)downloadstring|downloadfile|net\.webclient', "WebClient Download Cradle"),
-            (r'(?i)\b(?:iwr|invoke-webrequest|invoke-restmethod)\b.*https?://', "PowerShell Web Download"),
-            (r'(?i)\b(?:iex|invoke-expression)\b', "Invoke-Expression (IEX) Dynamic Execution"),
-            (r'(?i)-(?:w|windowstyle)\s+hidden', "Hidden WindowStyle"),
-            (r'(?i)-(?:executionpolicy|ep)\s+bypass', "ExecutionPolicy Bypass")
+            (re.compile(r'(?i)-(?:e|enc|encodedcommand)\s+[a-zA-Z0-9+/=]{6,}'), "Base64 EncodedCommand"),
+            (re.compile(r'(?i)downloadstring|downloadfile|net\.webclient'), "WebClient Download Cradle"),
+            (re.compile(r'(?i)\b(?:iwr|invoke-webrequest|invoke-restmethod)\b.*https?://'), "PowerShell Web Download"),
+            (re.compile(r'(?i)\b(?:iex|invoke-expression)\b'), "Invoke-Expression (IEX) Dynamic Execution"),
+            (re.compile(r'(?i)-(?:w|windowstyle)\s+hidden'), "Hidden WindowStyle"),
+            (re.compile(r'(?i)-(?:executionpolicy|ep)\s+bypass'), "ExecutionPolicy Bypass")
         ]
 
     def get_thresholds(self) -> Dict[str, Any]:
@@ -461,8 +462,8 @@ class SuspiciousPowerShellRule:
 
     def get_rules_digest(self) -> str:
         pattern_specs = [
-            {"description": desc, "pattern": pat}
-            for pat, desc in sorted(self.patterns, key=lambda x: str(x[0]))
+            {"description": desc, "pattern": pat.pattern if hasattr(pat, "pattern") else str(pat)}
+            for pat, desc in sorted(self.patterns, key=lambda x: x[0].pattern if hasattr(x[0], "pattern") else str(x[0]))
         ]
         sig = {
             "detector_name": self.detector_name,
@@ -513,14 +514,18 @@ class SuspiciousPowerShellRule:
             ):
                 continue
 
-            if re.search(pat, cmd):
+            if pat.search(cmd) if hasattr(pat, "search") else re.search(pat, cmd):
                 matched_patterns.append(desc)
 
         if matched_patterns:
             event_id = normalized_event.get("event_id")
+            context_tier = "corroborated_multi_indicator" if len(matched_patterns) >= 2 else "single_indicator"
+            conf = 0.95 if (len(matched_patterns) >= 2 or matched_patterns != ["PowerShell Web Download"]) else 0.85
             evidence = {
                 "command_line": cmd,
                 "matched_patterns": matched_patterns,
+                "indicator_count": len(matched_patterns),
+                "context_tier": context_tier,
                 "mitre_technique_id": "T1059.001",
                 "mitre_technique_name": "Command and Scripting Interpreter: PowerShell",
                 "mitre_tactic": "Execution"
@@ -531,7 +536,7 @@ class SuspiciousPowerShellRule:
             return DetectionResult(
                 detected=True,
                 detection_type=self.name,
-                confidence=0.95,
+                confidence=conf,
                 severity="high",
                 detector_name=self.detector_name,
                 source_event_id=event_id,
@@ -573,8 +578,8 @@ class SuspiciousLolbinsDownloadRule:
 
     def get_rules_digest(self) -> str:
         pattern_specs = [
-            {"description": desc, "pattern": pat}
-            for pat, desc in sorted(self.patterns, key=lambda x: str(x[0]))
+            {"description": desc, "pattern": pat.pattern if hasattr(pat, "pattern") else str(pat)}
+            for pat, desc in sorted(self.patterns, key=lambda x: x[0].pattern if hasattr(x[0], "pattern") else str(x[0]))
         ]
         sig = {
             "detector_name": self.detector_name,
@@ -628,15 +633,15 @@ class ReconnaissanceCommandsRule:
         self.detector_name = "windows_reconnaissance_rule"
         self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
         self.patterns = [
-            (r'(?i)\bwhoami(?:\.exe)?\s+/(?:all|priv)\b', "Whoami Privilege Enumeration", "T1033"),
-            (r'(?i)\bnet(?:\.exe)?\s+localgroup\s+administrators\b', "Local Admin Discovery", "T1087"),
-            (r'(?i)\bnet(?:\.exe)?\s+user\s+[a-zA-Z0-9_\-]+\s+/domain\b', "Domain User Discovery", "T1087"),
-            (r'(?i)\bsysteminfo(?:\.exe)?\b', "Systeminfo Discovery", "T1082"),
-            (r'(?i)\bnltest(?:\.exe)?\s+/(?:dclist|domain_trusts)\b', "Domain Controller Enumeration", "T1018")
+            (re.compile(r'(?i)\bwhoami(?:\.exe)?\s+/(?:all|priv)\b'), "Whoami Privilege Enumeration", "T1033", 0.85),
+            (re.compile(r'(?i)\bnet(?:\.exe)?\s+localgroup\s+administrators\b'), "Local Admin Discovery", "T1087", 0.85),
+            (re.compile(r'(?i)\bnet(?:\.exe)?\s+user\s+[a-zA-Z0-9_\-]+\s+/domain\b'), "Domain User Discovery", "T1087", 0.85),
+            (re.compile(r'(?i)\bsysteminfo(?:\.exe)?\b'), "Systeminfo Discovery", "T1082", 0.75),
+            (re.compile(r'(?i)\bnltest(?:\.exe)?\s+/(?:dclist|domain_trusts)\b'), "Domain Controller Enumeration", "T1018", 0.85),
         ]
 
     def get_thresholds(self) -> Dict[str, Any]:
-        return {"confidence": 0.85}
+        return {"confidence": 0.85, "isolated_systeminfo_confidence": 0.75}
 
     def get_detector_config(self) -> Dict[str, Any]:
         return {
@@ -647,8 +652,8 @@ class ReconnaissanceCommandsRule:
 
     def get_rules_digest(self) -> str:
         pattern_specs = [
-            {"description": desc, "pattern": pat, "technique_id": tech_id}
-            for pat, desc, tech_id in sorted(self.patterns, key=lambda x: str(x[0]))
+            {"confidence": conf, "description": desc, "pattern": pat.pattern, "technique_id": tech_id}
+            for pat, desc, tech_id, conf in sorted(self.patterns, key=lambda x: str(x[0].pattern))
         ]
         sig = {
             "detector_name": self.detector_name,
@@ -661,12 +666,13 @@ class ReconnaissanceCommandsRule:
         if not cmd:
             return None
 
-        for pat, desc, tech_id in self.patterns:
-            if re.search(pat, cmd):
+        for pat, desc, tech_id, conf in self.patterns:
+            if pat.search(cmd) if hasattr(pat, "search") else re.search(pat, cmd):
                 event_id = normalized_event.get("event_id")
                 evidence = {
                     "command_line": cmd,
                     "recon_type": desc,
+                    "context_tier": "isolated_inventory_query" if conf < 0.80 else "privileged_or_domain_discovery",
                     "mitre_technique_id": tech_id,
                     "mitre_technique_name": "Discovery",
                     "mitre_tactic": "Discovery"
@@ -674,7 +680,7 @@ class ReconnaissanceCommandsRule:
                 return DetectionResult(
                     detected=True,
                     detection_type=self.name,
-                    confidence=0.85,
+                    confidence=conf,
                     severity="medium",
                     detector_name=self.detector_name,
                     source_event_id=event_id,
@@ -753,3 +759,694 @@ class DefenseEvasionRule:
                     detector_config=self.get_detector_config(),
                 )
         return None
+
+
+
+def _extract_image_basename(evidence: Dict[str, Any], cmd: str = "") -> str:
+    process_name = str(evidence.get("process_name") or "").strip()
+    if process_name:
+        return process_name.replace("\\", "/").rsplit("/", 1)[-1].strip().strip('"').lower()
+    if cmd:
+        token = re.match(r'^\s*(?:"([^"]+)"|([^\s]+))', cmd)
+        if token:
+            candidate = token.group(1) or token.group(2)
+            return candidate.replace("\\", "/").rsplit("/", 1)[-1].strip().strip('"').lower()
+    return ""
+
+
+class SecurityLogClearedRule:
+    """
+    Detects observed Windows event log clearing (Security Event ID 1102 and
+    System Event ID 104 from Microsoft-Windows-Eventlog).
+    """
+
+    def __init__(
+        self,
+        max_seen_witnesses: int = 2048,
+        detector_version: Optional[str] = None,
+    ):
+        self.name = "windows_log_cleared"
+        self.detector_name = "windows_log_cleared_rule"
+        self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
+        if isinstance(max_seen_witnesses, bool) or not isinstance(max_seen_witnesses, int) or max_seen_witnesses < 16:
+            raise ValueError(f"max_seen_witnesses must be an integer >= 16, got {max_seen_witnesses}")
+        self.max_seen_witnesses = max_seen_witnesses
+        self._seen_witnesses: "OrderedDict[tuple, bool]" = OrderedDict()
+
+    def get_thresholds(self) -> Dict[str, Any]:
+        return {
+            "security_log_confidence": 0.90,
+            "other_log_confidence": 0.75,
+        }
+
+    def get_detector_config(self) -> Dict[str, Any]:
+        return {
+            "max_seen_witnesses": int(self.max_seen_witnesses),
+            "supported_event_ids": [104, 1102],
+        }
+
+    def get_rules_digest(self) -> str:
+        sig = {
+            "detector_name": self.detector_name,
+            "max_seen_witnesses": int(self.max_seen_witnesses),
+            "required_system_provider": "Microsoft-Windows-Eventlog",
+            "supported_event_ids": [104, 1102],
+        }
+        return compute_rules_digest(sig)
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        evidence = normalized_event.get("evidence") or {}
+        win_eid = evidence.get("windows_event_id")
+        if win_eid not in (104, 1102):
+            return None
+
+        channel = str(evidence.get("channel") or evidence.get("log_name") or "").strip().lower()
+        provider = str(evidence.get("provider") or "").strip()
+        provider_lower = provider.lower()
+
+        if win_eid == 1102:
+            if channel and channel != "security":
+                return None
+            if provider_lower and "eventlog" not in provider_lower:
+                return None
+            affected_log = str(evidence.get("affected_channel") or "Security").strip()
+        else:
+            if channel and channel != "system":
+                return None
+            if "eventlog" not in provider_lower:
+                return None
+            affected_log = str(evidence.get("affected_channel") or "").strip()
+            if not affected_log or affected_log == "-":
+                return None
+
+        epoch = evidence.get("channel_epoch")
+        record_id = evidence.get("record_id")
+        dedup_key = (
+            channel or ("security" if win_eid == 1102 else "system"),
+            epoch,
+            record_id,
+            win_eid,
+        )
+        if record_id is not None and dedup_key in self._seen_witnesses:
+            return None
+        if record_id is not None:
+            self._seen_witnesses[dedup_key] = True
+            self._seen_witnesses.move_to_end(dedup_key)
+            while len(self._seen_witnesses) > self.max_seen_witnesses:
+                self._seen_witnesses.popitem(last=False)
+
+        is_security_clear = affected_log.lower() == "security"
+        severity = "high" if is_security_clear else "medium"
+        confidence = 0.90 if is_security_clear else 0.75
+
+        out_evidence = {
+            "windows_event_id": win_eid,
+            "affected_log": affected_log,
+            "provider": provider or "Microsoft-Windows-Eventlog",
+            "source_event_id": normalized_event.get("event_id"),
+            "channel_epoch": epoch,
+            "caller_user": evidence.get("caller_user"),
+            "caller_domain": evidence.get("caller_domain"),
+            "subject_user_sid": evidence.get("subject_user_sid"),
+            "subject_logon_id": evidence.get("subject_logon_id"),
+            "observation_note": (
+                "Observed Windows event log clearing; does not independently prove malicious defense evasion."
+            ),
+        }
+
+        return DetectionResult(
+            detected=True,
+            detection_type=self.name,
+            confidence=confidence,
+            severity=severity,
+            detector_name=self.detector_name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence=out_evidence,
+            detector_version=self.detector_version,
+            rules_digest=self.get_rules_digest(),
+            thresholds=self.get_thresholds(),
+            detector_config=self.get_detector_config(),
+        )
+
+    def reset_state(self) -> None:
+        self._seen_witnesses.clear()
+
+
+class PrivilegeAccountChangeRule:
+    """
+    Detects Windows Security account creation (4720) and group membership changes
+    (4728 global, 4732 local). Security Event 4672 alone never triggers a detection.
+    """
+
+    PRIVILEGED_GROUP_NAMES = frozenset({
+        "administrators",
+        "domain admins",
+        "enterprise admins",
+        "schema admins",
+        "account operators",
+        "backup operators",
+        "server operators",
+        "remote desktop users",
+        "hyper-v administrators",
+        "dnsadmins",
+    })
+    PRIVILEGED_GROUP_SIDS = frozenset({
+        "S-1-5-32-544",
+        "S-1-5-32-548",
+        "S-1-5-32-549",
+        "S-1-5-32-551",
+        "S-1-5-32-555",
+    })
+    PRIVILEGED_SID_RID_SUFFIXES = ("-512", "-518", "-519")
+
+    def __init__(self, detector_version: Optional[str] = None):
+        self.name = "windows_account_privilege_change"
+        self.detector_name = "windows_account_privilege_change_rule"
+        self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
+
+    def get_thresholds(self) -> Dict[str, Any]:
+        return {
+            "account_creation_confidence": 0.70,
+            "privileged_group_confidence": 0.85,
+            "ordinary_group_confidence": 0.60,
+        }
+
+    def get_detector_config(self) -> Dict[str, Any]:
+        return {
+            "privileged_group_names": sorted(self.PRIVILEGED_GROUP_NAMES),
+            "privileged_group_sids": sorted(self.PRIVILEGED_GROUP_SIDS),
+            "supported_event_ids": [4720, 4728, 4732],
+        }
+
+    def get_rules_digest(self) -> str:
+        sig = {
+            "detector_name": self.detector_name,
+            "privileged_group_names": sorted(self.PRIVILEGED_GROUP_NAMES),
+            "privileged_group_sids": sorted(self.PRIVILEGED_GROUP_SIDS),
+            "privileged_sid_rid_suffixes": list(self.PRIVILEGED_SID_RID_SUFFIXES),
+            "supported_event_ids": [4720, 4728, 4732],
+        }
+        return compute_rules_digest(sig)
+
+    def _is_privileged_group(self, group_name: Optional[str], group_sid: Optional[str]) -> bool:
+        if group_sid:
+            sid_u = str(group_sid).strip().upper()
+            if sid_u in self.PRIVILEGED_GROUP_SIDS or sid_u.endswith(self.PRIVILEGED_SID_RID_SUFFIXES):
+                return True
+        if group_name and str(group_name).strip().lower() in self.PRIVILEGED_GROUP_NAMES:
+            return True
+        return False
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        evidence = normalized_event.get("evidence") or {}
+        win_eid = evidence.get("windows_event_id")
+        if win_eid not in (4720, 4728, 4732):
+            return None
+
+        channel = str(evidence.get("channel") or evidence.get("log_name") or "").strip().lower()
+        if channel and channel != "security":
+            return None
+        provider = str(evidence.get("provider") or "").strip().lower()
+        if provider and "security-auditing" not in provider and "security" not in provider:
+            return None
+
+        target_user = evidence.get("target_user")
+        target_sid = evidence.get("target_sid")
+        member_name = evidence.get("member_name")
+        member_sid = evidence.get("member_sid")
+
+        if not target_user and not target_sid:
+            return None
+
+        if win_eid == 4720:
+            change_category = "account_creation"
+            severity = "medium"
+            confidence = 0.70
+            sid_status = "PRESENT" if target_sid else "MISSING"
+        else:
+            is_priv = self._is_privileged_group(target_user, target_sid)
+            change_category = "privileged_group_membership_change" if is_priv else "ordinary_group_membership_change"
+            severity = "high" if is_priv else "low"
+            confidence = 0.85 if is_priv else 0.60
+            sid_status = "PRESENT" if (target_sid or member_sid) else "MISSING"
+
+        out_evidence = {
+            "windows_event_id": win_eid,
+            "change_category": change_category,
+            "target_user": target_user,
+            "target_domain": evidence.get("target_domain"),
+            "target_account_id": evidence.get("target_account_id"),
+            "target_sid": target_sid,
+            "member_name": member_name,
+            "member_sid": member_sid,
+            "sid_status": sid_status,
+            "caller_user": evidence.get("caller_user"),
+            "caller_domain": evidence.get("caller_domain"),
+            "subject_user_sid": evidence.get("subject_user_sid"),
+            "subject_logon_id": evidence.get("subject_logon_id"),
+            "observation_note": (
+                "Observed Windows account/group change event; administrative legitimacy depends on operator context."
+            ),
+        }
+
+        return DetectionResult(
+            detected=True,
+            detection_type=self.name,
+            confidence=confidence,
+            severity=severity,
+            detector_name=self.detector_name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence=out_evidence,
+            detector_version=self.detector_version,
+            rules_digest=self.get_rules_digest(),
+            thresholds=self.get_thresholds(),
+            detector_config=self.get_detector_config(),
+        )
+
+
+class PersistenceExecutionRule:
+    """
+    Detects observed persistence-related process execution attempts in Security 4688
+    or Sysmon Event 1 without claiming persistence was successfully installed.
+    """
+
+    def __init__(self, detector_version: Optional[str] = None):
+        self.name = "windows_persistence_execution"
+        self.detector_name = "windows_persistence_execution_rule"
+        self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
+
+        self._rules = [
+            (
+                {"schtasks", "schtasks.exe"},
+                re.compile(r"(?i)(?:^|\s)[/-](?:create|change)\b"),
+                "scheduled_task_attempt",
+                "Scheduled task creation or modification attempt",
+            ),
+            (
+                {"sc", "sc.exe"},
+                re.compile(r"(?i)\bsc(?:\.exe)?\s+(?:create|config)\b"),
+                "service_modification_attempt",
+                "Windows service creation or configuration attempt",
+            ),
+            (
+                {"powershell", "powershell.exe", "pwsh", "pwsh.exe"},
+                re.compile(r"(?i)\b(?:new-service|set-service)\b.*-binarypathname\b"),
+                "service_modification_attempt",
+                "PowerShell service creation or configuration attempt",
+            ),
+            (
+                {"reg", "reg.exe"},
+                re.compile(
+                    r"(?i)\breg(?:\.exe)?\s+add\s+[^\s]*(?:\\currentversion\\(?:run|runonce|runservices|winlogon)|\\policies\\explorer\\run)\b"
+                ),
+                "registry_run_attempt",
+                "Registry startup-location modification attempt",
+            ),
+            (
+                {"powershell", "powershell.exe", "pwsh", "pwsh.exe"},
+                re.compile(
+                    r"(?i)\b(?:new-itemproperty|set-itemproperty)\b.*(?:\\currentversion\\(?:run|runonce|runservices|winlogon)|\\policies\\explorer\\run)\b"
+                ),
+                "registry_run_attempt",
+                "PowerShell registry startup-location modification attempt",
+            ),
+        ]
+
+    def get_thresholds(self) -> Dict[str, Any]:
+        return {"confidence": 0.78}
+
+    def get_detector_config(self) -> Dict[str, Any]:
+        return {
+            "categories": [
+                "scheduled_task_attempt",
+                "service_modification_attempt",
+                "registry_run_attempt",
+            ],
+            "supported_event_ids": [1, 4688],
+        }
+
+    def get_rules_digest(self) -> str:
+        specs = [
+            {
+                "category": cat,
+                "description": desc,
+                "executables": sorted(exes),
+                "pattern": pat.pattern,
+            }
+            for exes, pat, cat, desc in self._rules
+        ]
+        return compute_rules_digest({"detector_name": self.detector_name, "rules": specs})
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        evidence = normalized_event.get("evidence") or {}
+        win_eid = evidence.get("windows_event_id")
+        is_proc_event = (
+            normalized_event.get("event_type") == "windows_process_event"
+            or evidence.get("sysmon_event_id") == 1
+            or win_eid == 4688
+        )
+        if not is_proc_event:
+            return None
+
+        cmd = str(evidence.get("command_line") or "").strip()
+        if not cmd:
+            return None
+
+        image = _extract_image_basename(evidence, cmd)
+        if not image:
+            return None
+
+        for allowed_exes, pat, category, desc in self._rules:
+            if image not in allowed_exes:
+                continue
+            if pat.search(cmd) if hasattr(pat, "search") else re.search(pat, cmd):
+                out_evidence = {
+                    "windows_event_id": win_eid,
+                    "process_name": evidence.get("process_name") or image,
+                    "parent_process_name": evidence.get("parent_process_name"),
+                    "command_line": cmd,
+                    "persistence_category": category,
+                    "matched_description": desc,
+                    "process_guid": evidence.get("process_guid"),
+                    "process_creation_time": evidence.get("process_creation_time"),
+                    "caller_user": evidence.get("caller_user"),
+                    "observation_note": (
+                        "Observed persistence-related execution attempt; does not confirm persistence installation."
+                    ),
+                }
+                return DetectionResult(
+                    detected=True,
+                    detection_type=self.name,
+                    confidence=0.78,
+                    severity="medium",
+                    detector_name=self.detector_name,
+                    source_event_id=normalized_event.get("event_id"),
+                    evidence=out_evidence,
+                    detector_version=self.detector_version,
+                    rules_digest=self.get_rules_digest(),
+                    thresholds=self.get_thresholds(),
+                    detector_config=self.get_detector_config(),
+                )
+        return None
+
+
+class DnsAnomalyRule:
+    """
+    Lightweight deterministic DNS query length/entropy anomaly indicator over
+    genuine Sysmon Event ID 22 telemetry. Thresholds are experimental heuristics,
+    not empirically calibrated probabilities.
+    """
+
+    BENIGN_EXACT_OR_SUFFIX = (
+        ".in-addr.arpa",
+        ".ip6.arpa",
+        ".local",
+        ".internal",
+    )
+    BENIGN_ADMIN_CONTAINS = (
+        "._tcp.",
+        "._udp.",
+        "._msdcs.",
+        "wpad.",
+    )
+    BENIGN_INFRA_SUFFIXES = (
+        ".cloudfront.net",
+        ".amazonaws.com",
+        ".akamaiedge.net",
+        ".trafficmanager.net",
+        ".azureedge.net",
+        ".googleusercontent.com",
+        ".gvt1.com",
+    )
+
+    def __init__(
+        self,
+        min_query_length: int = 50,
+        min_query_entropy: float = 3.9,
+        min_max_label_length: int = 30,
+        min_max_label_entropy: float = 3.7,
+        detector_version: Optional[str] = None,
+    ):
+        self.name = "windows_dns_anomaly"
+        self.detector_name = "windows_dns_anomaly_rule"
+        self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
+        self.min_query_length = int(min_query_length)
+        self.min_query_entropy = float(min_query_entropy)
+        self.min_max_label_length = int(min_max_label_length)
+        self.min_max_label_entropy = float(min_max_label_entropy)
+
+    def get_thresholds(self) -> Dict[str, Any]:
+        return {
+            "min_max_label_entropy": float(self.min_max_label_entropy),
+            "min_max_label_length": int(self.min_max_label_length),
+            "min_query_entropy": float(self.min_query_entropy),
+            "min_query_length": int(self.min_query_length),
+        }
+
+    def get_detector_config(self) -> Dict[str, Any]:
+        return {
+            "calibration_status": "UNVERIFIED_EXPERIMENTAL_HEURISTIC",
+            "requires_sysmon_event_22": True,
+        }
+
+    def get_rules_digest(self) -> str:
+        sig = {
+            "benign_admin_contains": list(self.BENIGN_ADMIN_CONTAINS),
+            "benign_exact_or_suffix": list(self.BENIGN_EXACT_OR_SUFFIX),
+            "benign_infra_suffixes": list(self.BENIGN_INFRA_SUFFIXES),
+            "detector_name": self.detector_name,
+            "thresholds": self.get_thresholds(),
+        }
+        return compute_rules_digest(sig)
+
+    def _is_excluded_domain(self, qname_norm: str, max_label_len: int) -> bool:
+        labels = [lb for lb in qname_norm.split(".") if lb]
+        if any(qname_norm == sfx.lstrip(".") or qname_norm.endswith(sfx) for sfx in self.BENIGN_EXACT_OR_SUFFIX):
+            return True
+        if any(lb in ("_tcp", "_udp", "_msdcs") for lb in labels) or qname_norm == "wpad" or qname_norm.startswith("wpad."):
+            return True
+        for sfx in self.BENIGN_INFRA_SUFFIXES:
+            if qname_norm.endswith(sfx):
+                prefix = qname_norm[: -len(sfx)]
+                prefix_labels = [lb for lb in prefix.split(".") if lb]
+                if len(prefix_labels) <= 2 and max(len(lb) for lb in prefix_labels or [""]) <= 24:
+                    return True
+        return False
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        if normalized_event.get("event_type") != "windows_dns_event":
+            return None
+        evidence = normalized_event.get("evidence") or {}
+        if evidence.get("sysmon_event_id") != 22:
+            return None
+
+        qname_norm = evidence.get("query_name_normalized")
+        if not isinstance(qname_norm, str) or not qname_norm.strip():
+            return None
+        qname_norm = qname_norm.strip().lower()
+
+        try:
+            q_len = int(evidence.get("dns_query_length", 0))
+            lbl_count = int(evidence.get("dns_label_count", 0))
+            max_lbl_len = int(evidence.get("dns_max_label_length", 0))
+            q_ent = float(evidence.get("dns_query_entropy", 0.0))
+            max_lbl_ent = float(evidence.get("dns_max_label_entropy", 0.0))
+        except (TypeError, ValueError):
+            return None
+
+        if not (math.isfinite(q_ent) and math.isfinite(max_lbl_ent)) or q_len <= 0 or lbl_count <= 0:
+            return None
+        if q_ent < 0.0 or max_lbl_ent < 0.0:
+            return None
+
+        if self._is_excluded_domain(qname_norm, max_lbl_len):
+            return None
+
+        full_query_trigger = q_len >= self.min_query_length and q_ent >= self.min_query_entropy
+        label_trigger = max_lbl_len >= self.min_max_label_length and max_lbl_ent >= self.min_max_label_entropy
+        if not (full_query_trigger or label_trigger):
+            return None
+
+        reasons: List[str] = []
+        if full_query_trigger:
+            reasons.append("long_high_entropy_query")
+        if label_trigger:
+            reasons.append("long_high_entropy_label")
+
+        out_evidence = {
+            "windows_event_id": 22,
+            "sysmon_event_id": 22,
+            "query_name_normalized": qname_norm,
+            "dns_query_length": q_len,
+            "dns_label_count": lbl_count,
+            "dns_max_label_length": max_lbl_len,
+            "dns_query_entropy": q_ent,
+            "dns_max_label_entropy": max_lbl_ent,
+            "query_status": evidence.get("query_status"),
+            "process_name": evidence.get("process_name"),
+            "process_guid": evidence.get("process_guid"),
+            "anomaly_reasons": reasons,
+            "observation_note": (
+                "Heuristic DNS query length/entropy anomaly; does not independently prove DNS tunneling, C2, or exfiltration."
+            ),
+        }
+
+        return DetectionResult(
+            detected=True,
+            detection_type=self.name,
+            confidence=0.65,
+            severity="medium",
+            detector_name=self.detector_name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence=out_evidence,
+            detector_version=self.detector_version,
+            rules_digest=self.get_rules_digest(),
+            thresholds=self.get_thresholds(),
+            detector_config=self.get_detector_config(),
+        )
+
+
+
+class SuspiciousProcessRelationshipRule:
+    """
+    Detects unusual parent-child process relationships (e.g., Office, PDF readers,
+    or browsers spawning shell/script interpreters or LOLBins) in Sysmon Event 1
+    or Security Event 4688, requiring meaningful execution context.
+    """
+
+    OFFICE_AND_READER_PARENTS = frozenset({
+        "winword.exe",
+        "excel.exe",
+        "powerpnt.exe",
+        "outlook.exe",
+        "onenote.exe",
+        "visio.exe",
+        "acrord32.exe",
+        "acrobat.exe",
+        "foxitreader.exe",
+    })
+    BROWSER_PARENTS = frozenset({
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "iexplore.exe",
+        "brave.exe",
+    })
+    INTERPRETER_AND_LOLBIN_CHILDREN = frozenset({
+        "cmd.exe",
+        "powershell.exe",
+        "pwsh.exe",
+        "wscript.exe",
+        "cscript.exe",
+        "mshta.exe",
+        "rundll32.exe",
+        "regsvr32.exe",
+        "certutil.exe",
+        "bitsadmin.exe",
+    })
+    CORROBORATING_CLI_RE = re.compile(
+        r"(?i)(?:-(?:e|enc|encodedcommand|w\s+hidden|ep\s+bypass)\b|downloadstring|invoke-webrequest|\biwr\b|\biex\b|urlcache|http://|https://|javascript:|vbscript:)"
+    )
+    BENIGN_BROWSER_NATIVE_RE = re.compile(
+        r"(?i)(?:chrome-extension://|--parent-window=\d+)"
+    )
+
+    def __init__(self, detector_version: Optional[str] = None):
+        self.name = "windows_suspicious_process_relationship"
+        self.detector_name = "windows_suspicious_process_relationship_rule"
+        self.detector_version = str(detector_version) if detector_version is not None else "1.0.0"
+
+    def get_thresholds(self) -> Dict[str, Any]:
+        return {
+            "base_confidence": 0.72,
+            "corroborated_confidence": 0.84,
+        }
+
+    def get_detector_config(self) -> Dict[str, Any]:
+        return {
+            "browser_parents": sorted(self.BROWSER_PARENTS),
+            "children": sorted(self.INTERPRETER_AND_LOLBIN_CHILDREN),
+            "office_and_reader_parents": sorted(self.OFFICE_AND_READER_PARENTS),
+            "supported_event_ids": [1, 4688],
+        }
+
+    def get_rules_digest(self) -> str:
+        return compute_rules_digest(
+            {
+                "config": self.get_detector_config(),
+                "corroborating_cli_pattern": self.CORROBORATING_CLI_RE.pattern,
+                "detector_name": self.detector_name,
+                "thresholds": self.get_thresholds(),
+            }
+        )
+
+    def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
+        evidence = normalized_event.get("evidence") or {}
+        win_eid = evidence.get("windows_event_id")
+        is_proc = (
+            normalized_event.get("event_type") == "windows_process_event"
+            or evidence.get("sysmon_event_id") == 1
+            or win_eid == 4688
+        )
+        if not is_proc:
+            return None
+
+        raw_parent = str(evidence.get("parent_process_name") or "").strip()
+        raw_child = str(evidence.get("process_name") or "").strip()
+        if not raw_parent or not raw_child:
+            return None
+
+        parent_base = raw_parent.replace("\\", "/").rsplit("/", 1)[-1].strip().strip('"').lower()
+        child_base = raw_child.replace("\\", "/").rsplit("/", 1)[-1].strip().strip('"').lower()
+        if child_base not in self.INTERPRETER_AND_LOLBIN_CHILDREN:
+            return None
+
+        is_office = parent_base in self.OFFICE_AND_READER_PARENTS
+        is_browser = parent_base in self.BROWSER_PARENTS
+        if not (is_office or is_browser):
+            return None
+
+        cmd = str(evidence.get("command_line") or "").strip()
+        if is_browser:
+            if not cmd or self.BENIGN_BROWSER_NATIVE_RE.search(cmd):
+                return None
+
+        has_corroborating_cli = bool(cmd and self.CORROBORATING_CLI_RE.search(cmd))
+        if is_browser and not has_corroborating_cli and child_base in ("cmd.exe", "powershell.exe", "pwsh.exe"):
+            # Require suspicious CLI context for browser -> shell to avoid benign native host wrappers
+            return None
+
+        severity = "high" if has_corroborating_cli else "medium"
+        confidence = 0.84 if has_corroborating_cli else 0.72
+        category = "office_or_reader_spawns_interpreter" if is_office else "browser_spawns_lolbin_or_script"
+
+        out_evidence = {
+            "windows_event_id": win_eid,
+            "relationship_category": category,
+            "parent_process_name": raw_parent,
+            "process_name": raw_child,
+            "parent_process_guid": evidence.get("parent_process_guid"),
+            "process_guid": evidence.get("process_guid"),
+            "process_creation_time": evidence.get("process_creation_time"),
+            "command_line": cmd,
+            "subject_logon_id": evidence.get("subject_logon_id") or evidence.get("logon_id"),
+            "integrity_level": evidence.get("integrity_level"),
+            "corroborating_cli": has_corroborating_cli,
+            "observation_note": (
+                "Observed unusual parent-child process execution; ancestry alone does not confirm exploitation or compromise."
+            ),
+        }
+
+        return DetectionResult(
+            detected=True,
+            detection_type=self.name,
+            confidence=confidence,
+            severity=severity,
+            detector_name=self.detector_name,
+            source_event_id=normalized_event.get("event_id"),
+            evidence=out_evidence,
+            detector_version=self.detector_version,
+            rules_digest=self.get_rules_digest(),
+            thresholds=self.get_thresholds(),
+            detector_config=self.get_detector_config(),
+        )

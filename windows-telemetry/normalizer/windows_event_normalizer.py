@@ -64,16 +64,25 @@ class WindowsEventNormalizer:
             hostname = self.agent_identity.get_hostname()
 
         # Evidence preserves untrusted raw source info
+        explicit_channel = raw_event.get("channel") or raw_event.get("log_name")
+        channel_value = (
+            str(explicit_channel).strip()
+            if explicit_channel and str(explicit_channel).strip() not in ("", "-")
+            else log_name
+        )
         evidence = {
             "record_id": raw_event.get("record_id"),
             "provider": raw_event.get("provider"),
-            "log_name": log_name,
+            "log_name": channel_value,
+            "channel": channel_value,
             "level": raw_event.get("level"),
             "task": raw_event.get("task"),
             "keywords": raw_event.get("keywords")
         }
         if raw_event.get("is_simulated"):
             evidence["is_simulated"] = True
+        if raw_event.get("affected_channel"):
+            evidence["affected_channel"] = str(raw_event["affected_channel"]).strip()
 
         # WP-1E.1: Versioned Source Identity Generation
         if epoch is not None:
@@ -186,29 +195,71 @@ class WindowsEventNormalizer:
         if "raw_xml" in raw_event:
             evidence["raw_xml"] = raw_event["raw_xml"]
 
-        # Sysmon & Event Type Mapping
+        raw_ss = raw_event.get("subject_user_sid")
+        subject_user_sid = str(raw_ss).strip() if raw_ss and str(raw_ss).strip() not in ("", "-") else None
+        if subject_user_sid:
+            evidence["subject_user_sid"] = subject_user_sid
+
+        # Sysmon & Event Type Mapping (strictly channel/provider-aware; fail closed on mismatch)
+        raw_provider = str(raw_event.get("provider") or "").strip()
+        provider_lower = raw_provider.lower()
+        channel_lower = channel_value.lower()
+        log_name_lower = str(log_name or "").strip().lower()
+
+        is_sysmon_channel = ("sysmon" in channel_lower) or ("sysmon" in log_name_lower)
+        is_sysmon_provider = "sysmon" in provider_lower
+        if explicit_channel and str(explicit_channel).strip() not in ("", "-"):
+            has_non_sysmon_channel = "sysmon" not in str(explicit_channel).strip().lower()
+        elif is_sysmon_provider:
+            has_non_sysmon_channel = False
+        else:
+            has_non_sysmon_channel = bool(log_name_lower) and ("sysmon" not in log_name_lower)
+        has_non_sysmon_provider = bool(provider_lower) and ("sysmon" not in provider_lower)
+
         is_sysmon = (
-            "sysmon" in str(raw_event.get("provider", "")).lower()
-            or "sysmon" in str(log_name).lower()
-            or win_event_id in (1, 3, 22)
+            (is_sysmon_channel or is_sysmon_provider)
+            and not has_non_sysmon_channel
+            and not has_non_sysmon_provider
         )
 
-        if is_sysmon and win_event_id is not None:
+        if is_sysmon and win_event_id in (1, 3, 22):
             evidence["sysmon_event_id"] = win_event_id
 
-        # Copy Sysmon/Process/Network/DNS baseline evidence fields if present
+        # Copy Sysmon/Process/Network/DNS/Account/Privilege baseline evidence fields if present
         for fld in (
             "parent_command_line", "parent_user", "process_guid", "parent_process_guid",
             "integrity_level", "current_directory", "user",
             "hashes", "hashes_parsed", "sha256", "md5", "sha1", "imphash",
             "original_file_name", "file_version", "description", "product", "company",
-            "terminal_session_id", "logon_guid", "logon_id", "utc_time",
+            "terminal_session_id", "logon_guid", "logon_id", "subject_logon_id", "target_logon_id",
+            "target_sid", "member_name", "member_sid", "process_creation_time", "utc_time",
             "destination_ip", "destination_port", "source_port", "protocol", "initiated",
             "destination_hostname", "source_hostname",
             "query_name", "query_status", "query_results"
         ):
             if fld in raw_event and raw_event[fld] is not None:
-                evidence[fld] = raw_event[fld]
+                val = raw_event[fld]
+                if isinstance(val, str):
+                    cleaned = val.strip()
+                    if not cleaned or cleaned == "-":
+                        continue
+                    evidence[fld] = cleaned
+                else:
+                    evidence[fld] = val
+
+        if "process_creation_time" not in evidence and is_sysmon and win_event_id == 1 and evidence.get("utc_time"):
+            evidence["process_creation_time"] = evidence["utc_time"]
+
+        raw_privs = raw_event.get("privilege_list")
+        if raw_privs is not None:
+            if isinstance(raw_privs, list):
+                privs = [str(p).strip() for p in raw_privs if str(p).strip() and str(p).strip() != "-"]
+                if privs:
+                    evidence["privilege_list"] = privs
+            elif isinstance(raw_privs, str):
+                privs = [p.strip() for p in raw_privs.split() if p.strip() and p.strip() != "-"]
+                if privs:
+                    evidence["privilege_list"] = privs
 
         # -----------------------------------------------------------------
         # Phase 2.1: Task 2 — IP Address Canonicalization
@@ -298,7 +349,9 @@ class WindowsEventNormalizer:
         # -----------------------------------------------------------------
         # Phase 2.1: Task 1 — DNS Feature Extraction (Sysmon Event ID 22)
         # -----------------------------------------------------------------
-        if (is_sysmon and win_event_id == 22) or "query_name" in raw_event:
+        if (is_sysmon and win_event_id == 22) or (
+            "query_name" in raw_event and not has_non_sysmon_channel and not has_non_sysmon_provider
+        ):
             dns_res = extract_dns_features(
                 raw_event.get("query_name"),
                 raw_event.get("query_status"),

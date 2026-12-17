@@ -2024,7 +2024,7 @@ class WindowsEventCollector:
                 if raw_qres and raw_qres.strip() and raw_qres.strip() != "-":
                     event_data["query_results"] = raw_qres.strip()
 
-                # Additional Software & Execution attributes
+                # Additional Software, Account, Privilege & Execution attributes
                 for tag, field in [
                     ("OriginalFileName", "original_file_name"),
                     ("FileVersion", "file_version"),
@@ -2034,11 +2034,27 @@ class WindowsEventCollector:
                     ("TerminalSessionId", "terminal_session_id"),
                     ("LogonGuid", "logon_guid"),
                     ("LogonId", "logon_id"),
+                    ("SubjectLogonId", "subject_logon_id"),
+                    ("TargetLogonId", "target_logon_id"),
+                    ("TargetSid", "target_sid"),
+                    ("TargetUserSid", "target_sid"),
+                    ("MemberName", "member_name"),
+                    ("MemberSid", "member_sid"),
+                    ("PrivilegeList", "privilege_list"),
+                    ("CreationUtcTime", "process_creation_time"),
                     ("UtcTime", "utc_time"),
                 ]:
                     v = data_dict.get(tag)
-                    if v and v.strip() and v.strip() != "-":
+                    if v and v.strip() and v.strip() != "-" and field not in event_data:
                         event_data[field] = v.strip()
+
+                if (
+                    "process_creation_time" not in event_data
+                    and event_data.get("event_id") == 1
+                    and "sysmon" in str(event_data.get("provider") or event_data.get("channel") or "").lower()
+                    and "utc_time" in event_data
+                ):
+                    event_data["process_creation_time"] = event_data["utc_time"]
 
                 if "record_id" in event_data:
                     parsed_events.append(event_data)

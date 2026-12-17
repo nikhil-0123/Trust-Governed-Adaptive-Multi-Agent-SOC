@@ -565,6 +565,8 @@ class WindowsDetectionPipeline:
         if getattr(self, "normalized_exporter", None) is not None:
             self.normalized_exporter.record_collector_gap(channel_name, f"collection_failure:{error}")
         self._record_ml_source_gap(channel_name, reason=f"collection_failure:{error}")
+        if hasattr(self, "engine") and hasattr(self.engine, "notify_channel_gap"):
+            self.engine.notify_channel_gap(self.identity.agent_id, self._canonical_ml_channel(channel_name))
         sched = self.schedules.get(channel_name)
         if sched:
             sched.consecutive_failures += 1

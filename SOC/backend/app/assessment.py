@@ -150,11 +150,12 @@ class AssessmentEngine:
             (incident_id,),
         )
         event_rows = cursor.fetchall()
-        event_count = len(event_rows)
+        raw_detection_count = len(event_rows)
 
-        confidence_values: List[float] = []
+        raw_confidence_values: List[float] = []
         missing_confidence_event_ids: List[str] = []
         invalid_confidence_events: List[Dict[str, Any]] = []
+        parsed_events_meta: List[Dict[str, Any]] = []
 
         for row in event_rows:
             ev_id = str(row["detection_event_id"])
@@ -162,28 +163,109 @@ class AssessmentEngine:
                 data = json.loads(row["data"])
             except Exception:
                 invalid_confidence_events.append({"detection_event_id": ev_id, "reason": "malformed_event_json"})
+                parsed_events_meta.append({"detection_event_id": ev_id, "source_ids": set(), "confidence": None})
                 continue
             if not isinstance(data, dict):
                 invalid_confidence_events.append({"detection_event_id": ev_id, "reason": "non_object_event_data"})
+                parsed_events_meta.append({"detection_event_id": ev_id, "source_ids": set(), "confidence": None})
                 continue
 
+            source_ids = set()
+            src_id = data.get("source_event_id")
+            if isinstance(src_id, str) and src_id.strip():
+                source_ids.add(src_id.strip())
+            ev_inner = data.get("evidence")
+            if isinstance(ev_inner, dict):
+                anc_id = ev_inner.get("anchor_event_id")
+                if isinstance(anc_id, str) and anc_id.strip():
+                    source_ids.add(anc_id.strip())
+                rel_ids = ev_inner.get("related_source_event_ids")
+                if isinstance(rel_ids, list):
+                    for rid in rel_ids:
+                        if isinstance(rid, str) and rid.strip():
+                            source_ids.add(rid.strip())
+
+            valid_conf: Optional[float] = None
             if "confidence" not in data or data["confidence"] is None:
                 missing_confidence_event_ids.append(ev_id)
-                continue
+            else:
+                raw_conf = data["confidence"]
+                if not _is_finite_number(raw_conf):
+                    invalid_confidence_events.append(
+                        {"detection_event_id": ev_id, "reason": "non_finite_or_non_numeric_confidence", "value": repr(raw_conf)}
+                    )
+                else:
+                    f_conf = float(raw_conf)
+                    if not (0.0 <= f_conf <= 1.0):
+                        invalid_confidence_events.append(
+                            {"detection_event_id": ev_id, "reason": "confidence_out_of_range", "value": f_conf}
+                        )
+                    else:
+                        valid_conf = f_conf
+                        raw_confidence_values.append(f_conf)
 
-            raw_conf = data["confidence"]
-            if not _is_finite_number(raw_conf):
-                invalid_confidence_events.append(
-                    {"detection_event_id": ev_id, "reason": "non_finite_or_non_numeric_confidence", "value": repr(raw_conf)}
-                )
-                continue
-            f_conf = float(raw_conf)
-            if not (0.0 <= f_conf <= 1.0):
-                invalid_confidence_events.append(
-                    {"detection_event_id": ev_id, "reason": "confidence_out_of_range", "value": f_conf}
-                )
-                continue
-            confidence_values.append(f_conf)
+            parsed_events_meta.append(
+                {
+                    "detection_event_id": ev_id,
+                    "agent_id": str(data.get("agent_id") or "").strip(),
+                    "source_ids": source_ids,
+                    "confidence": valid_conf,
+                }
+            )
+
+        # Deterministic overlap-group aggregation (Union-Find over (agent_id, source_event_id) & related_source_event_ids)
+        parent = list(range(len(parsed_events_meta)))
+
+        def _uf_find(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _uf_union(a: int, b: int) -> None:
+            ra, rb = _uf_find(a), _uf_find(b)
+            if ra != rb:
+                parent[max(ra, rb)] = min(ra, rb)
+
+        src_to_first_idx: Dict[Tuple[str, str], int] = {}
+        for idx, meta in enumerate(parsed_events_meta):
+            aid = meta["agent_id"]
+            for sid in sorted(meta["source_ids"]):
+                skey = (aid, sid)
+                if skey in src_to_first_idx:
+                    _uf_union(src_to_first_idx[skey], idx)
+                else:
+                    src_to_first_idx[skey] = idx
+
+        groups_by_root: Dict[int, List[Dict[str, Any]]] = {}
+        for idx, meta in enumerate(parsed_events_meta):
+            root = _uf_find(idx)
+            groups_by_root.setdefault(root, []).append(meta)
+
+        overlap_groups: List[Dict[str, Any]] = []
+        confidence_values: List[float] = []
+        for g_idx, root in enumerate(sorted(groups_by_root.keys()), start=1):
+            members = groups_by_root[root]
+            confs = [m["confidence"] for m in members if m["confidence"] is not None]
+            rep_conf = max(confs) if confs else None
+            if rep_conf is not None:
+                confidence_values.append(rep_conf)
+            all_sids = sorted({sid for m in members for sid in m["source_ids"]})
+            overlap_groups.append(
+                {
+                    "group_id": f"grp-{g_idx}",
+                    "detection_event_ids": [m["detection_event_id"] for m in members],
+                    "source_event_ids": all_sids[:64],
+                    "representative_confidence": rep_conf,
+                }
+            )
+
+        event_count = len(overlap_groups)
+        input_policy_revision = "evidence_overlap_dedup_v1"
+        aggregation_rationale = (
+            "Detections sharing source_event_id or related_source_event_ids are grouped into one "
+            "independent evidence unit using max group confidence to prevent overlap inflation."
+        )
 
         # 3. Fetch eligible authoritative MITRE context for Risk (never advisory LLM proposals)
         cursor = conn.execute(
@@ -227,10 +309,10 @@ class AssessmentEngine:
         trust_factors_config = self.config["factors"]["trust"]
         risk_factors_config = self.config["factors"]["risk"]
 
-        confidence_coverage = (len(confidence_values) / event_count) if event_count > 0 else 0.0
+        confidence_coverage = (len(raw_confidence_values) / raw_detection_count) if raw_detection_count > 0 else 0.0
         confidence_coverage_complete = (
-            event_count > 0
-            and len(confidence_values) == event_count
+            raw_detection_count > 0
+            and len(raw_confidence_values) == raw_detection_count
             and len(invalid_confidence_events) == 0
         )
 
@@ -309,9 +391,14 @@ class AssessmentEngine:
             "incident_id": incident_id,
             "formula_version": formula_version,
             "trust_formula_version": trust_formula_version,
+            "input_policy_revision": input_policy_revision,
             "max_severity": sev_key,
+            "raw_detection_count": raw_detection_count,
+            "deduplicated_evidence_count": event_count,
             "detection_event_count": event_count,
-            "valid_confidence_count": len(confidence_values),
+            "overlap_groups": overlap_groups,
+            "aggregation_rationale": aggregation_rationale,
+            "valid_confidence_count": len(raw_confidence_values),
             "missing_confidence_count": len(missing_confidence_event_ids),
             "invalid_confidence_count": len(invalid_confidence_events),
             "confidence_coverage": confidence_coverage,
@@ -344,6 +431,11 @@ class AssessmentEngine:
 
         trust_explanation = {
             "trust_formula_version": trust_formula_version,
+            "input_policy_revision": input_policy_revision,
+            "raw_detection_count": raw_detection_count,
+            "deduplicated_evidence_count": event_count,
+            "overlap_groups_count": len(overlap_groups),
+            "aggregation_rationale": aggregation_rationale,
             "normalized_E": e_val,
             "E_vol": e_vol,
             "E_conf": e_conf,

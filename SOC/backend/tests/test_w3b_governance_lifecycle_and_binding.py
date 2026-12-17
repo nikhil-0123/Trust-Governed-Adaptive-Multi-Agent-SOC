@@ -20,6 +20,8 @@ from app.governance_worker import GovernanceWorker
 
 class TestW3BGovernanceLifecycleAndBinding(unittest.TestCase):
     def setUp(self):
+        self._orig_db_path = database.DB_PATH
+        self._orig_gov_worker = getattr(app_main, "governance_worker", None)
         self.fd, self.db_path = tempfile.mkstemp(suffix=".db")
         database.DB_PATH = self.db_path
         database.init_db()
@@ -39,6 +41,8 @@ class TestW3BGovernanceLifecycleAndBinding(unittest.TestCase):
         self.clock_now = self.t0
 
     def tearDown(self):
+        app_main.governance_worker = self._orig_gov_worker
+        database.DB_PATH = self._orig_db_path
         for k, v in self._orig_env.items():
             if v is None:
                 os.environ.pop(k, None)

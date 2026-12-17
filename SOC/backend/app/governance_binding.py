@@ -96,11 +96,33 @@ def compute_incident_evidence_revision(conn, incident_id: str) -> str:
             }
         )
 
+    try:
+        tc_rows = conn.execute(
+            """
+            SELECT technique_id, COALESCE(mapping_method, '') AS mapping_method
+            FROM threat_context
+            WHERE incident_id = ?
+            ORDER BY technique_id ASC, mapping_method ASC
+            """,
+            (incident_id,),
+        ).fetchall()
+    except Exception:
+        tc_rows = []
+
+    mitre_entries = [
+        {
+            "technique_id": str(tr["technique_id"]),
+            "mapping_method": str(tr["mapping_method"]),
+        }
+        for tr in tc_rows
+    ]
+
     return compute_payload_hash(
         {
             "schema": "incident_evidence_revision_v2",
             "incident_id": str(incident_id),
             "evidence": evidence_entries,
+            "mitre_context": mitre_entries,
         }
     )
 

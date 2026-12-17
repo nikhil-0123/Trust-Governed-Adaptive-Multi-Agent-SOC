@@ -72,9 +72,13 @@ class DetectionEventBuilder:
 
         # Explicit schema-version-based identity selection:
         # V1 historical identity: SHA256(agent_id | source_event_id | detection_type | detector_name)
-        # V2 revision identity:   SHA256(agent_id | source_event_id | detection_type | detector_revision_hash)
+        # V2 revision identity:   SHA256(agent_id | source_event_id | detection_type | detector_revision_hash[|correlation_id])
+        corr_id = (result.evidence or {}).get("correlation_id")
         if schema_version == "2.0":
-            hash_input = f"{normalized_event['agent_id']}|{source_event_id}|{result.detection_type}|{detector_revision}".encode("utf-8")
+            if corr_id:
+                hash_input = f"{normalized_event['agent_id']}|{source_event_id}|{result.detection_type}|{detector_revision}|{corr_id}".encode("utf-8")
+            else:
+                hash_input = f"{normalized_event['agent_id']}|{source_event_id}|{result.detection_type}|{detector_revision}".encode("utf-8")
         else:
             hash_input = f"{normalized_event['agent_id']}|{source_event_id}|{result.detection_type}|{det_name}".encode("utf-8")
         detection_event_id = hashlib.sha256(hash_input).hexdigest()
@@ -95,6 +99,16 @@ class DetectionEventBuilder:
             "domain_namespace",
             "caller_user",
             "caller_domain",
+            "subject_user_sid",
+            "subject_logon_id",
+            "target_logon_id",
+            "target_sid",
+            "member_name",
+            "member_sid",
+            "privilege_list",
+            "provider",
+            "affected_channel",
+            "process_creation_time",
             "channel_epoch",
             "source_manifest",
             "log_name",
