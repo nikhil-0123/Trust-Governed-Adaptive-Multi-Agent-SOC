@@ -4,9 +4,9 @@ export function LoadingSkeleton({ count = 3, type = 'card' }) {
   if (type === 'table') {
     return (
       <div className="space-y-3 animate-pulse motion-reduce:animate-none">
-        <div className="h-10 bg-slate-800/60 rounded border border-slate-700/40"></div>
+        <div className="h-10 bg-soc-panel rounded border border-soc-border"></div>
         {Array.from({ length: count }).map((_, i) => (
-          <div key={i} className="h-14 bg-slate-800/30 rounded border border-slate-700/20"></div>
+          <div key={i} className="h-14 bg-soc-card rounded border border-soc-border"></div>
         ))}
       </div>
     );
@@ -16,7 +16,7 @@ export function LoadingSkeleton({ count = 3, type = 'card' }) {
     return (
       <div className="space-y-2 animate-pulse motion-reduce:animate-none">
         {Array.from({ length: count }).map((_, i) => (
-          <div key={i} className="h-12 bg-slate-800/40 rounded border border-slate-700/30"></div>
+          <div key={i} className="h-12 bg-soc-panel rounded border border-soc-border"></div>
         ))}
       </div>
     );
@@ -34,10 +34,10 @@ export function LoadingSkeleton({ count = 3, type = 'card' }) {
   return (
     <div className={`grid grid-cols-1 md:grid-cols-2 ${colsClass} gap-4 animate-pulse motion-reduce:animate-none`}>
       {Array.from({ length: count }).map((_, i) => (
-        <div key={i} className="h-28 rounded-xl bg-slate-800/40 border border-slate-700/40 p-4">
-          <div className="h-4 w-24 bg-slate-700/60 rounded mb-3"></div>
-          <div className="h-8 w-16 bg-slate-700/80 rounded mb-2"></div>
-          <div className="h-3 w-32 bg-slate-700/40 rounded"></div>
+        <div key={i} className="h-28 rounded-xl bg-soc-card border border-soc-border p-4">
+          <div className="h-4 w-24 bg-soc-panel rounded mb-3"></div>
+          <div className="h-8 w-16 bg-soc-panel rounded mb-2"></div>
+          <div className="h-3 w-32 bg-soc-panel rounded"></div>
         </div>
       ))}
     </div>

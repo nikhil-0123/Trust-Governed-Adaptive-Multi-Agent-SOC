@@ -21,18 +21,32 @@ export function MetricCard({ title, value, subtitle, icon: Icon, trend, color = 
     purple: {
       border: 'hover:border-purple-500/50',
       iconBg: 'bg-purple-500/10 text-purple-400 border-purple-500/20',
-    }
+    },
   };
 
   const scheme = colorMap[color] || colorMap.cyan;
+  const isMissing = value === null || value === undefined || value === '' || (typeof value === 'number' && Number.isNaN(value));
+  const displayValue = isMissing ? 'Unavailable' : value;
+  const isLongCode = typeof displayValue === 'string' && displayValue.length > 16;
 
   return (
-    <div className={`p-4 rounded-xl bg-soc-card border border-soc-border ${scheme.border} transition-colors duration-150`}>
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-xs font-medium uppercase tracking-wider text-soc-textMuted">{title}</p>
-          <div className="mt-2 flex items-baseline gap-2">
-            <span className="text-2xl font-bold tracking-tight text-white font-mono tabular-nums">{value}</span>
+    <div className={`min-w-0 max-w-full p-4 rounded-xl bg-soc-card border border-soc-border ${scheme.border} transition-colors duration-150`}>
+      <div className="flex items-start justify-between gap-3 min-w-0">
+        <div className="min-w-0 flex-1">
+          <p className="text-xs font-medium uppercase tracking-wider text-soc-textMuted break-words">{title}</p>
+          <div className="mt-2 flex flex-wrap items-baseline gap-2 min-w-0">
+            <span
+              title={typeof displayValue === 'string' ? displayValue : undefined}
+              className={`font-mono tabular-nums tracking-tight min-w-0 max-w-full whitespace-normal [overflow-wrap:anywhere] ${
+                isMissing
+                  ? 'text-base font-semibold text-soc-textMuted'
+                  : isLongCode
+                    ? 'text-sm sm:text-base font-bold text-soc-textMain leading-snug'
+                    : 'text-2xl font-bold text-soc-textMain'
+              }`}
+            >
+              {displayValue}
+            </span>
             {trend && (
               <span className={`text-xs font-medium ${trend.type === 'positive' ? 'text-emerald-400' : 'text-amber-400'}`}>
                 {trend.text}
@@ -45,7 +59,7 @@ export function MetricCard({ title, value, subtitle, icon: Icon, trend, color = 
         </div>
         {Icon && (
           <div className={`p-2.5 rounded-lg border shrink-0 ${scheme.iconBg}`}>
-            <Icon className="w-5 h-5" />
+            <Icon className="w-5 h-5" aria-hidden="true" />
           </div>
         )}
       </div>

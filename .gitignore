@@ -78,3 +78,13 @@ htmlcov/
 *.xgb
 *.model
 *.joblib
+
+# W7 dashboard regression suites
+!/SOC/dashboard/test_components_w7d.js
+!/SOC/dashboard/test_components_w7e.js
+!/SOC/dashboard/test_components_w7f.js
+!/SOC/dashboard/test_components_w7g.js
+!/SOC/dashboard/test_w7f_contract.js
+!/SOC/dashboard/test_w7g_contract.js
+!/SOC/dashboard/test_w7h1_regression.js
+!/SOC/dashboard/test_w7h3_regression.js

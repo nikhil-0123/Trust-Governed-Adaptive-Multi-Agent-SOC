@@ -1,21 +1,22 @@
 import React, { useState, useEffect } from 'react';
-import { Shield, Settings, RefreshCw, Clock, BrainCircuit } from 'lucide-react';
+import { Shield, Settings, RefreshCw, Clock, BrainCircuit, Sun, Moon, KeyRound } from 'lucide-react';
 import { getApiConfig } from '../../api/client';
+import { formatUtcTimestamp } from '../../utils/timestamps';
 
 function UtcClock() {
-  const [currentTime, setCurrentTime] = useState(() => new Date().toUTCString());
+  const [currentTime, setCurrentTime] = useState(() => formatUtcTimestamp(new Date()));
 
   useEffect(() => {
     const timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      setCurrentTime(new Date().toUTCString());
+      setCurrentTime(formatUtcTimestamp(new Date()));
     }, 1000);
     return () => clearInterval(timer);
   }, []);
 
   return (
-    <div className="hidden lg:flex items-center gap-1.5 text-xs text-slate-400 font-mono tabular-nums bg-slate-900/60 px-2.5 py-1 rounded-md border border-slate-800">
-      <Clock className="w-3.5 h-3.5 text-slate-400" />
+    <div className="hidden xl:flex items-center gap-1.5 text-xs text-soc-textMuted font-mono tabular-nums bg-soc-panel px-2.5 py-1 rounded-md border border-soc-border">
+      <Clock className="w-3.5 h-3.5 text-soc-textMuted" aria-hidden="true" />
       <span>{currentTime}</span>
     </div>
   );
@@ -26,9 +27,11 @@ export function Header({
   syncStatus = 'checking',
   lastSuccessfulSyncAt = null,
   reasoningHealth,
+  theme = 'dark',
+  onToggleTheme,
   onRefresh,
   isRefreshing,
-  onOpenSettings
+  onOpenSettings,
 }) {
   const config = getApiConfig();
 
@@ -50,29 +53,29 @@ export function Header({
 
   const statusPresentation = {
     fresh: {
-      label: 'ONLINE (FRESH)',
-      pill: 'bg-emerald-950/40 text-emerald-300 border-emerald-800/60 hover:bg-emerald-900/30',
-      dot: 'bg-emerald-400',
+      label: 'ONLINE',
+      pill: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 hover:bg-emerald-500/25',
+      dot: 'bg-emerald-500 dark:bg-emerald-400',
     },
     stale: {
       label: 'STALE CACHE',
-      pill: 'bg-amber-950/40 text-amber-300 border-amber-700/60 hover:bg-amber-900/30',
-      dot: 'bg-amber-400',
+      pill: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/40 hover:bg-amber-500/25',
+      dot: 'bg-amber-500 dark:bg-amber-400',
     },
     disconnected: {
-      label: 'DISCONNECTED (STALE)',
-      pill: 'bg-rose-950/40 text-rose-300 border-rose-800/60 hover:bg-rose-900/30',
-      dot: 'bg-rose-500',
+      label: 'DISCONNECTED',
+      pill: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40 hover:bg-rose-500/25',
+      dot: 'bg-rose-600 dark:bg-rose-500',
     },
     failed: {
-      label: 'OFFLINE (FAILED)',
-      pill: 'bg-rose-950/40 text-rose-300 border-rose-800/60 hover:bg-rose-900/30',
-      dot: 'bg-rose-500',
+      label: config.hasOperatorToken ? 'OFFLINE' : 'AUTH REQUIRED',
+      pill: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/40 hover:bg-rose-500/25',
+      dot: 'bg-rose-600 dark:bg-rose-500',
     },
     checking: {
       label: 'CHECKING',
-      pill: 'bg-slate-900 text-slate-400 border-slate-700',
-      dot: 'bg-slate-500',
+      pill: 'bg-soc-panel text-soc-textMuted border-soc-border',
+      dot: 'bg-slate-400',
     },
   };
   const currentStatus =
@@ -83,37 +86,41 @@ export function Header({
         ? statusPresentation.failed
         : statusPresentation.checking);
   const lastSyncLabel = lastSuccessfulSyncAt
-    ? new Date(lastSuccessfulSyncAt).toUTCString()
+    ? formatUtcTimestamp(lastSuccessfulSyncAt)
     : 'Not yet synchronized';
 
+  const roleLabel = config.hasAdminToken && config.hasOperatorToken
+    ? 'Op + Admin'
+    : config.hasOperatorToken
+      ? 'Operator'
+      : 'No Token';
+
   return (
-    <header className="border-b border-soc-border bg-soc-surface/90 backdrop-blur sticky top-0 z-40">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-16">
+    <header className="border-b border-soc-border bg-soc-surface sticky top-0 z-40">
+      <div className="px-4 sm:px-6">
+        <div className="flex items-center justify-between h-14 sm:h-16 gap-3">
           {/* Logo and title */}
           <div className="flex items-center gap-3 min-w-0">
-            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0">
-              <Shield className="w-5 h-5 sm:w-6 sm:h-6 text-cyan-400" />
+            <div className="w-9 h-9 rounded-lg bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center shrink-0">
+              <Shield className="w-5 h-5 text-cyan-400" aria-hidden="true" />
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <span className="font-mono text-base font-bold tracking-wider text-white">TGAM-SOC</span>
+                <span className="font-mono text-sm sm:text-base font-bold tracking-wider text-soc-textMain">TGAM-SOC</span>
                 <span className="text-[10px] uppercase font-mono px-1.5 py-0.5 rounded bg-cyan-950/80 text-cyan-300 border border-cyan-800/60">
-                  Console v1.0
+                  Console v2.0
                 </span>
               </div>
-              <p className="text-xs text-soc-textMuted hidden sm:block truncate">
+              <p className="text-xs text-soc-textMuted hidden md:block truncate">
                 Trust-Governed Adaptive Multi-Agent SOC for IT Cyber Defense
               </p>
             </div>
           </div>
 
           {/* Right Status Actions */}
-          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            {/* Live Clock */}
+          <div className="flex items-center gap-2 shrink-0">
             <UtcClock />
 
-            {/* LangGraph + Ollama Health Indicator */}
             {backendConnected && (
               <div
                 className={`hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono border ${
@@ -123,42 +130,61 @@ export function Header({
                 }`}
                 title={aiTitle}
               >
-                <BrainCircuit className={`w-3.5 h-3.5 ${aiStatusReady ? 'text-purple-400' : 'text-amber-400'}`} />
+                <BrainCircuit className={`w-3.5 h-3.5 ${aiStatusReady ? 'text-purple-400' : 'text-amber-400'}`} aria-hidden="true" />
                 <span>{aiLabel}</span>
               </div>
             )}
 
-            {/* Backend Link Indicator */}
+            <button
+              type="button"
+              onClick={onOpenSettings}
+              aria-label={`Authentication status: ${roleLabel}. Open settings`}
+              title="Credential role (SHARED_TOKEN_PRINCIPAL)"
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-mono border bg-soc-panel text-soc-textSecondary border-soc-border hover:border-cyan-500/40 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+            >
+              <KeyRound className="w-3 h-3 text-cyan-400" aria-hidden="true" />
+              <span>{roleLabel}</span>
+            </button>
+
             <button
               type="button"
               onClick={onOpenSettings}
               aria-label={`SOC Backend connection settings (${currentStatus.label})`}
-              className={`flex items-center gap-2 px-3 py-1 rounded-full text-xs font-mono border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98] ${currentStatus.pill}`}
+              className={`flex items-center gap-2 px-2.5 sm:px-3 py-1 rounded-full text-xs font-mono border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${currentStatus.pill}`}
               title={`SOC Backend: ${config.baseUrl} | Last sync: ${lastSyncLabel}`}
             >
-              <span className={`w-2 h-2 rounded-full ${currentStatus.dot}`} />
-              <span className="hidden md:inline">Backend:</span>
+              <span className={`w-2 h-2 rounded-full ${currentStatus.dot}`} aria-hidden="true" />
               <span>{currentStatus.label}</span>
             </button>
 
-            {/* Manual Refresh */}
+            {onToggleTheme && (
+              <button
+                type="button"
+                onClick={onToggleTheme}
+                aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+                className="p-2 rounded-lg bg-soc-panel hover:bg-soc-border text-soc-textSecondary hover:text-soc-textMain border border-soc-border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+              >
+                {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onRefresh}
               disabled={isRefreshing}
               aria-label="Refresh SOC data"
-              className="p-2 rounded-lg bg-soc-panel hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition-[background-color,color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98] disabled:opacity-50"
+              className="p-2 rounded-lg bg-soc-panel hover:bg-soc-border text-soc-textSecondary hover:text-soc-textMain border border-soc-border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 disabled:opacity-50"
               title="Refresh SOC data"
             >
               <RefreshCw className={`w-4 h-4 ${isRefreshing ? 'animate-spin motion-reduce:animate-none text-cyan-400' : ''}`} />
             </button>
 
-            {/* Config modal button */}
             <button
               type="button"
               onClick={onOpenSettings}
               aria-label="Open API and authentication settings"
-              className="p-2 rounded-lg bg-soc-panel hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 transition-[background-color,color,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
+              className="p-2 rounded-lg bg-soc-panel hover:bg-soc-border text-soc-textSecondary hover:text-soc-textMain border border-soc-border transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
               title="API & Auth Settings"
             >
               <Settings className="w-4 h-4" />

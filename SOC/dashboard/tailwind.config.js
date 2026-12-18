@@ -9,12 +9,12 @@ export default {
     extend: {
       colors: {
         soc: {
-          bg: '#080c14',
-          surface: '#0f172a',
-          card: '#131e36',
-          panel: '#162342',
-          border: '#1e293b',
-          borderLight: '#334155',
+          bg: 'var(--soc-bg)',
+          surface: 'var(--soc-surface)',
+          card: 'var(--soc-card)',
+          panel: 'var(--soc-panel)',
+          border: 'var(--soc-border)',
+          borderLight: 'var(--soc-border-light)',
           cyan: '#06b6d4',
           blue: '#3b82f6',
           indigo: '#6366f1',
@@ -22,8 +22,9 @@ export default {
           emerald: '#10b981',
           amber: '#f59e0b',
           rose: '#f43f5e',
-          textMuted: '#94a3b8',
-          textMain: '#f1f5f9'
+          textSecondary: 'var(--soc-text-secondary)',
+          textMuted: 'var(--soc-text-muted)',
+          textMain: 'var(--soc-text-main)',
         }
       },
       fontFamily: {

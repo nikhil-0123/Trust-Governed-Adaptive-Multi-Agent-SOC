@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "oxlint",
-    "test": "node test_client_contract.js",
+    "test": "node test_client_contract.js && node test_components_w7d.js && node test_components_w7e.js && node test_w7f_contract.js && node test_components_w7f.js && node test_w7g_contract.js && node test_components_w7g.js && node test_w7h1_regression.js && node test_w7h3_regression.js",
     "preview": "vite preview"
   },
   "dependencies": {

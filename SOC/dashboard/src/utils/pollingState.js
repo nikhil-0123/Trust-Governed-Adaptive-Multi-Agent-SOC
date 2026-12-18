@@ -1,8 +1,9 @@
-// Pure state transitions for SOC incident polling reliability and stale-data tracking.
+// Pure state transitions for SOC incident, endpoint, and reasoning-health polling reliability.
 
 export function createInitialPollingState() {
   return {
     incidents: [],
+    endpoints: null, // null = not yet loaded / unavailable; [] = loaded empty
     reasoningHealth: null,
     hasLoaded: false,
     isLoading: true,
@@ -12,6 +13,7 @@ export function createInitialPollingState() {
     initialError: null,
     syncError: null,
     lastSuccessfulSyncAt: null,
+    lastLatencyMs: null,
     latestRequestId: 0,
   };
 }
@@ -30,14 +32,16 @@ export function beginPollingRequest(state, isBackground) {
   };
 }
 
-export function applyPollingSuccess(state, requestId, { incidents, reasoningHealth, syncedAt }) {
+export function applyPollingSuccess(state, requestId, { incidents, endpoints = undefined, reasoningHealth, syncedAt, latencyMs = null }) {
   if (requestId < state.latestRequestId) {
     return state; // Ignore obsolete response
   }
   const safeIncidents = Array.isArray(incidents) ? incidents : [];
+  const nextEndpoints = endpoints === undefined ? state.endpoints : (Array.isArray(endpoints) ? endpoints : null);
   return {
     ...state,
     incidents: safeIncidents,
+    endpoints: nextEndpoints,
     reasoningHealth: reasoningHealth || null,
     hasLoaded: true,
     isLoading: false,
@@ -47,6 +51,7 @@ export function applyPollingSuccess(state, requestId, { incidents, reasoningHeal
     initialError: null,
     syncError: null,
     lastSuccessfulSyncAt: syncedAt || new Date().toISOString(),
+    lastLatencyMs: typeof latencyMs === 'number' && Number.isFinite(latencyMs) ? Math.round(latencyMs) : state.lastLatencyMs,
   };
 }
 
@@ -63,7 +68,7 @@ export function applyPollingFailure(state, requestId, errorMessage) {
   if (state.hasLoaded) {
     return {
       ...state,
-      // Preserve previously loaded valid incidents and surface explicit stale/disconnected state
+      // Preserve previously loaded valid incidents/endpoints and surface explicit stale/disconnected state
       reasoningHealth: null,
       isLoading: false,
       isRefreshing: false,
@@ -76,6 +81,7 @@ export function applyPollingFailure(state, requestId, errorMessage) {
   return {
     ...state,
     incidents: [],
+    endpoints: null,
     reasoningHealth: null,
     hasLoaded: false,
     isLoading: false,

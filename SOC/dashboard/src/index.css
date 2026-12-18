@@ -2,6 +2,40 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --soc-bg: #f1f5f9;
+  --soc-surface: #ffffff;
+  --soc-card: #ffffff;
+  --soc-panel: #e2e8f0;
+  --soc-border: #94a3b8;
+  --soc-border-light: #64748b;
+  --soc-text-main: #0f172a;
+  --soc-text-secondary: #334155;
+  --soc-text-muted: #475569;
+  --soc-focus: #0891b2;
+  --soc-scrollbar-track: #e2e8f0;
+  --soc-scrollbar-thumb: #94a3b8;
+  --soc-scrollbar-thumb-hover: #64748b;
+  --soc-chart-stroke: #ffffff;
+}
+
+.dark {
+  --soc-bg: #080c14;
+  --soc-surface: #0f172a;
+  --soc-card: #131e36;
+  --soc-panel: #162342;
+  --soc-border: #1e293b;
+  --soc-border-light: #334155;
+  --soc-text-main: #f1f5f9;
+  --soc-text-secondary: #cbd5e1;
+  --soc-text-muted: #94a3b8;
+  --soc-focus: #22d3ee;
+  --soc-scrollbar-track: #0f172a;
+  --soc-scrollbar-thumb: #334155;
+  --soc-scrollbar-thumb-hover: #475569;
+  --soc-chart-stroke: #0f172a;
+}
+
 @layer base {
   body {
     @apply bg-soc-bg text-soc-textMain antialiased min-h-screen selection:bg-cyan-500/30 selection:text-cyan-200;
@@ -9,9 +43,112 @@
   }
 
   :focus-visible {
-    outline: 2px solid #22d3ee;
+    outline: 2px solid var(--soc-focus);
     outline-offset: 2px;
   }
+
+  ::placeholder {
+    color: var(--soc-text-muted);
+    opacity: 1;
+  }
+}
+
+/* Light-mode surface compatibility for legacy utility classes in existing pages */
+html:not(.dark) .bg-slate-900,
+html:not(.dark) .bg-slate-900\/90,
+html:not(.dark) .bg-slate-900\/80,
+html:not(.dark) .bg-slate-900\/70,
+html:not(.dark) .bg-slate-900\/60 {
+  background-color: #f8fafc;
+}
+
+html:not(.dark) .bg-slate-950\/60,
+html:not(.dark) .bg-slate-950\/70 {
+  background-color: #f1f5f9;
+}
+
+html:not(.dark) .text-white {
+  color: #0f172a;
+}
+
+html:not(.dark) .text-slate-200,
+html:not(.dark) .text-slate-300 {
+  color: #334155;
+}
+
+html:not(.dark) .text-slate-400 {
+  color: #475569;
+}
+
+html:not(.dark) .border-slate-800,
+html:not(.dark) .border-slate-700 {
+  border-color: #94a3b8;
+}
+
+html:not(.dark) .text-cyan-400 {
+  color: #0e7490;
+}
+
+html:not(.dark) .text-rose-400 {
+  color: #be123c;
+}
+
+html:not(.dark) .text-amber-400 {
+  color: #b45309;
+}
+
+html:not(.dark) .text-emerald-400 {
+  color: #047857;
+}
+
+html:not(.dark) .text-purple-400 {
+  color: #6d28d9;
+}
+
+.text-soc-text-main {
+  color: var(--soc-text-main);
+}
+
+.text-soc-text-secondary {
+  color: var(--soc-text-secondary);
+}
+
+.text-soc-text-muted {
+  color: var(--soc-text-muted);
+}
+
+/* Narrowly scoped filled controls preserving #ffffff foreground over Light-mode .text-white compatibility rule */
+.soc-btn-primary,
+html:not(.dark) .soc-btn-primary {
+  color: #ffffff;
+  background-color: #0e7490;
+}
+
+.soc-btn-primary:hover:not(:disabled),
+html:not(.dark) .soc-btn-primary:hover:not(:disabled) {
+  background-color: #155e75;
+}
+
+.soc-btn-approve,
+html:not(.dark) .soc-btn-approve {
+  color: #ffffff;
+  background-color: #047857;
+}
+
+.soc-btn-approve:hover:not(:disabled),
+html:not(.dark) .soc-btn-approve:hover:not(:disabled) {
+  background-color: #065f46;
+}
+
+.soc-btn-reject,
+html:not(.dark) .soc-btn-reject {
+  color: #ffffff;
+  background-color: #be123c;
+}
+
+.soc-btn-reject:hover:not(:disabled),
+html:not(.dark) .soc-btn-reject:hover:not(:disabled) {
+  background-color: #9f1239;
 }
 
 @layer utilities {
@@ -24,20 +161,20 @@
   }
 }
 
-/* Custom scrollbar for dark theme */
+/* Custom scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: var(--soc-scrollbar-track);
 }
 ::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: var(--soc-scrollbar-thumb);
   border-radius: 3px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: var(--soc-scrollbar-thumb-hover);
 }
 
 @media (prefers-reduced-motion: reduce) {

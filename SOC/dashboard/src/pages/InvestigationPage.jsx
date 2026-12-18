@@ -1,56 +1,139 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import {
-  Users, Clock, Crosshair, FileCode, Scale
+  Users,
+  Clock,
+  Crosshair,
+  FileCode,
+  Scale,
+  ShieldCheck,
+  BrainCircuit,
+  MessageSquarePlus,
+  RefreshCw,
+  ChevronDown,
+  ChevronRight,
+  AlertTriangle,
+  Info,
 } from 'lucide-react';
-import { api } from '../api/client';
-import { SeverityBadge, OsBadge } from '../components/common/Badges';
+import { api, getApiConfig, subscribeCredentialChange } from '../api/client';
+import { PageHeader } from '../components/common/PageHeader';
+import { SectionHeader } from '../components/common/SectionHeader';
+import { MetricCard } from '../components/common/MetricCard';
+import {
+  SeverityBadge,
+  StatusBadge,
+  ProvenanceBadge,
+  DecisionBadge,
+} from '../components/common/Badges';
 import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
-import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
+import { UnavailableState } from '../components/common/UnavailableState';
+import { DegradedState } from '../components/common/DegradedState';
+import { ConfirmationDialog } from '../components/common/ConfirmationDialog';
 import { JsonModal } from '../components/common/JsonModal';
-import { formatSafeDate, formatScorePercent } from '../utils/governanceState';
+import { Timestamp } from '../components/common/Timestamp';
+import { formatScorePercent } from '../utils/governanceState';
+import {
+  TRUST_RISK_FORMULAS,
+  classifyEvidenceProvenance,
+  sortEvidenceDeterministically,
+  summarizeEvidenceCorrelation,
+  parseAssessmentDetails,
+  evaluateFeedbackEligibility,
+} from '../utils/investigationData';
+
+const WORKSPACE_TABS = [
+  { id: 'evidence', label: 'Evidence & Timeline', icon: Clock },
+  { id: 'assessment', label: 'Trust & Risk', icon: ShieldCheck },
+  { id: 'mitre-ai', label: 'MITRE & AI Reasoning', icon: BrainCircuit },
+  { id: 'feedback', label: 'Analyst Feedback', icon: MessageSquarePlus },
+];
 
 export function InvestigationPage({
-  incidents,
+  incidents = [],
   selectedIncidentId,
   onSelectIncident,
   onNavigate,
-  onOpenSettings
 }) {
-  const [evidenceList, setEvidenceList] = useState([]);
-  const [entitiesList, setEntitiesList] = useState([]);
-  const [mitreList, setMitreList] = useState([]);
+  const [activeSubTab, setActiveSubTab] = useState('evidence');
+  const [state, setState] = useState({
+    evidence: [],
+    entities: [],
+    mitre: [],
+    assessment: null,
+    analysis: null,
+    governance: null,
+    errors: {},
+  });
   const [isLoading, setIsLoading] = useState(false);
-  const [error, setError] = useState(null);
+  const [expandedIds, setExpandedIds] = useState(new Set());
   const [activeJson, setActiveJson] = useState(null);
+
+  // Analyst Feedback form state
+  const [feedbackDetectorId, setFeedbackDetectorId] = useState('');
+  const [feedbackOutcome, setFeedbackOutcome] = useState('TP');
+  const [feedbackJustification, setFeedbackJustification] = useState('');
+  const [isConfirmOpen, setIsConfirmOpen] = useState(false);
+  const [isSubmittingFeedback, setIsSubmittingFeedback] = useState(false);
+  const [feedbackStatus, setFeedbackStatus] = useState(null);
+
   const abortRef = useRef(null);
+  const latestRequestIdRef = useRef(0);
 
   const safeIncidents = Array.isArray(incidents) ? incidents : [];
-  const activeIncident = safeIncidents.find(i => i?.incident_id === selectedIncidentId) || safeIncidents[0] || null;
+  const activeIncident = safeIncidents.find((i) => i?.incident_id === selectedIncidentId) || safeIncidents[0] || null;
 
   const loadInvestigationData = useCallback(async (incidentId) => {
+    if (!incidentId) return;
     if (abortRef.current) abortRef.current.abort();
     const controller = new AbortController();
     abortRef.current = controller;
 
+    const reqId = latestRequestIdRef.current + 1;
+    latestRequestIdRef.current = reqId;
     setIsLoading(true);
-    setError(null);
+    setFeedbackStatus(null);
+
     try {
-      const [evRes, entRes, mitRes] = await Promise.all([
+      const [evRes, entRes, mitRes, assRes, anRes, govRes] = await Promise.allSettled([
         api.getIncidentEvidence(incidentId, { signal: controller.signal }),
         api.getIncidentEntities(incidentId, { signal: controller.signal }),
         api.getIncidentMitre(incidentId, { signal: controller.signal }),
+        api.getIncidentAssessment(incidentId, { signal: controller.signal }),
+        api.getIncidentAnalysis(incidentId, { signal: controller.signal }),
+        api.getIncidentGovernance(incidentId, { signal: controller.signal }),
       ]);
-      if (!controller.signal.aborted) {
-        setEvidenceList(evRes || []);
-        setEntitiesList(entRes || []);
-        setMitreList(mitRes || []);
+
+      if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
+
+      const errors = {};
+      const extract = (res, fallback, key) => {
+        if (res.status === 'fulfilled') return res.value ?? fallback;
+        if (res.reason?.name !== 'AbortError') {
+          errors[key] = res.reason?.message || `Failed to load ${key}`;
+        }
+        return fallback;
+      };
+
+      const evidence = extract(evRes, [], 'evidence');
+      setState({
+        evidence: Array.isArray(evidence) ? evidence : [],
+        entities: extract(entRes, [], 'entities') || [],
+        mitre: extract(mitRes, [], 'mitre') || [],
+        assessment: extract(assRes, null, 'assessment'),
+        analysis: extract(anRes, null, 'analysis'),
+        governance: extract(govRes, null, 'governance'),
+        errors,
+      });
+
+      if (Array.isArray(evidence) && evidence.length > 0) {
+        setFeedbackDetectorId((prev) =>
+          evidence.some((e) => e.detection_event_id === prev) ? prev : evidence[0].detection_event_id
+        );
+      } else {
+        setFeedbackDetectorId('');
       }
-    } catch (err) {
-      if (err?.name === 'AbortError') return;
-      setError(err.message || 'Failed to load investigation data.');
     } finally {
-      if (!controller.signal.aborted) {
+      if (!controller.signal.aborted && reqId === latestRequestIdRef.current) {
         setIsLoading(false);
       }
     }
@@ -67,252 +150,531 @@ export function InvestigationPage({
     };
   }, [activeIncident?.incident_id, loadInvestigationData]);
 
+  useEffect(() => {
+    const unsub = subscribeCredentialChange(() => {
+      if (abortRef.current) abortRef.current.abort();
+      if (activeIncident?.incident_id) {
+        loadInvestigationData(activeIncident.incident_id);
+      }
+    });
+    return unsub;
+  }, [activeIncident?.incident_id, loadInvestigationData]);
+
+  const sortedEvidence = useMemo(() => sortEvidenceDeterministically(state.evidence), [state.evidence]);
+  const correlation = useMemo(() => summarizeEvidenceCorrelation(sortedEvidence), [sortedEvidence]);
+  const parsedAssessment = useMemo(() => parseAssessmentDetails(state.assessment), [state.assessment]);
+  const feedbackEligibility = useMemo(() => evaluateFeedbackEligibility(sortedEvidence), [sortedEvidence]);
+
+  const parsedAnalysis = useMemo(() => {
+    const raw = state.analysis?.analysis_output;
+    if (!raw) return null;
+    if (typeof raw === 'object') return raw;
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }, [state.analysis]);
+
+  const toggleExpand = (id) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleConfirmFeedback = async () => {
+    if (!activeIncident || !feedbackDetectorId || isSubmittingFeedback) return;
+    setIsSubmittingFeedback(true);
+    setFeedbackStatus(null);
+    try {
+      const { analystName } = getApiConfig();
+      const res = await api.submitDetectorFeedback({
+        incident_id: activeIncident.incident_id,
+        detection_event_id: feedbackDetectorId,
+        outcome: feedbackOutcome,
+        analyst_id: analystName || 'SOC Analyst',
+        justification: feedbackJustification.trim(),
+      });
+      setIsConfirmOpen(false);
+      setFeedbackJustification('');
+      setFeedbackStatus({
+        type: 'success',
+        message: `Feedback recorded (${res?.outcome || feedbackOutcome}, provenance: ${res?.provenance_class || 'verified'}).`,
+      });
+      loadInvestigationData(activeIncident.incident_id);
+    } catch (err) {
+      setIsConfirmOpen(false);
+      setFeedbackStatus({
+        type: 'error',
+        message: err?.message || 'Feedback submission rejected by backend.',
+      });
+    } finally {
+      setIsSubmittingFeedback(false);
+    }
+  };
+
   if (!activeIncident) {
     return (
       <EmptyState
         title="No Incident Selected"
-        description="Select an incident from the Incidents table or Overview tab to begin forensic investigation."
+        description="Select an incident from the Incidents queue or Overview tab to begin forensic investigation."
       />
     );
   }
 
+  const partialErrorKeys = Object.keys(state.errors || {});
+
   return (
     <div className="space-y-6">
-      {/* Incident Selection and Context Banner */}
-      <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-        <div className="space-y-1 min-w-0">
-          <h2 className="text-base font-bold font-mono text-white flex flex-wrap items-center gap-2">
-            <span>{activeIncident.incident_id}</span>
+      <PageHeader
+        title={activeIncident.incident_id}
+        subtitle={`First seen: ${activeIncident.first_seen || 'Unavailable'} • Last seen: ${activeIncident.last_seen || 'Unavailable'}`}
+        badges={
+          <>
             <SeverityBadge severity={activeIncident.max_severity} />
-          </h2>
-          <p className="text-xs text-slate-400 font-mono tabular-nums">
-            First seen: {formatSafeDate(activeIncident.first_seen)} • Last seen: {formatSafeDate(activeIncident.last_seen)}
-          </p>
-        </div>
-
-        {/* Incident Switcher & Governance Route */}
-        <div className="flex flex-wrap items-center gap-2">
-          <label htmlFor="investigation-case-select" className="text-xs text-slate-400 font-mono">Switch Case:</label>
-          <select
-            id="investigation-case-select"
-            name="investigationCaseId"
-            value={activeIncident.incident_id}
-            onChange={(e) => onSelectIncident(e.target.value)}
-            aria-label="Select investigation incident"
-            className="px-3 py-1.5 text-xs bg-slate-900 border border-slate-700 rounded-lg text-white font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-          >
-            {safeIncidents.map((inc) => (
-              <option key={inc.incident_id} value={inc.incident_id}>
-                {inc.incident_id} ({inc.max_severity})
-              </option>
-            ))}
-          </select>
-          {onNavigate && (
+            <StatusBadge status={activeIncident.status} />
+            {activeIncident.governance_decision && <DecisionBadge decision={activeIncident.governance_decision} />}
+          </>
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              id="investigation-case-select"
+              value={activeIncident.incident_id}
+              onChange={(e) => onSelectIncident(e.target.value)}
+              aria-label="Select investigation incident"
+              className="px-3 py-1.5 text-xs bg-soc-panel border border-soc-border rounded-lg text-soc-textMain font-mono focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+            >
+              {safeIncidents.map((inc) => (
+                <option key={inc.incident_id} value={inc.incident_id}>
+                  {inc.incident_id} ({inc.max_severity})
+                </option>
+              ))}
+            </select>
             <button
               type="button"
-              onClick={() => onNavigate('governance')}
-              className="px-3 py-1.5 rounded-lg bg-amber-950/60 hover:bg-amber-900/60 text-amber-200 border border-amber-700/60 text-xs font-mono flex items-center gap-1.5 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
-              title="Containment actions are governed exclusively through Trust & Governance approval"
+              onClick={() => loadInvestigationData(activeIncident.incident_id)}
+              disabled={isLoading}
+              className="px-3 py-1.5 rounded-lg bg-soc-panel hover:bg-soc-border text-xs font-mono text-soc-textMain border border-soc-border flex items-center gap-1.5"
             >
-              <Scale className="w-3.5 h-3.5 text-amber-400" />
-              <span>Review in Trust &amp; Governance</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${isLoading ? 'animate-spin motion-reduce:animate-none text-cyan-400' : ''}`} />
+              <span>Refresh</span>
             </button>
-          )}
-        </div>
+            {onNavigate && (
+              <button
+                type="button"
+                onClick={() => onNavigate('governance')}
+                className="px-3 py-1.5 rounded-lg bg-amber-950/60 hover:bg-amber-900/60 text-amber-200 border border-amber-700/60 text-xs font-mono flex items-center gap-1.5"
+              >
+                <Scale className="w-3.5 h-3.5 text-amber-400" />
+                <span>Governance</span>
+              </button>
+            )}
+          </div>
+        }
+      />
+
+      {partialErrorKeys.length > 0 && (
+        <DegradedState
+          title="Partial Investigation Data Unavailable"
+          detail={`Some sub-resources failed or are unavailable: ${partialErrorKeys.map((k) => `${k} (${state.errors[k]})`).join('; ')}`}
+          onRetry={() => loadInvestigationData(activeIncident.incident_id)}
+        />
+      )}
+
+      {/* Workspace Sub-Navigation */}
+      <div role="tablist" aria-label="Investigation Workspace Sections" className="flex flex-wrap gap-2 border-b border-soc-border pb-3">
+        {WORKSPACE_TABS.map((tab) => {
+          const Icon = tab.icon;
+          const active = activeSubTab === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => setActiveSubTab(tab.id)}
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${
+                active
+                  ? 'bg-cyan-500/15 text-cyan-400 border-cyan-500/40'
+                  : 'bg-soc-card text-soc-textMuted border-soc-border hover:text-soc-textMain'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{tab.label}</span>
+            </button>
+          );
+        })}
       </div>
 
       {isLoading ? (
-        <div className="space-y-4">
-          <LoadingSkeleton count={3} type="row" />
-          <LoadingSkeleton count={4} type="table" />
-        </div>
-      ) : error ? (
-        <ErrorState
-          error={error}
-          onRetry={() => loadInvestigationData(activeIncident.incident_id)}
-          onOpenSettings={onOpenSettings}
-          title="Investigation Data Fetch Failed"
-        />
+        <LoadingSkeleton count={4} type="row" />
       ) : (
         <>
-          {/* Top Row: Correlated Entities & MITRE ATT&CK */}
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-            {/* Correlated Entities */}
-            <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                  <Users className="w-4 h-4 text-cyan-400" />
-                  Correlated Incident Entities
-                </h3>
-                <span className="text-xs font-mono tabular-nums text-slate-400">{entitiesList.length} Entities</span>
+          {/* TAB 1: Evidence & Timeline */}
+          {activeSubTab === 'evidence' && (
+            <div className="space-y-6">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <MetricCard title="Raw Detections" value={correlation.totalEvents} subtitle="Ordered by event timestamp" color="cyan" />
+                <MetricCard title="Source Event Groups" value={correlation.uniqueSourceGroups} subtitle="Grouped by (agent_id, source_event_id)" color="emerald" />
+                <MetricCard title="Overlapping Groups" value={correlation.overlappingGroups} subtitle="Multiple detections on same source" color="amber" />
+                <MetricCard title="Correlated Entities" value={state.entities.length} subtitle="Users, hosts, IPs, processes" color="purple" />
               </div>
 
-              {entitiesList.length === 0 ? (
-                <EmptyState
-                  title="No Correlated Entities"
-                  description="No user, host, IP, or process entities have been mapped to this incident."
+              {/* Entities */}
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-3">
+                <SectionHeader title="Correlated Entities" count={state.entities.length} icon={Users} />
+                {state.entities.length === 0 ? (
+                  <EmptyState title="No Correlated Entities" description="No user, host, IP, or process entities mapped." />
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {state.entities.map((ent, idx) => (
+                      <div key={idx} className="px-3 py-1.5 rounded-lg bg-soc-panel border border-soc-border flex items-center gap-2 text-xs font-mono">
+                        <span className="text-[10px] uppercase font-bold text-cyan-400">{ent.entity_type}</span>
+                        <span className="text-soc-textMain font-semibold">{ent.entity_value}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Evidence Timeline */}
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+                <SectionHeader
+                  title="Durable Evidence Timeline"
+                  subtitle="Sorted deterministically by original observation timestamp, then detection_event_id (not arrival order)."
+                  count={sortedEvidence.length}
+                  icon={Clock}
+                />
+
+                {sortedEvidence.length === 0 ? (
+                  <EmptyState title="No Evidence Events" description="No detection events are bound to this incident." />
+                ) : (
+                  <div className="space-y-3">
+                    {sortedEvidence.map((ev) => {
+                      const isExpanded = expandedIds.has(ev.detection_event_id);
+                      const prov = classifyEvidenceProvenance(ev);
+                      const inner = ev.evidence && typeof ev.evidence === 'object' ? ev.evidence : {};
+                      const detectorRev = inner.detector_revision || inner.rules_digest || 'Unavailable';
+                      const channel = inner.channel || inner.log_name || 'Unavailable';
+
+                      return (
+                        <div key={ev.detection_event_id} className="p-4 rounded-xl bg-soc-panel border border-soc-border space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <SeverityBadge severity={ev.severity} />
+                              <span className="font-mono text-xs font-bold text-soc-textMain">{ev.detection_type}</span>
+                              <ProvenanceBadge origin={prov} />
+                              <span className="text-[11px] font-mono text-cyan-400">
+                                Conf: {formatScorePercent(ev.confidence) || 'Unavailable'}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleExpand(ev.detection_event_id)}
+                                aria-expanded={isExpanded}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-soc-card border border-soc-border text-[11px] font-mono text-soc-textMain"
+                              >
+                                {isExpanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+                                <span>{isExpanded ? 'Hide Details' : 'Details'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setActiveJson({ title: `Detection ${ev.detection_event_id}`, data: ev })}
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-soc-card border border-soc-border text-[11px] font-mono text-soc-textMain"
+                              >
+                                <FileCode className="w-3 h-3 text-cyan-400" />
+                                <span>JSON</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-[11px] font-mono text-soc-textMuted">
+                            <div>Event Time: <Timestamp value={ev.timestamp} mode="utc" /></div>
+                            <div>Agent / Host: <span className="text-soc-textMain">{ev.hostname} ({ev.agent_id})</span></div>
+                            <div>Detector: <span className="text-soc-textMain">{ev.detector_name} v{ev.detector_version || '1.0.0'}</span></div>
+                            <div>Source Event ID: <span className="text-soc-textSecondary break-all">{ev.source_event_id || 'Unavailable'}</span></div>
+                            <div>Channel: <span className="text-soc-textSecondary">{channel}</span></div>
+                            <div>Revision: <span className="text-soc-textSecondary">{String(detectorRev).slice(0, 16)}</span></div>
+                          </div>
+
+                          {isExpanded && (
+                            <pre className="p-3 rounded-lg bg-soc-card border border-soc-border text-[11px] font-mono text-soc-textSecondary overflow-x-auto whitespace-pre-wrap break-words">
+                              {JSON.stringify(inner, null, 2)}
+                            </pre>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: Trust & Risk Assessment */}
+          {activeSubTab === 'assessment' && (
+            <div className="space-y-6">
+              {!parsedAssessment ? (
+                <UnavailableState
+                  title="Assessment Unavailable"
+                  statusCode={state.errors.assessment ? 'UNAVAILABLE' : 'PENDING'}
+                  reason={state.errors.assessment || 'Trust and Risk assessment has not yet been generated for this incident.'}
                 />
               ) : (
-                <div className="flex flex-wrap gap-2">
-                  {entitiesList.map((ent, idx) => (
-                    <div
-                      key={idx}
-                      className="px-3 py-1.5 rounded-lg bg-slate-900/90 border border-slate-700/70 flex items-center gap-2 text-xs font-mono group hover:border-slate-500 transition-colors"
-                    >
-                      <span className="text-[10px] uppercase font-bold text-cyan-400 bg-cyan-950 px-1 py-0.5 rounded border border-cyan-800/40">
-                        {ent.entity_type}
-                      </span>
-                      <span className="text-white font-semibold">{ent.entity_value}</span>
-                      {onNavigate && (
-                        <button
-                          type="button"
-                          onClick={() => onNavigate('governance')}
-                          title="Mitigation actions are governed strictly through Trust & Governance approval"
-                          className="ml-1 px-1.5 py-0.5 rounded bg-amber-950/60 hover:bg-amber-900/60 border border-amber-800/60 text-amber-300 hover:text-white text-[10px] flex items-center gap-1 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                        >
-                          <Scale className="w-2.5 h-2.5 text-amber-400" />
-                          <span>Govern</span>
-                        </button>
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                    <MetricCard
+                      title="Trust Score"
+                      value={parsedAssessment.trustScore !== null ? formatScorePercent(parsedAssessment.trustScore) : null}
+                      subtitle={`Formula: ${parsedAssessment.trustFormulaVersion}`}
+                      color="emerald"
+                    />
+                    <MetricCard
+                      title="Risk Score"
+                      value={parsedAssessment.riskScore !== null ? formatScorePercent(parsedAssessment.riskScore) : null}
+                      subtitle={`Formula: ${parsedAssessment.formulaVersion}`}
+                      color="rose"
+                    />
+                    <MetricCard
+                      title="Independent Evidence (n)"
+                      value={parsedAssessment.deduplicatedEvidenceCount}
+                      subtitle={`Raw detections: ${parsedAssessment.rawDetectionCount ?? 'Unavailable'}`}
+                      color="cyan"
+                    />
+                    <MetricCard
+                      title="MITRE Diversity (d)"
+                      value={parsedAssessment.rawFactorInputs?.Distinct_C_Count ?? null}
+                      subtitle={`C_effective: ${parsedAssessment.rawFactorInputs?.C_effective ?? 'Unavailable'}`}
+                      color="purple"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                    <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-3 text-xs font-mono">
+                      <SectionHeader title="Backend Assessment Snapshot" icon={ShieldCheck} />
+                      <div className="flex justify-between py-1 border-b border-soc-border">
+                        <span className="text-soc-textMuted">Assessment Status:</span>
+                        <span className="text-soc-textMain">{parsedAssessment.status}</span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-soc-border">
+                        <span className="text-soc-textMuted">Input Policy Revision:</span>
+                        <span className="text-soc-textMain">{parsedAssessment.inputPolicyRevision}</span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-soc-border">
+                        <span className="text-soc-textMuted">Overlap Groups:</span>
+                        <span className="text-soc-textMain">{parsedAssessment.overlapGroups.length}</span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-soc-border">
+                        <span className="text-soc-textMuted">Confidence Coverage:</span>
+                        <span className="text-soc-textMain">
+                          {parsedAssessment.confidenceCoverage !== null ? formatScorePercent(parsedAssessment.confidenceCoverage) : 'Unavailable'}
+                        </span>
+                      </div>
+                      <div className="flex justify-between py-1 border-b border-soc-border">
+                        <span className="text-soc-textMuted">Normalized Severity (S):</span>
+                        <span className="text-soc-textMain">
+                          {parsedAssessment.rawFactorInputs?.S || 'Unavailable'} ({parsedAssessment.rawFactorInputs?.S_normalized ?? 'Unavailable'})
+                        </span>
+                      </div>
+                      {parsedAssessment.missingnessReasons.length > 0 && (
+                        <div className="p-2.5 rounded bg-amber-950/30 border border-amber-700/50 text-amber-200">
+                          Warnings: {parsedAssessment.missingnessReasons.join(', ')}
+                        </div>
                       )}
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
 
-            {/* MITRE ATT&CK Mapping */}
-            <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                  <Crosshair className="w-4 h-4 text-rose-400" />
-                  MITRE ATT&CK Threat Mapping
-                </h3>
-                <span className="text-xs font-mono tabular-nums text-slate-400">{mitreList.length} Techniques</span>
-              </div>
-
-              {mitreList.length === 0 ? (
-                <EmptyState
-                  title="No MITRE Techniques Mapped"
-                  description="Threat context worker has not yet associated MITRE ATT&CK tactics with this evidence."
-                />
-              ) : (
-                <div className="space-y-2">
-                  {mitreList.map((m) => (
-                    <div
-                      key={m.context_id}
-                      className="p-3 rounded-lg bg-slate-900/80 border border-slate-800 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex items-center gap-2">
-                          <span className="font-mono text-xs font-bold text-rose-400 bg-rose-950/60 px-2 py-0.5 rounded border border-rose-800/50">
-                            {m.technique_id}
-                          </span>
-                          <span className="text-slate-200 font-medium">{m.technique_name}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 font-mono flex items-center gap-2">
-                          <span>Tactic: {m.tactic}</span>
-                          <span>•</span>
-                          <span>Method: {m.mapping_method}</span>
-                          <span>•</span>
-                          <span>v{m.mitre_version}</span>
-                        </div>
+                    <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-3 text-xs">
+                      <SectionHeader title="Implemented Formulas & Transparency" icon={Info} />
+                      <div className="p-3 rounded-lg bg-soc-panel border border-soc-border font-mono space-y-1.5">
+                        <p className="text-emerald-400">{TRUST_RISK_FORMULAS.trustEquation}</p>
+                        <p className="text-rose-400">{TRUST_RISK_FORMULAS.riskEquation}</p>
                       </div>
+                      <ul className="space-y-1 text-soc-textSecondary list-disc list-inside">
+                        {TRUST_RISK_FORMULAS.disclaimers.map((d, i) => (
+                          <li key={i}>{d}</li>
+                        ))}
+                      </ul>
                     </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Evidence Timeline */}
-          <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-              <div>
-                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-cyan-400" />
-                  Durable Evidence Timeline
-                </h3>
-                <p className="text-xs text-slate-400">Sequence of raw normalized detection events associated with this incident</p>
-              </div>
-              <span className="text-xs font-mono tabular-nums text-slate-400">{evidenceList.length} Events</span>
-            </div>
-
-            {evidenceList.length === 0 ? (
-              <EmptyState
-                title="No Evidence Events"
-                description="No detection events are bound to this incident record."
-              />
-            ) : (
-              <div className="space-y-3">
-                {evidenceList.map((ev, i) => (
-                  <div
-                    key={ev.detection_event_id || i}
-                    className="p-4 rounded-xl bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition-colors space-y-2.5"
-                  >
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono text-xs tabular-nums text-slate-400 bg-slate-800 px-2 py-0.5 rounded">
-                          #{i + 1}
-                        </span>
-                        <span className="font-mono text-xs font-bold text-cyan-300">
-                          {ev.detector_name || ev.detection_type}
-                        </span>
-                        <SeverityBadge severity={ev.severity} />
-                        <OsBadge os={ev.os} />
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-3 text-xs font-mono tabular-nums text-slate-400">
-                        <span>Confidence: <strong className="text-cyan-300">{formatScorePercent(ev?.confidence) ?? 'Unavailable'}</strong></span>
-                        <span>•</span>
-                        <span>{formatSafeDate(ev?.timestamp)}</span>
-                        <button
-                          type="button"
-                          onClick={() => setActiveJson({ title: `Evidence Event: ${ev.detection_event_id}`, data: ev })}
-                          className="p-1.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-400 border border-slate-700 flex items-center gap-1 text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
-                          title="View raw normalized event JSON"
-                        >
-                          <FileCode className="w-3.5 h-3.5" />
-                          <span>JSON</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs font-mono pt-2 border-t border-slate-800/60 text-slate-300">
-                      <div>
-                        <span className="text-slate-400 block text-[10px]">EVENT ID:</span>
-                        <span className="text-slate-200 truncate block" title={ev.detection_event_id}>{ev.detection_event_id}</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block text-[10px]">AGENT / HOST:</span>
-                        <span className="text-slate-200">{ev.agent_id} ({ev.hostname})</span>
-                      </div>
-                      <div>
-                        <span className="text-slate-400 block text-[10px]">SOURCE EVENT ID:</span>
-                        <span className="text-slate-200">{ev.source_event_id}</span>
-                      </div>
-                    </div>
-
-                    {/* Evidence attributes preview */}
-                    {ev.evidence && Object.keys(ev.evidence).length > 0 && (
-                      <div className="p-2.5 rounded bg-black/40 border border-slate-800 text-[11px] font-mono text-emerald-400/90 overflow-x-auto">
-                        <span className="text-slate-400 text-[10px] block mb-1">EVIDENCE PAYLOAD PREVIEW:</span>
-                        <pre className="whitespace-pre-wrap break-all">{JSON.stringify(ev.evidence, null, 2)}</pre>
-                      </div>
-                    )}
                   </div>
-                ))}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* TAB 3: MITRE & AI Reasoning */}
+          {activeSubTab === 'mitre-ai' && (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+                <SectionHeader title="Authoritative MITRE ATT&CK Mappings" count={state.mitre.length} icon={Crosshair} />
+                {state.mitre.length === 0 ? (
+                  <UnavailableState
+                    title="UNMAPPED"
+                    statusCode="NO AUTHORITATIVE TECHNIQUE"
+                    reason="No evidence predicates satisfied an authoritative ATT&CK mapping. UNMAPPED does not imply benign."
+                  />
+                ) : (
+                  <div className="space-y-2.5">
+                    {state.mitre.map((m) => (
+                      <div key={m.context_id} className="p-3 rounded-lg bg-soc-panel border border-soc-border text-xs space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-bold text-rose-400">{m.technique_id}</span>
+                          <span className="font-semibold text-soc-textMain">{m.technique_name}</span>
+                        </div>
+                        <p className="font-mono text-[11px] text-soc-textMuted">
+                          Tactic: {m.tactic} • Method: {m.mapping_method} • {m.mitre_version}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+                <SectionHeader title="AI Reasoning & Verification (Advisory)" icon={BrainCircuit} />
+                {!parsedAnalysis ? (
+                  <UnavailableState
+                    title="Reasoning Unavailable"
+                    reason={state.errors.analysis || 'No multi-agent reasoning output recorded for this incident.'}
+                  />
+                ) : (
+                  <div className="space-y-3 text-xs">
+                    <div className="p-3 rounded-lg bg-soc-panel border border-soc-border font-mono flex flex-wrap gap-3">
+                      <span>Verified: <strong className="text-emerald-400">{parsedAnalysis.verified_claims?.length || 0}</strong></span>
+                      <span>Rejected: <strong className="text-rose-400">{parsedAnalysis.rejected_claims?.length || 0}</strong></span>
+                      <span>Unsupported: <strong className="text-amber-400">{parsedAnalysis.unsupported_claims?.length || 0}</strong></span>
+                    </div>
+                    <p className="text-soc-textMuted">
+                      LLM claims and proposed MITRE tags remain advisory only and cannot override authoritative Trust, Risk, or Governance decisions.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => onNavigate && onNavigate('ml-intelligence')}
+                      className="px-3 py-1.5 rounded-lg bg-soc-panel hover:bg-soc-border border border-soc-border text-xs font-mono text-cyan-400"
+                    >
+                      Open Full AI &amp; ML Workspace
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: Analyst Feedback */}
+          {activeSubTab === 'feedback' && (
+            <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4 max-w-2xl">
+              <SectionHeader
+                title="Detector Outcome Feedback"
+                subtitle="POST /api/v1/governance/detector-feedback (advisory reliability ledger; never alters containment directly)"
+                icon={MessageSquarePlus}
+              />
+
+              <div className={`p-3 rounded-lg border text-xs flex items-start gap-2 ${
+                feedbackEligibility.eligibleForOperationalFeedback
+                  ? 'bg-emerald-950/30 border-emerald-700/50 text-emerald-200'
+                  : 'bg-amber-950/30 border-amber-700/50 text-amber-200'
+              }`}>
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-mono font-bold block">Provenance Class: {feedbackEligibility.provenanceClass}</span>
+                  <span>{feedbackEligibility.reason}</span>
+                </div>
+              </div>
+
+              {feedbackStatus && (
+                <div role="status" className={`p-3 rounded-lg border text-xs font-mono ${
+                  feedbackStatus.type === 'success'
+                    ? 'bg-emerald-950/40 border-emerald-700 text-emerald-300'
+                    : 'bg-rose-950/40 border-rose-700 text-rose-300'
+                }`}>
+                  {feedbackStatus.message}
+                </div>
+              )}
+
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label htmlFor="fb-detector-select" className="block font-medium text-soc-textSecondary mb-1">Detection Event</label>
+                  <select
+                    id="fb-detector-select"
+                    value={feedbackDetectorId}
+                    onChange={(e) => setFeedbackDetectorId(e.target.value)}
+                    className="w-full px-3 py-2 bg-soc-panel border border-soc-border rounded-lg text-soc-textMain font-mono"
+                  >
+                    {sortedEvidence.map((ev) => (
+                      <option key={ev.detection_event_id} value={ev.detection_event_id}>
+                        {ev.detector_name} ({ev.detection_type}) — {ev.detection_event_id.slice(0, 12)}...
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="fb-outcome-select" className="block font-medium text-soc-textSecondary mb-1">Outcome Label</label>
+                  <select
+                    id="fb-outcome-select"
+                    value={feedbackOutcome}
+                    onChange={(e) => setFeedbackOutcome(e.target.value)}
+                    className="w-full px-3 py-2 bg-soc-panel border border-soc-border rounded-lg text-soc-textMain font-mono"
+                  >
+                    <option value="TP">TP (True Positive)</option>
+                    <option value="FP">FP (False Positive)</option>
+                    <option value="INCONCLUSIVE">INCONCLUSIVE</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="fb-justification" className="block font-medium text-soc-textSecondary mb-1">Justification *</label>
+                  <textarea
+                    id="fb-justification"
+                    rows={3}
+                    value={feedbackJustification}
+                    onChange={(e) => setFeedbackJustification(e.target.value)}
+                    placeholder="Document observed evidence supporting this adjudication..."
+                    className="w-full px-3 py-2 bg-soc-panel border border-soc-border rounded-lg text-soc-textMain font-mono"
+                  />
+                </div>
+
+                <p className="text-[11px] text-soc-textMuted">
+                  Attribution uses configured <span className="font-mono">SHARED_TOKEN_PRINCIPAL</span> and does not prove independent human reviewer identity.
+                </p>
+
+                <button
+                  type="button"
+                  disabled={!feedbackDetectorId || !feedbackJustification.trim() || isSubmittingFeedback}
+                  onClick={() => setIsConfirmOpen(true)}
+                  className="soc-btn-primary px-4 py-2 rounded-lg bg-cyan-700 hover:bg-cyan-800 disabled:opacity-50 text-white font-mono text-xs font-semibold"
+                >
+                  Submit Feedback
+                </button>
+              </div>
+            </div>
+          )}
         </>
       )}
 
-      {/* JSON Viewer Modal */}
-      <JsonModal
-        isOpen={Boolean(activeJson)}
-        onClose={() => setActiveJson(null)}
-        title={activeJson?.title}
-        data={activeJson?.data}
+      {activeJson && (
+        <JsonModal
+          isOpen={Boolean(activeJson)}
+          onClose={() => setActiveJson(null)}
+          title={activeJson.title}
+          data={activeJson.data}
+        />
+      )}
+
+      <ConfirmationDialog
+        isOpen={isConfirmOpen}
+        title="Confirm Detector Feedback Submission"
+        description={`Submit ${feedbackOutcome} for detection ${feedbackDetectorId}? Backend provenance and SHARED_TOKEN_PRINCIPAL checks remain authoritative.`}
+        confirmLabel="Confirm Submission"
+        variant="info"
+        isBusy={isSubmittingFeedback}
+        onConfirm={handleConfirmFeedback}
+        onCancel={() => !isSubmittingFeedback && setIsConfirmOpen(false)}
       />
     </div>
   );

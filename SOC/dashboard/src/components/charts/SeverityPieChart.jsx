@@ -5,14 +5,34 @@ const CustomTooltip = ({ active, payload }) => {
   if (active && payload && payload.length) {
     const d = payload[0];
     return (
-      <div className="bg-slate-900 border border-slate-700 px-3 py-1.5 rounded text-xs font-mono tabular-nums">
+      <div className="bg-soc-surface border border-soc-border px-3 py-1.5 rounded text-xs font-mono tabular-nums shadow-lg">
         <span style={{ color: d.payload.color }} className="font-semibold">{d.name}: </span>
-        <span className="text-white font-bold">{d.value}</span>
+        <span className="text-soc-textMain font-bold">{d.value}</span>
       </div>
     );
   }
   return null;
 };
+
+const renderLegend = ({ payload = [] }) => (
+  <ul className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-2">
+    {payload.map((entry, idx) => (
+      <li key={entry.value || idx} className="recharts-legend-item inline-flex items-center gap-1.5">
+        <span
+          className="inline-block w-2.5 h-2.5 rounded-sm shrink-0"
+          style={{ backgroundColor: entry.color }}
+          aria-hidden="true"
+        />
+        <span
+          className="recharts-legend-item-text text-xs font-medium text-soc-textSecondary"
+          style={{ color: 'var(--soc-text-secondary)' }}
+        >
+          {entry.value}
+        </span>
+      </li>
+    ))}
+  </ul>
+);
 
 export function SeverityPieChart({ incidents = [] }) {
   const data = useMemo(() => {
@@ -39,7 +59,7 @@ export function SeverityPieChart({ incidents = [] }) {
 
   if (data.length === 0) {
     return (
-      <div className="h-48 flex items-center justify-center text-xs text-slate-400 font-mono">
+      <div className="h-48 flex items-center justify-center text-xs text-soc-textMuted font-mono">
         No active incident severity data
       </div>
     );
@@ -60,14 +80,14 @@ export function SeverityPieChart({ incidents = [] }) {
             isAnimationActive={false}
           >
             {data.map((entry, index) => (
-              <Cell key={`cell-${index}`} fill={entry.color} stroke="#0f172a" strokeWidth={2} />
+              <Cell key={`cell-${index}`} fill={entry.color} stroke="var(--soc-chart-stroke)" strokeWidth={2} />
             ))}
           </Pie>
           <Tooltip content={<CustomTooltip />} />
           <Legend
             verticalAlign="bottom"
             height={36}
-            formatter={(value) => <span className="text-xs text-slate-300 font-medium">{value}</span>}
+            content={renderLegend}
           />
         </PieChart>
       </ResponsiveContainer>

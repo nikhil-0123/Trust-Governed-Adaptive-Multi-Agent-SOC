@@ -20,19 +20,21 @@ import {
   Activity,
   Workflow
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, subscribeCredentialChange } from '../api/client';
 import { StatusBadge, SeverityBadge } from '../components/common/Badges';
 import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
 import { JsonModal } from '../components/common/JsonModal';
 import { formatScorePercent } from '../utils/governanceState';
+import { deriveLlmServiceState } from '../utils/mlIntelligence';
 
 export function AnalysisPage({
   incidents = [],
   selectedIncidentId,
   onSelectIncident,
-  onOpenSettings
+  onOpenSettings,
+  reasoningHealth = null
 }) {
   const [analysis, setAnalysis] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -65,6 +67,15 @@ export function AnalysisPage({
     } finally {
       if (!controller.signal.aborted) setIsLoading(false);
     }
+  }, []);
+
+  useEffect(() => {
+    const unsubscribe = subscribeCredentialChange(() => {
+      if (abortRef.current) abortRef.current.abort();
+      setAnalysis(null);
+      setError(null);
+    });
+    return unsubscribe;
   }, []);
 
   useEffect(() => {
@@ -137,6 +148,10 @@ export function AnalysisPage({
     : isMockFallback
       ? 'Mock Fallback'
       : 'Deterministic Mock';
+  const llmState = useMemo(
+    () => deriveLlmServiceState(reasoningHealth, analysis, parsedOutput),
+    [reasoningHealth, analysis, parsedOutput]
+  );
 
   // Filtered claims based on tab and search
   const filteredClaims = useMemo(() => {
@@ -220,6 +235,34 @@ export function AnalysisPage({
 
   return (
     <div className="space-y-6">
+      {/* LLM Service Health vs Incident Reasoning Status */}
+      <div className="p-4 rounded-xl bg-soc-card border border-soc-border grid grid-cols-1 md:grid-cols-4 gap-3 text-xs font-mono">
+        <div className="p-2.5 rounded-lg bg-soc-panel border border-soc-border">
+          <div className="text-[10px] text-soc-text-muted uppercase">Configured Provider / Model</div>
+          <div className="text-soc-text-main font-semibold mt-0.5">
+            {llmState.configuredProvider} / {llmState.preferredModel || 'Unavailable'}
+          </div>
+        </div>
+        <div className="p-2.5 rounded-lg bg-soc-panel border border-soc-border">
+          <div className="text-[10px] text-soc-text-muted uppercase">Service Reachability</div>
+          <div className={`font-semibold mt-0.5 ${llmState.serviceReachable ? 'text-emerald-600 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-300'}`}>
+            {llmState.serviceReachable ? 'LLM SERVICE REACHABLE' : 'LLM SERVICE UNREACHABLE'}
+          </div>
+        </div>
+        <div className="p-2.5 rounded-lg bg-soc-panel border border-soc-border">
+          <div className="text-[10px] text-soc-text-muted uppercase">Incident Reasoning State</div>
+          <div className="text-cyan-600 dark:text-cyan-300 font-semibold mt-0.5">
+            {llmState.reasoningStatus}
+          </div>
+        </div>
+        <div className="p-2.5 rounded-lg bg-soc-panel border border-soc-border">
+          <div className="text-[10px] text-soc-text-muted uppercase">Verification & Authority</div>
+          <div className="text-soc-text-secondary mt-0.5 tabular-nums">
+            {llmState.verifiedCount} verified / {llmState.contradictedCount} contradicted / {llmState.insufficientCount} insufficient (Advisory Only)
+          </div>
+        </div>
+      </div>
+
       {/* Top Banner & Incident Selector */}
       <div className="p-4 rounded-xl bg-soc-card border border-soc-border flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
         <div className="min-w-0">
@@ -297,7 +340,7 @@ export function AnalysisPage({
             <button
               type="button"
               onClick={() => loadAnalysis(activeIncident.incident_id)}
-              className="px-4 py-2 text-xs font-mono rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
+              className="soc-btn-primary px-4 py-2 text-xs font-mono rounded-lg bg-cyan-700 hover:bg-cyan-800 text-white font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 active:scale-[0.98]"
             >
               Poll Assessment State
             </button>
@@ -546,7 +589,7 @@ export function AnalysisPage({
                   type="button"
                   aria-pressed={claimTab === 'all'}
                   onClick={() => setClaimTab('all')}
-                  className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'all' ? 'bg-cyan-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
+                  className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'all' ? 'soc-btn-primary bg-cyan-700 text-white font-semibold' : 'text-soc-textSecondary hover:text-soc-textMain'}`}
                 >
                   All Claims ({allCandidateClaims.length})
                 </button>
@@ -554,7 +597,7 @@ export function AnalysisPage({
                   type="button"
                   aria-pressed={claimTab === 'verified'}
                   onClick={() => setClaimTab('verified')}
-                  className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'verified' ? 'bg-emerald-600 text-white font-semibold' : 'text-slate-400 hover:text-slate-200'}`}
+                  className={`px-3 py-1 rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 ${claimTab === 'verified' ? 'soc-btn-approve bg-emerald-700 text-white font-semibold' : 'text-soc-textSecondary hover:text-soc-textMain'}`}
                 >
                   Verified ({verifiedClaims.length})
                 </button>
