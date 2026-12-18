@@ -39,6 +39,10 @@ class TestW3BGovernanceLifecycleAndBinding(unittest.TestCase):
 
         self.t0 = datetime(2026, 12, 17, 10, 0, 0, tzinfo=timezone.utc)
         self.clock_now = self.t0
+        # API requests must use the worker's test clock, including across threads.
+        api_clock = patch("app.main._utc_now", side_effect=lambda: self.clock_now)
+        api_clock.start()
+        self.addCleanup(api_clock.stop)
 
     def tearDown(self):
         app_main.governance_worker = self._orig_gov_worker

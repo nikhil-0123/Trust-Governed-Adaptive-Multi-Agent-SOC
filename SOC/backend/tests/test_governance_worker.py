@@ -1,4 +1,6 @@
 import unittest
+from contextlib import nullcontext
+from unittest.mock import Mock, patch
 import sqlite3
 import json
 import time
@@ -99,6 +101,145 @@ class TestGovernanceWorker(unittest.TestCase):
 
             dec_row = conn.execute("SELECT decision, reason FROM governance_decisions WHERE decision_id = ?", (row["decision_id"],)).fetchone()
             self.assertEqual(dec_row["decision"], "AUTO_APPROVE", dec_row["reason"])
+
+    def test_w8g_waits_for_matching_analysis_then_decides_once(self):
+        self._setup_scenario(max_severity="HIGH")
+        with database.get_db_connection() as conn:
+            conn.execute("""
+                INSERT INTO assessments
+                SELECT 'ass2', incident_id, trust_score, risk_score, status, formula_version,
+                       config_version, input_snapshot, trust_explanation, risk_explanation, created_at
+                FROM assessments WHERE assessment_id='ass1'
+            """)
+            conn.execute("UPDATE incidents SET latest_assessment_id='ass2'")
+            conn.commit()
+
+        with patch("app.response_bridge.dispatch_governed_response") as dispatch:
+            self.worker.run_once()
+            with database.get_db_connection() as conn:
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_state").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions").fetchone()[0], 0)
+                conn.execute("""
+                    INSERT INTO analyses
+                    SELECT 'ana2', incident_id, 'ass2', assessment_snapshot, status,
+                           model_provenance, prompt_versions, analysis_output, created_at
+                    FROM analyses WHERE analysis_id='ana1'
+                """)
+                conn.execute("UPDATE incidents SET latest_analysis_id='ana2'")
+                conn.commit()
+
+            self.worker.run_once()
+            self.worker.run_once()
+            dispatch.assert_not_called()
+        with database.get_db_connection() as conn:
+            rows = conn.execute("""
+                SELECT gs.status, gs.approval_status, gd.assessment_id, gd.analysis_id
+                FROM governance_state gs JOIN governance_decisions gd ON gs.decision_id=gd.decision_id
+            """).fetchall()
+            self.assertEqual([tuple(r) for r in rows], [("DECIDED", "PENDING", "ass2", "ana2")])
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions").fetchone()[0], 1)
+
+    def test_w8g_direct_evaluation_rejects_wrong_parent(self):
+        self._setup_scenario()
+        with database.get_db_connection() as conn:
+            conn.execute("UPDATE analyses SET assessment_id='old' WHERE analysis_id='ana1'")
+            conn.commit()
+            with self.assertRaises(ValueError):
+                self.worker._process_incident(conn, "inc1", "ass1", "ana1")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions").fetchone()[0], 0)
+
+    def test_w8g_cross_incident_pointers_cannot_be_claimed(self):
+        self._setup_scenario()
+        self._setup_scenario(incident_id="inc2", assessment_id="ass2", analysis_id="ana2")
+        with database.get_db_connection() as conn:
+            conn.execute("UPDATE incidents SET latest_assessment_id='ass2', latest_analysis_id='ana2' WHERE incident_id='inc1'")
+            conn.commit()
+        self.worker.run_once()
+        with database.get_db_connection() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_state WHERE incident_id='inc1'").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions WHERE incident_id='inc1'").fetchone()[0], 0)
+
+    def test_w8g_pointer_moves_after_discovery_before_claim(self):
+        self._setup_scenario()
+        with database.get_db_connection() as conn:
+            # Same connection, just before the claim statement runs. Avoid sleeps and timing assumptions.
+            original = conn.execute
+            changed = False
+
+            def move(sql, *args):
+                nonlocal changed
+                if not changed and "INSERT INTO governance_state" in sql:
+                    changed = True
+                    original("UPDATE incidents SET latest_assessment_id=NULL")
+                return original(sql, *args)
+
+            wrapper = Mock(wraps=conn)
+            wrapper.execute.side_effect = move
+            with patch("app.governance_worker.get_db_connection", return_value=nullcontext(wrapper)):
+                self.worker.run_once()
+            self.assertTrue(changed)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_state").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions").fetchone()[0], 0)
+
+    def test_w8g_reclaims_mixed_pair_without_stale_timeout(self):
+        self._setup_scenario(max_severity="HIGH")
+        with database.get_db_connection() as conn:
+            conn.execute("""
+                INSERT INTO governance_state
+                    (incident_id,assessment_id,analysis_id,status,approval_status,attempts,updated_at)
+                VALUES ('inc1','old','ana1','PROCESSING','NOT_REQUIRED',3,CURRENT_TIMESTAMP)
+            """)
+            conn.commit()
+        self.worker.run_once()
+        with database.get_db_connection() as conn:
+            row = conn.execute("SELECT status,assessment_id,analysis_id,attempts FROM governance_state").fetchone()
+            self.assertEqual(tuple(row), ("DECIDED", "ass1", "ana1", 1))
+
+    def test_w8g_nonduplicate_integrity_failure_is_recorded(self):
+        self._setup_scenario(max_severity="HIGH")
+        with database.get_db_connection() as conn:
+            conn.execute("""
+                CREATE TRIGGER reject_insert BEFORE INSERT ON governance_decisions
+                BEGIN SELECT RAISE(ABORT, 'forced nonduplicate failure'); END
+            """)
+            conn.commit()
+        self.worker.run_once()
+        with database.get_db_connection() as conn:
+            row = conn.execute("SELECT status,last_error FROM governance_state").fetchone()
+            self.assertEqual(row["status"], "FAILED")
+            self.assertIn("forced nonduplicate failure", row["last_error"])
+
+    def test_w8g_late_failure_cannot_fail_replacement_claim(self):
+        self._setup_scenario(max_severity="HIGH")
+
+        def replace_then_fail(conn, *args):
+            conn.execute("UPDATE governance_state SET assessment_id='ass2', analysis_id='ana2'")
+            conn.commit()
+            raise ValueError("obsolete failure")
+
+        with patch.object(self.worker, "_process_incident", side_effect=replace_then_fail):
+            self.worker.run_once()
+        with database.get_db_connection() as conn:
+            row = conn.execute("SELECT status,assessment_id,analysis_id,last_error FROM governance_state").fetchone()
+            self.assertEqual(tuple(row), ("PROCESSING", "ass2", "ana2", None))
+
+    def test_w8g_duplicate_recovery_requires_current_pair(self):
+        self._setup_scenario(max_severity="HIGH")
+        self.worker.run_once()
+        with database.get_db_connection() as conn:
+            decision_id = conn.execute("SELECT decision_id FROM governance_decisions").fetchone()[0]
+            conn.execute("UPDATE governance_state SET status='PROCESSING', decision_id=NULL")
+            conn.execute("UPDATE incidents SET latest_analysis_id=NULL")
+            conn.commit()
+            self.worker._process_incident(conn, "inc1", "ass1", "ana1")
+            self.assertIsNone(conn.execute("SELECT decision_id FROM governance_state").fetchone()[0])
+
+            conn.execute("UPDATE incidents SET latest_analysis_id='ana1'")
+            conn.commit()
+            self.worker._process_incident(conn, "inc1", "ass1", "ana1")
+            row = conn.execute("SELECT status,decision_id FROM governance_state").fetchone()
+            self.assertEqual(tuple(row), ("DECIDED", decision_id))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM governance_decisions").fetchone()[0], 1)
 
     def test_ab_race_analysis(self):
         self._setup_scenario(analysis_id="ana_a")

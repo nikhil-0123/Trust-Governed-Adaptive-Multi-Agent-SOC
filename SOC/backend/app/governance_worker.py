@@ -165,16 +165,23 @@ class GovernanceWorker(threading.Thread):
             now_iso = now_dt.astimezone(timezone.utc).isoformat()
             stale_window = f"-{int(self.stale_timeout)} seconds"
             
-            # Find eligible incidents by looking at the incidents table latest pointers.
+            # Assessment and analysis advance in separate transactions. A new
+            # assessment must wait for its own analysis, even on the same incident.
             cursor = conn.execute("""
                 SELECT i.incident_id, i.latest_assessment_id, i.latest_analysis_id, 
                        gs.status, gs.updated_at
                 FROM incidents i
+                JOIN assessments s ON s.incident_id = i.incident_id
+                                  AND s.assessment_id = i.latest_assessment_id
+                JOIN analyses a ON a.incident_id = i.incident_id
+                               AND a.assessment_id = s.assessment_id
+                               AND a.analysis_id = i.latest_analysis_id
                 LEFT JOIN governance_state gs ON i.incident_id = gs.incident_id
                 WHERE i.latest_analysis_id IS NOT NULL
                   AND (
                       gs.status IS NULL 
                       OR gs.analysis_id != i.latest_analysis_id
+                      OR gs.assessment_id != i.latest_assessment_id
                       OR (
                           (
                               gs.status IN ('PENDING', 'FAILED')
@@ -196,16 +203,29 @@ class GovernanceWorker(threading.Thread):
                 assessment_id = row["latest_assessment_id"]
                 analysis_id = row["latest_analysis_id"]
                 
-                # 2. Atomic claim
+                # 2. Recheck the exact pair in the write statement. Another
+                # worker may have advanced either pointer since discovery.
                 try:
                     conn.execute("BEGIN TRANSACTION")
                     claim_cursor = conn.execute("""
                         INSERT INTO governance_state (incident_id, assessment_id, analysis_id, status, approval_status, attempts, updated_at)
-                        VALUES (?, ?, ?, 'PROCESSING', 'NOT_REQUIRED', 1, ?)
+                        SELECT i.incident_id, s.assessment_id, a.analysis_id, 'PROCESSING', 'NOT_REQUIRED', 1, ?
+                        FROM incidents i
+                        JOIN assessments s ON s.incident_id = i.incident_id
+                                          AND s.assessment_id = i.latest_assessment_id
+                        JOIN analyses a ON a.incident_id = i.incident_id
+                                       AND a.assessment_id = s.assessment_id
+                                       AND a.analysis_id = i.latest_analysis_id
+                        WHERE i.incident_id = ? AND s.assessment_id = ? AND a.analysis_id = ?
                         ON CONFLICT(incident_id) DO UPDATE SET
                             assessment_id = excluded.assessment_id,
                             analysis_id = excluded.analysis_id,
                             status = 'PROCESSING',
+                            decision_id = CASE
+                                WHEN governance_state.analysis_id != excluded.analysis_id
+                                  OR governance_state.assessment_id != excluded.assessment_id THEN NULL
+                                ELSE governance_state.decision_id
+                            END,
                             approval_status = CASE
                                 WHEN governance_state.analysis_id != excluded.analysis_id
                                   OR governance_state.assessment_id != excluded.assessment_id THEN 'SUPERSEDED'
@@ -217,7 +237,8 @@ class GovernanceWorker(threading.Thread):
                                 ELSE governance_state.expires_at
                             END,
                             attempts = CASE
-                                WHEN governance_state.analysis_id != excluded.analysis_id THEN 1
+                                WHEN governance_state.analysis_id != excluded.analysis_id
+                                  OR governance_state.assessment_id != excluded.assessment_id THEN 1
                                 ELSE governance_state.attempts + 1
                             END,
                             updated_at = ?
@@ -230,7 +251,7 @@ class GovernanceWorker(threading.Thread):
                                )
                                AND attempts < ?
                            )
-                    """, (incident_id, assessment_id, analysis_id, now_iso, now_iso, stale_window, self.max_retries))
+                    """, (now_iso, incident_id, assessment_id, analysis_id, now_iso, stale_window, self.max_retries))
                     
                     if claim_cursor.rowcount == 0:
                         conn.rollback()
@@ -247,17 +268,17 @@ class GovernanceWorker(threading.Thread):
                     self._process_incident(conn, incident_id, assessment_id, analysis_id)
                 except Exception as e:
                     logger.error(f"Failed processing governance for {incident_id}: {e}")
-                    self._mark_failed(conn, incident_id, str(e))
+                    self._mark_failed(conn, incident_id, assessment_id, analysis_id, str(e))
                     
-    def _mark_failed(self, conn, incident_id: str, error_msg: str):
+    def _mark_failed(self, conn, incident_id: str, assessment_id: str, analysis_id: str, error_msg: str):
         try:
             conn.execute("BEGIN TRANSACTION")
             now_iso = datetime.now(timezone.utc).isoformat()
             conn.execute("""
                 UPDATE governance_state
                 SET status = 'FAILED', last_error = ?, updated_at = ?
-                WHERE incident_id = ?
-            """, (error_msg, now_iso, incident_id))
+                WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ? AND status = 'PROCESSING'
+            """, (error_msg, now_iso, incident_id, assessment_id, analysis_id))
             conn.commit()
         except Exception as err:
             conn.rollback()
@@ -266,19 +287,23 @@ class GovernanceWorker(threading.Thread):
     def _process_incident(self, conn, incident_id: str, assessment_id: str, analysis_id: str):
         # Retrieve dependencies
         # Assessment
-        a_cursor = conn.execute("SELECT status, trust_score, risk_score, formula_version, config_version, input_snapshot FROM assessments WHERE assessment_id = ?", (assessment_id,))
+        a_cursor = conn.execute("SELECT status, trust_score, risk_score, formula_version, config_version, input_snapshot "
+                                "FROM assessments WHERE assessment_id = ? AND incident_id = ?", (assessment_id, incident_id))
         a_row = a_cursor.fetchone()
         if not a_row:
             raise ValueError("Assessment not found.")
         
         # Analysis
-        an_cursor = conn.execute("SELECT status, analysis_output FROM analyses WHERE analysis_id = ?", (analysis_id,))
+        an_cursor = conn.execute(
+            "SELECT status, analysis_output FROM analyses WHERE analysis_id = ? AND assessment_id = ? AND incident_id = ?",
+            (analysis_id, assessment_id, incident_id),
+        )
         an_row = an_cursor.fetchone()
         if not an_row:
-            raise ValueError("Analysis not found.")
+            raise ValueError("Analysis not found for this incident and assessment.")
             
-        if an_row["status"] == "FAILED" or a_row["status"] == "FAILED":
-            raise ValueError("Upstream state is FAILED.")
+        if an_row["status"] != "COMPLETED" or a_row["status"] == "FAILED":
+            raise ValueError("Upstream analysis is incomplete or assessment failed.")
             
         # Incident context
         inc_cursor = conn.execute("SELECT max_severity, status, latest_assessment_id, latest_analysis_id FROM incidents WHERE incident_id = ?", (incident_id,))
@@ -436,9 +461,10 @@ class GovernanceWorker(threading.Thread):
                 ))
             
             conn.commit()
-        except sqlite3.IntegrityError:
+        except sqlite3.IntegrityError as exc:
             conn.rollback()
-            logger.info(f"Duplicate governance processing prevented by uniqueness for {incident_id}/{assessment_id}/{analysis_id}")
+            if getattr(exc, "sqlite_errorname", None) != "SQLITE_CONSTRAINT_UNIQUE":
+                raise
             existing = conn.execute(
                 """
                 SELECT decision_id, decision, policy_version, config_version, evidence_revision, expires_at
@@ -447,6 +473,7 @@ class GovernanceWorker(threading.Thread):
                 """,
                 (incident_id, assessment_id, analysis_id),
             ).fetchone()
+            # Only an existing decision for this exact identity is idempotent.
             if existing:
                 conn.execute("BEGIN TRANSACTION")
                 conn.execute(
@@ -467,6 +494,13 @@ class GovernanceWorker(threading.Thread):
                         last_error = NULL,
                         updated_at = ?
                     WHERE incident_id = ? AND assessment_id = ? AND analysis_id = ?
+                      AND status = 'PROCESSING'
+                      AND EXISTS (
+                          SELECT 1 FROM incidents i
+                          WHERE i.incident_id = governance_state.incident_id
+                            AND i.latest_assessment_id = governance_state.assessment_id
+                            AND i.latest_analysis_id = governance_state.analysis_id
+                      )
                     """,
                     (
                         existing["decision_id"],
@@ -482,6 +516,8 @@ class GovernanceWorker(threading.Thread):
                     ),
                 )
                 conn.commit()
+            else:
+                raise
         except Exception as e:
             conn.rollback()
             raise Exception(f"Persistence error: {e}")
