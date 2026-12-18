@@ -706,6 +706,25 @@ def init_db():
             conn.execute("ALTER TABLE ml_analyst_feedback ADD COLUMN authorized_principal TEXT")
         except sqlite3.OperationalError:
             pass
+        for ml_fb_col in (
+            "provenance_class TEXT NOT NULL DEFAULT 'LEGACY_UNVERIFIED'",
+            "operational_eligible INTEGER NOT NULL DEFAULT 0",
+            "principal_assurance TEXT NOT NULL DEFAULT 'LEGACY_UNKNOWN'",
+            "evidence_eligible INTEGER NOT NULL DEFAULT 0",
+            "evidence_fingerprint TEXT",
+            "model_revision TEXT",
+            "supersedes_feedback_id TEXT",
+            "idempotency_key TEXT",
+            "status TEXT NOT NULL DEFAULT 'ACTIVE'",
+            "related_feedback_id TEXT",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE ml_analyst_feedback ADD COLUMN {ml_fb_col}")
+            except sqlite3.OperationalError:
+                pass
+        conn.execute('CREATE UNIQUE INDEX IF NOT EXISTS idx_ml_feedback_idem ON ml_analyst_feedback(idempotency_key)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_ml_feedback_det ON ml_analyst_feedback(detection_event_id, created_at)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_ml_feedback_sup ON ml_analyst_feedback(supersedes_feedback_id)')
         conn.execute('''
             CREATE TRIGGER IF NOT EXISTS trg_ml_feedback_update_blocker
             BEFORE UPDATE ON ml_analyst_feedback
@@ -747,6 +766,16 @@ def init_db():
                 FOREIGN KEY(incident_id) REFERENCES incidents(incident_id)
             )
         ''')
+        for det_fb_col in (
+            "provenance_class TEXT NOT NULL DEFAULT 'LEGACY_UNVERIFIED'",
+            "operational_eligible INTEGER NOT NULL DEFAULT 0",
+            "principal_assurance TEXT NOT NULL DEFAULT 'LEGACY_UNKNOWN'",
+            "related_feedback_id TEXT",
+        ):
+            try:
+                conn.execute(f"ALTER TABLE detector_feedback ADD COLUMN {det_fb_col}")
+            except sqlite3.OperationalError:
+                pass
         conn.execute('CREATE INDEX IF NOT EXISTS idx_detector_feedback_key ON detector_feedback(detector_key, created_at)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_detector_feedback_inc ON detector_feedback(incident_id, detector_key)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_detector_feedback_sup ON detector_feedback(supersedes_feedback_id)')
@@ -880,6 +909,42 @@ def init_db():
                 scope TEXT PRIMARY KEY,
                 min_accepted_observed_epoch REAL NOT NULL,
                 updated_at TEXT NOT NULL
+            )
+            '''
+        )
+
+        # W6-C: Manifest-bound drift reference baselines & review notification deduplication
+        conn.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS ml_drift_baselines (
+                baseline_id TEXT PRIMARY KEY,
+                os TEXT NOT NULL,
+                baseline_kind TEXT NOT NULL,
+                feature_schema TEXT NOT NULL,
+                extractor_revision TEXT NOT NULL,
+                telemetry_provenance TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                baseline_json TEXT NOT NULL
+            )
+            '''
+        )
+        conn.execute(
+            'CREATE INDEX IF NOT EXISTS idx_ml_drift_baselines_lookup '
+            'ON ml_drift_baselines(os, feature_schema, extractor_revision, created_at_utc)'
+        )
+
+        conn.execute(
+            '''
+            CREATE TABLE IF NOT EXISTS ml_drift_review_ledger (
+                review_key TEXT PRIMARY KEY,
+                window_hash TEXT NOT NULL,
+                os TEXT NOT NULL,
+                agent_id TEXT,
+                drift_status TEXT NOT NULL,
+                trigger_reasons_json TEXT NOT NULL,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                evaluation_count INTEGER NOT NULL DEFAULT 1
             )
             '''
         )

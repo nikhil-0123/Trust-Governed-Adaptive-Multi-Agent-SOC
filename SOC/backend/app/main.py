@@ -2808,11 +2808,16 @@ def get_endpoint_commands(
 
 class AnalystFeedbackRequest(BaseModel):
     detection_event_id: str = Field(..., min_length=1)
-    confirmed_label: int = Field(..., ge=0, le=1)
+    confirmed_label: int = Field(0, ge=-1, le=1)
     analyst_id: str = Field(..., min_length=1)
     source_ref: str = Field(..., min_length=1)
     incident_id: Optional[str] = None
     notes: Optional[str] = None
+    model_revision: Optional[str] = None
+    supersedes_feedback_id: Optional[str] = None
+    revoke: bool = False
+    idempotency_key: Optional[str] = None
+    related_feedback_id: Optional[str] = None
 
 
 @app.post("/api/v1/ml/observations", response_model=MLVectorBatchResponseV1)
@@ -2881,13 +2886,166 @@ def get_ml_shadow_scores(
 @app.get("/api/v1/ml/drift-summary")
 def get_ml_drift_summary(
     os_name: Optional[str] = None,
+    agent_id: Optional[str] = None,
+    feature_family: Optional[str] = None,
+    window_hours: float = 24.0,
+    max_observations: int = 2000,
+    min_samples: int = 30,
+    baseline_id: Optional[str] = None,
     token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db),
 ):
     try:
-        return compute_soc_drift_summary(db, os_name=os_name)
+        return compute_soc_drift_summary(
+            db,
+            os_name=os_name,
+            agent_id=agent_id,
+            feature_family=feature_family,
+            window_hours=window_hours,
+            max_observations=max_observations,
+            min_samples=min_samples,
+            baseline_id=baseline_id,
+        )
     except ValueError as ve:
         raise HTTPException(status_code=422, detail=str(ve))
+
+
+def _get_configured_ml_registry():
+    reg_dir = os.getenv("SOC_ML_REGISTRY_DIR", "").strip()
+    if not reg_dir:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="SOC_ML_REGISTRY_DIR is not configured",
+        )
+    from pathlib import Path
+    from app.ml_shadow import _ensure_repo_ml_on_path
+    _ensure_repo_ml_on_path()
+    from ml.native_ml.registry import NativeModelRegistry
+    return NativeModelRegistry(Path(reg_dir))
+
+
+class ModelCompareRequest(BaseModel):
+    candidate_key: str = Field(..., min_length=1)
+    incumbent_key: Optional[str] = None
+    drift_status: Optional[str] = None
+
+
+class ModelPromoteRequest(BaseModel):
+    model_id: str = Field(..., min_length=1)
+    model_version: str = Field(..., min_length=1)
+    target_state: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1)
+    evidence_ref: str = Field(..., min_length=1)
+    expected_current_state: Optional[str] = None
+    expected_artifact_hash: Optional[str] = None
+    expected_extractor_revision: Optional[str] = None
+    comparison_hash: Optional[str] = None
+    operation_id: Optional[str] = None
+    activate_operational: bool = False
+
+
+class ModelRollbackRequest(BaseModel):
+    os_name: str = Field(..., min_length=1)
+    current_model_key: str = Field(..., min_length=1)
+    rollback_target_key: Optional[str] = None
+    reason: str = Field(..., min_length=1)
+    evidence_ref: str = Field(..., min_length=1)
+    operation_id: Optional[str] = None
+    fallback_to_rules_on_ineligible: bool = False
+
+
+@app.get("/api/v1/ml/registry/models")
+def get_ml_registry_models(
+    token: str = Depends(verify_operator_or_admin_token),
+):
+    reg = _get_configured_ml_registry()
+    return reg.list_models()
+
+
+@app.get("/api/v1/ml/registry/audit")
+def get_ml_registry_audit(
+    limit: int = Query(100, ge=1, le=1000),
+    token: str = Depends(verify_operator_or_admin_token),
+):
+    reg = _get_configured_ml_registry()
+    return {"audit": reg.get_audit_history(limit=limit)}
+
+
+@app.post("/api/v1/ml/registry/compare")
+def post_ml_registry_compare(
+    payload: ModelCompareRequest,
+    token: str = Depends(verify_operator_or_admin_token),
+):
+    reg = _get_configured_ml_registry()
+    try:
+        return reg.compare_candidate_with_incumbent(
+            payload.candidate_key,
+            incumbent_key=payload.incumbent_key,
+            drift_status=payload.drift_status,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.post("/api/v1/ml/registry/promote")
+def post_ml_registry_promote(
+    payload: ModelPromoteRequest,
+    admin_principal: str = Depends(verify_admin_token),
+):
+    from app.ml_shadow import _ensure_repo_ml_on_path
+    _ensure_repo_ml_on_path()
+    from ml.native_ml.registry import LifecycleState
+    reg = _get_configured_ml_registry()
+    try:
+        t_state = LifecycleState(payload.target_state.strip().upper())
+        exp_state = (
+            LifecycleState(payload.expected_current_state.strip().upper())
+            if payload.expected_current_state
+            else None
+        )
+        return reg.promote_model(
+            payload.model_id,
+            payload.model_version,
+            t_state,
+            approved_by=admin_principal,
+            reason=payload.reason,
+            evidence_ref=payload.evidence_ref,
+            expected_current_state=exp_state,
+            expected_artifact_hash=payload.expected_artifact_hash,
+            expected_extractor_revision=payload.expected_extractor_revision,
+            comparison_hash=payload.comparison_hash,
+            operation_id=payload.operation_id,
+            activate_operational=payload.activate_operational,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "Stale" in msg or "Duplicate" in msg or "Conflicting" in msg:
+            raise HTTPException(status_code=409, detail=msg)
+        raise HTTPException(status_code=422, detail=msg)
+
+
+@app.post("/api/v1/ml/registry/rollback")
+def post_ml_registry_rollback(
+    payload: ModelRollbackRequest,
+    admin_principal: str = Depends(verify_admin_token),
+):
+    reg = _get_configured_ml_registry()
+    try:
+        return reg.rollback_model(
+            payload.os_name,
+            payload.current_model_key,
+            payload.rollback_target_key,
+            approved_by=admin_principal,
+            reason=payload.reason,
+            evidence_ref=payload.evidence_ref,
+            operation_id=payload.operation_id,
+            fallback_to_rules_on_ineligible=payload.fallback_to_rules_on_ineligible,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "Stale" in msg or "Duplicate" in msg or "Conflicting" in msg:
+            raise HTTPException(status_code=409, detail=msg)
+        raise HTTPException(status_code=422, detail=msg)
 
 
 @app.post("/api/v1/ml/feedback", status_code=status.HTTP_201_CREATED)
@@ -2906,9 +3064,17 @@ def post_ml_analyst_feedback(
             incident_id=payload.incident_id,
             notes=payload.notes,
             authorized_principal=admin_principal,
+            model_revision=payload.model_revision,
+            supersedes_feedback_id=payload.supersedes_feedback_id,
+            revoke=payload.revoke,
+            idempotency_key=payload.idempotency_key,
+            related_feedback_id=payload.related_feedback_id,
         )
     except ValueError as ve:
-        raise HTTPException(status_code=422, detail=str(ve))
+        msg = str(ve)
+        if "Conflicting feedback" in msg or "rate limit" in msg.lower():
+            raise HTTPException(status_code=409, detail=msg)
+        raise HTTPException(status_code=422, detail=msg)
 
 
 class DetectorFeedbackRequest(BaseModel):
@@ -2920,6 +3086,7 @@ class DetectorFeedbackRequest(BaseModel):
     observed_at: Optional[str] = None
     supersedes_feedback_id: Optional[str] = None
     idempotency_key: Optional[str] = None
+    related_feedback_id: Optional[str] = None
 
 
 @app.post("/api/v1/governance/detector-feedback", status_code=status.HTTP_201_CREATED)
@@ -2942,6 +3109,7 @@ def post_detector_feedback(
             observed_at=payload.observed_at,
             supersedes_feedback_id=payload.supersedes_feedback_id,
             idempotency_key=payload.idempotency_key,
+            related_feedback_id=payload.related_feedback_id,
             now_dt=_utc_now(),
         )
     except ValueError as ve:
@@ -2954,10 +3122,15 @@ def post_detector_feedback(
 @app.get("/api/v1/governance/detector-reliability")
 def get_detector_reliability(
     detector_key: Optional[str] = None,
+    include_calibration: bool = False,
     principal: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    from app.adaptive_trust import compute_detector_reliability, load_adaptive_trust_config
+    from app.adaptive_trust import (
+        compute_detector_calibration,
+        compute_detector_reliability,
+        load_adaptive_trust_config,
+    )
 
     cfg = load_adaptive_trust_config()
     now_dt = _utc_now()
@@ -2967,6 +3140,8 @@ def get_detector_reliability(
             (detector_key,),
         ).fetchall()
         est = compute_detector_reliability(db, detector_key, eval_dt=now_dt, config=cfg)
+        if include_calibration:
+            est["calibration"] = compute_detector_calibration(db, detector_key, eval_dt=now_dt, config=cfg)
         if rows:
             est["identity"] = dict(rows[0])
         return {"config": cfg, "detectors": [est]}
@@ -2977,6 +3152,8 @@ def get_detector_reliability(
     detectors = []
     for k in keys:
         est = compute_detector_reliability(db, k["detector_key"], eval_dt=now_dt, config=cfg)
+        if include_calibration:
+            est["calibration"] = compute_detector_calibration(db, k["detector_key"], eval_dt=now_dt, config=cfg)
         est["identity"] = {
             "os": k["os"],
             "detector_id": k["detector_id"],

@@ -143,7 +143,7 @@ def validate_correlation_evidence_contract(
         "windows_auth_failure_success": (1, 4),
         "windows_process_network_correlation": (1, 2),
         "windows_discovery_burst": (3, 3),
-        "windows_dns_failure_burst": (1, 5),
+        "windows_dns_failure_burst": (5, 5),
     }
     if det_type in min_requirements:
         min_dist, min_sup = min_requirements[det_type]
@@ -156,6 +156,21 @@ def validate_correlation_evidence_contract(
         cats = evidence.get("distinct_discovery_categories") or evidence.get("distinct_categories")
         if cats is not None and (not isinstance(cats, list) or len(cats) < 3):
             return "Detector 'windows_discovery_burst' requires at least 3 distinct discovery categories"
+    if det_type == "windows_dns_failure_burst":
+        d_queries = evidence.get("distinct_queries")
+        if d_queries is not None:
+            if not isinstance(d_queries, list) or len(d_queries) < 5:
+                return "Detector 'windows_dns_failure_burst' requires at least 5 distinct failed DNS queries"
+            cleaned_q = [str(q).strip().lower() for q in d_queries if isinstance(q, str) and q.strip()]
+            if len(cleaned_q) != len(d_queries) or len(set(cleaned_q)) != len(cleaned_q):
+                return "Detector 'windows_dns_failure_burst' distinct_queries must contain unique non-empty strings"
+            if dist_count <= 32 and len(cleaned_q) != dist_count:
+                return (
+                    f"Detector 'windows_dns_failure_burst' distinct_queries length ({len(cleaned_q)}) "
+                    f"contradicts distinct_entity_count ({dist_count})"
+                )
+            if dist_count > 32 and len(cleaned_q) < 32:
+                return "Detector 'windows_dns_failure_burst' distinct_queries is truncated below expected 32-item cap"
 
     corr_entity = evidence.get("correlation_entity")
     if not isinstance(corr_entity, str) or not corr_entity.strip() or len(corr_entity.strip()) > 512:

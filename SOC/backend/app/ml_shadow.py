@@ -1226,36 +1226,148 @@ def record_analyst_feedback(
     incident_id: Optional[str] = None,
     notes: Optional[str] = None,
     authorized_principal: Optional[str] = None,
+    model_revision: Optional[str] = None,
+    supersedes_feedback_id: Optional[str] = None,
+    revoke: bool = False,
+    idempotency_key: Optional[str] = None,
+    related_feedback_id: Optional[str] = None,
+    allow_experimental: bool = False,
 ) -> Dict[str, Any]:
     """
-    WP 3D-7: Store append-only analyst-confirmed ground-truth feedback.
-    Rejects automated/LLM self-labeling sources to prevent autonomous poisoning.
+    WP 3D-7 / W6-A: Store append-only analyst-confirmed ground-truth feedback
+    with server-derived provenance, evidence eligibility, correction/revocation,
+    and optional detector_feedback linkage.
     """
-    if confirmed_label not in (0, 1) or isinstance(confirmed_label, bool):
+    if not revoke and (confirmed_label not in (0, 1) or isinstance(confirmed_label, bool)):
         raise ValueError("confirmed_label must be integer 0 or 1")
     if not analyst_id or not analyst_id.strip():
         raise ValueError("analyst_id is required")
     if not source_ref or not source_ref.strip():
         raise ValueError("source_ref is required")
-    low_src = f"{analyst_id} {source_ref}".lower()
+    if not authorized_principal or not authorized_principal.strip():
+        raise ValueError("authorized_principal is required")
+    if revoke and not supersedes_feedback_id:
+        raise ValueError("revoke=True requires supersedes_feedback_id")
+
+    low_src = f"{analyst_id} {source_ref} {authorized_principal}".lower()
     if any(tok in low_src for tok in FORBIDDEN_FEEDBACK_SOURCES):
         raise ValueError("Autonomous/LLM feedback sources are prohibited for threat-memory training labels")
 
+    if idempotency_key and idempotency_key.strip():
+        existing_idem = conn.execute(
+            "SELECT * FROM ml_analyst_feedback WHERE idempotency_key = ?",
+            (idempotency_key.strip(),),
+        ).fetchone()
+        if existing_idem:
+            return dict(existing_idem)
+
     ev_row = conn.execute(
-        "SELECT data FROM events WHERE detection_event_id = ?", (detection_event_id,)
+        "SELECT detection_event_id, data, quarantine_status FROM events WHERE detection_event_id = ?",
+        (detection_event_id,),
     ).fetchone()
     if not ev_row:
         raise ValueError(f"Event '{detection_event_id}' not found")
-    os_name = _normalize_os_key(json.loads(ev_row["data"]).get("os")) or "unknown"
+    try:
+        ev_data = json.loads(ev_row["data"])
+    except Exception as exc:
+        raise ValueError("Malformed event JSON payload") from exc
+    os_name = _normalize_os_key(ev_data.get("os")) or "unknown"
 
+    if incident_id:
+        inc_link = conn.execute(
+            "SELECT 1 FROM incident_evidence WHERE incident_id = ? AND detection_event_id = ?",
+            (incident_id, detection_event_id),
+        ).fetchone()
+        if not inc_link:
+            raise ValueError(f"Event '{detection_event_id}' is not linked to incident '{incident_id}'")
+
+    from app.adaptive_trust import (
+        INELIGIBLE_PROVENANCE_CLASSES,
+        classify_feedback_provenance,
+        classify_principal_assurance,
+    )
+    from app.governance_binding import compute_incident_evidence_revision
+
+    prov = classify_feedback_provenance(
+        conn,
+        detection_event_id=detection_event_id,
+        incident_id=incident_id,
+        ev_data=ev_data,
+        quarantine_status=ev_row["quarantine_status"],
+    )
+    if prov["provenance_class"] in INELIGIBLE_PROVENANCE_CLASSES and not allow_experimental:
+        raise ValueError(f"Ineligible ML feedback provenance ({prov['provenance_class']}): {prov['reason']}")
+
+    principal_assurance, _ = classify_principal_assurance(authorized_principal)
+    ev_fingerprint = (
+        compute_incident_evidence_revision(conn, incident_id)
+        if incident_id
+        else str(ev_data.get("payload_hash") or detection_event_id)
+    )
+
+    if related_feedback_id and related_feedback_id.strip():
+        rel_row = conn.execute(
+            "SELECT feedback_id, detection_event_id, incident_id FROM detector_feedback WHERE feedback_id = ?",
+            (related_feedback_id.strip(),),
+        ).fetchone()
+        if not rel_row:
+            raise ValueError(f"related_feedback_id '{related_feedback_id}' not found in detector_feedback")
+        if rel_row["detection_event_id"] != detection_event_id and (
+            not incident_id or rel_row["incident_id"] != incident_id
+        ):
+            raise ValueError("related_feedback_id does not match detection_event_id or incident_id")
+
+    active_rows = conn.execute(
+        """
+        SELECT f.* FROM ml_analyst_feedback f
+        WHERE f.detection_event_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM ml_analyst_feedback sup WHERE sup.supersedes_feedback_id = f.feedback_id
+          )
+        ORDER BY f.created_at ASC
+        """,
+        (detection_event_id,),
+    ).fetchall()
+
+    if supersedes_feedback_id and supersedes_feedback_id.strip():
+        sup_id = supersedes_feedback_id.strip()
+        sup_row = conn.execute(
+            "SELECT feedback_id, detection_event_id, status FROM ml_analyst_feedback WHERE feedback_id = ?",
+            (sup_id,),
+        ).fetchone()
+        if not sup_row or sup_row["detection_event_id"] != detection_event_id:
+            raise ValueError("supersedes_feedback_id does not match detection_event_id")
+        if sup_row["status"] == "REVOKED":
+            raise ValueError("Revoked ML feedback cannot be superseded or reactivated")
+        already_sup = conn.execute(
+            "SELECT 1 FROM ml_analyst_feedback WHERE supersedes_feedback_id = ?",
+            (sup_id,),
+        ).fetchone()
+        if already_sup:
+            raise ValueError("Conflicting supersession branch: supersedes_feedback_id has already been superseded")
+        if revoke:
+            confirmed_label = -1
+    elif active_rows:
+        existing = active_rows[0]
+        if existing["status"] == "ACTIVE" and int(existing["confirmed_label"]) == int(confirmed_label):
+            return dict(existing)
+        raise ValueError(
+            f"Conflicting feedback for detection_event_id '{detection_event_id}': "
+            f"existing='{existing['confirmed_label']}', new='{confirmed_label}'. Use supersedes_feedback_id for correction."
+        )
+
+    fb_status = "REVOKED" if revoke else "ACTIVE"
     fid = f"fb-{uuid.uuid4()}"
     created_at = datetime.now(timezone.utc).isoformat()
     conn.execute(
         """
         INSERT INTO ml_analyst_feedback (
             feedback_id, detection_event_id, incident_id, os,
-            confirmed_label, analyst_id, source_ref, notes, authorized_principal, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            confirmed_label, analyst_id, source_ref, notes, authorized_principal, created_at,
+            provenance_class, operational_eligible, principal_assurance, evidence_eligible,
+            evidence_fingerprint, model_revision, supersedes_feedback_id, idempotency_key,
+            status, related_feedback_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             fid,
@@ -1266,22 +1378,68 @@ def record_analyst_feedback(
             analyst_id.strip(),
             source_ref.strip(),
             notes,
-            authorized_principal,
+            authorized_principal.strip(),
             created_at,
+            prov["provenance_class"],
+            1 if (prov["operational_eligible"] and not revoke) else 0,
+            principal_assurance,
+            1 if prov["evidence_eligible"] else 0,
+            ev_fingerprint,
+            model_revision.strip() if model_revision else None,
+            supersedes_feedback_id.strip() if supersedes_feedback_id else None,
+            idempotency_key.strip() if idempotency_key else None,
+            fb_status,
+            related_feedback_id.strip() if related_feedback_id else None,
         ),
     )
     conn.commit()
-    return {
-        "feedback_id": fid,
-        "detection_event_id": detection_event_id,
-        "incident_id": incident_id,
-        "os": os_name,
-        "confirmed_label": int(confirmed_label),
-        "analyst_id": analyst_id.strip(),
-        "source_ref": source_ref.strip(),
-        "authorized_principal": authorized_principal,
-        "created_at": created_at,
-    }
+    return dict(conn.execute("SELECT * FROM ml_analyst_feedback WHERE feedback_id = ?", (fid,)).fetchone())
+
+
+def get_qualified_ml_feedback(
+    conn: sqlite3.Connection,
+    *,
+    os_name: Optional[str] = None,
+    as_of_iso: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Return only active, non-superseded, operational-eligible ML analyst feedback records.
+    Legacy unverified, synthetic, demonstration, controlled-lab, and revoked records are excluded.
+    """
+    params: List[Any] = []
+    time_clause = ""
+    sup_time_clause = ""
+    if as_of_iso:
+        time_clause = " AND f.created_at <= ?"
+        sup_time_clause = " AND sup.created_at <= ?"
+        params.append(as_of_iso)
+        params.append(as_of_iso)
+
+    os_clause = ""
+    if os_name:
+        norm_os = _normalize_os_key(os_name)
+        if norm_os is None:
+            raise ValueError(f"Unsupported os_name '{os_name}'")
+        os_clause = " AND f.os = ?"
+        params.append(norm_os)
+
+    query = f"""
+        SELECT f.* FROM ml_analyst_feedback f
+        WHERE f.status = 'ACTIVE'
+          AND f.operational_eligible = 1
+          AND f.provenance_class = 'OPERATIONAL_VERIFIED'
+          AND f.evidence_eligible = 1
+          AND f.confirmed_label IN (0, 1)
+          {time_clause}
+          {os_clause}
+          AND NOT EXISTS (
+              SELECT 1 FROM ml_analyst_feedback sup
+              WHERE sup.supersedes_feedback_id = f.feedback_id
+              {sup_time_clause}
+          )
+        ORDER BY f.created_at ASC
+    """
+    return [dict(r) for r in conn.execute(query, params).fetchall()]
 
 
 def _resolve_schema_feature_count(os_name: Any, schema_version: Any, features_mod: Any) -> Optional[int]:
@@ -1302,28 +1460,121 @@ def _resolve_schema_feature_count(os_name: Any, schema_version: Any, features_mo
     return len(ordered_cols)
 
 
+INAPPLICABLE_UNAVAILABLE_REASONS = frozenset(
+    {
+        "SOURCE_FAMILY_NOT_AUTH",
+        "SOURCE_FAMILY_INAPPLICABLE",
+        "SOURCE_FAMILY_NOT_SYSMON_PROC",
+        "SOURCE_FAMILY_NOT_SYSMON_NET",
+        "SOURCE_FAMILY_NOT_SYSMON_DNS",
+    }
+)
+COLLECTION_FAILURE_REASONS = frozenset(
+    {
+        "LATE_OUT_OF_ORDER_EVENT",
+        "TELEMETRY_GAP_DETECTED",
+        "DEDUPLICATION_COMPLETENESS_LOST",
+        "HISTORY_TRUNCATED_MEMORY_LIMIT",
+        "INSUFFICIENT_HISTORICAL_COVERAGE",
+    }
+)
+
+
+def register_drift_baseline(conn: sqlite3.Connection, baseline: Mapping[str, Any]) -> Dict[str, Any]:
+    """Validate and persist a versioned drift_reference_baseline_v1 manifest."""
+    _ensure_repo_ml_on_path()
+    from ml.native_ml.registry import validate_drift_baseline_manifest
+
+    ok, err = validate_drift_baseline_manifest(baseline)
+    if not ok:
+        raise ValueError(err or "Invalid drift baseline manifest")
+
+    conn.execute(
+        """
+        INSERT INTO ml_drift_baselines (
+            baseline_id, os, baseline_kind, feature_schema, extractor_revision,
+            telemetry_provenance, created_at_utc, baseline_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(baseline_id) DO UPDATE SET
+            baseline_json = excluded.baseline_json,
+            created_at_utc = excluded.created_at_utc
+        """,
+        (
+            str(baseline["baseline_id"]),
+            str(baseline["os"]).strip().lower(),
+            str(baseline["baseline_kind"]),
+            str(baseline["feature_schema"]),
+            str(baseline["extractor_revision"]),
+            str(baseline["telemetry_provenance"]),
+            str(baseline["created_at_utc"]),
+            json.dumps(dict(baseline), sort_keys=True),
+        ),
+    )
+    conn.commit()
+    return {"baseline_id": str(baseline["baseline_id"]), "status": "REGISTERED"}
+
+
 def compute_soc_drift_summary(
     conn: sqlite3.Connection,
     os_name: Optional[str] = None,
+    *,
+    agent_id: Optional[str] = None,
+    feature_family: Optional[str] = None,
+    window_hours: float = 24.0,
+    max_observations: int = 2000,
+    min_samples: int = 30,
+    eval_dt: Optional[datetime] = None,
+    baseline_id: Optional[str] = None,
+    max_psi: float = 0.25,
+    warn_psi: float = 0.10,
+    max_missing_shift: float = 0.25,
 ) -> Dict[str, Any]:
-    """Compute monitoring and drift summary across stored shadow scores cleanly."""
-    query = (
-        "SELECT os, feature_schema_version, model_score, predicted_anomaly, rule_triggered, missing_feature_count "
-        "FROM ml_shadow_scores WHERE status = 'SCORED'"
-    )
-    params: List[Any] = []
+    """
+    Compute bounded, manifest-bound data drift, missingness/coverage drift,
+    detector alert-rate drift, model score drift, and concept drift summary.
+    """
+    if window_hours <= 0 or window_hours > 720:
+        raise ValueError("window_hours must be in (0, 720]")
+    bounded_limit = max(1, min(int(max_observations), 10000))
+    ref_dt = eval_dt or datetime.now(timezone.utc)
+    if ref_dt.tzinfo is None:
+        ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+    ref_dt = ref_dt.astimezone(timezone.utc)
+    eval_iso = ref_dt.isoformat()
+    eval_epoch = ref_dt.timestamp()
+    win_start_epoch = eval_epoch - (float(window_hours) * 3600.0)
+    win_start_iso = datetime.fromtimestamp(win_start_epoch, tz=timezone.utc).isoformat()
+
     norm_filter: Optional[str] = None
     if os_name is not None:
         norm_filter = _normalize_os_key(os_name)
         if norm_filter is None:
             raise ValueError(f"Unsupported os_name filter '{os_name}'; expected 'windows' or 'ubuntu'")
-        query += " AND os = ?"
-        params.append(norm_filter)
 
-    rows = [dict(r) for r in conn.execute(query, params).fetchall()]
+    # 1. Backward-compatible shadow score summary (bounded by window + limit)
+    score_query = (
+        "SELECT os, agent_id, feature_schema_version, model_id, model_version, model_type, "
+        "model_score, predicted_anomaly, rule_triggered, missing_feature_count, created_at "
+        "FROM ml_shadow_scores WHERE status = 'SCORED'"
+    )
+    score_params: List[Any] = []
+    if norm_filter is not None:
+        score_query += " AND os = ?"
+        score_params.append(norm_filter)
+    if agent_id is not None:
+        score_query += " AND agent_id = ?"
+        score_params.append(agent_id.strip())
+    score_query += " ORDER BY created_at DESC LIMIT ?"
+    score_params.append(bounded_limit)
+
+    rows = [dict(r) for r in conn.execute(score_query, score_params).fetchall()]
     _ensure_repo_ml_on_path()
     from ml.native_ml import features as native_features_mod
-    from ml.native_ml.registry import evaluate_drift_and_review_gate
+    from ml.native_ml.registry import (
+        compute_feature_distribution_drift,
+        evaluate_drift_and_review_gate,
+        validate_drift_baseline_manifest,
+    )
 
     schema_feature_counts: Dict[str, int] = {}
     unknown_schemas: set[str] = set()
@@ -1359,6 +1610,413 @@ def compute_soc_drift_summary(
         summary["trigger_reasons"] = reasons
         summary["review_triggered"] = True
         summary["drift_status"] = "REVIEW_REQUIRED"
+
+    # 2. Manifest-bound reference baseline lookup (without hardcoded operational defaults)
+    target_os = norm_filter or "windows"
+    expected_schema, _ = native_features_mod.get_schema_spec(target_os)
+    expected_ext_rev = native_features_mod.get_extractor_revision(target_os)
+
+    baseline_obj: Optional[Dict[str, Any]] = None
+    baseline_status = "BASELINE_UNAVAILABLE"
+    baseline_reason: Optional[str] = "No registered drift reference baseline found"
+    try:
+        if baseline_id:
+            b_row = conn.execute(
+                "SELECT baseline_json FROM ml_drift_baselines WHERE baseline_id = ?",
+                (baseline_id.strip(),),
+            ).fetchone()
+        else:
+            b_row = conn.execute(
+                """
+                SELECT baseline_json FROM ml_drift_baselines
+                WHERE os = ? AND feature_schema = ?
+                ORDER BY created_at_utc DESC LIMIT 1
+                """,
+                (target_os, expected_schema),
+            ).fetchone()
+        if b_row:
+            baseline_obj = json.loads(b_row["baseline_json"])
+            ok_b, b_err = validate_drift_baseline_manifest(
+                baseline_obj,
+                expected_os=target_os,
+                expected_schema=expected_schema,
+                expected_extractor_revision=expected_ext_rev,
+                min_reference_count=min_samples,
+            )
+            if ok_b:
+                baseline_status = "COMPATIBLE"
+                baseline_reason = None
+            else:
+                baseline_status = "INSUFFICIENT_DATA" if (b_err or "").startswith("INSUFFICIENT_DATA") else "BASELINE_INCOMPATIBLE"
+                baseline_reason = b_err
+    except sqlite3.OperationalError:
+        baseline_status = "BASELINE_UNAVAILABLE"
+
+    # 3. Bounded recent feature vector window (excluding synthetic, demo, incompatible revisions)
+    vec_query = (
+        "SELECT observation_id, agent_id, observed_epoch, event_family, extractor_revision, "
+        "feature_schema_version, feature_vector_json, availability_flags_json, unavailable_reasons_json, "
+        "telemetry_origin_assertion, execution_mode_assertion, shadow_status "
+        "FROM ml_feature_vectors WHERE observed_epoch >= ? AND observed_epoch <= ?"
+    )
+    vec_params: List[Any] = [win_start_epoch, eval_epoch]
+    if agent_id is not None:
+        vec_query += " AND agent_id = ?"
+        vec_params.append(agent_id.strip())
+    if feature_family is not None:
+        vec_query += " AND event_family = ?"
+        vec_params.append(feature_family.strip())
+    vec_query += " ORDER BY observed_epoch DESC, observation_id DESC LIMIT ?"
+    vec_params.append(bounded_limit)
+
+    vec_rows = []
+    try:
+        vec_rows = [dict(r) for r in conn.execute(vec_query, vec_params).fetchall()]
+    except sqlite3.OperationalError:
+        vec_rows = []
+
+    excluded_synthetic = 0
+    excluded_demo = 0
+    excluded_incompat_rev = 0
+    eligible_vectors: List[Dict[str, Any]] = []
+    for vr in vec_rows:
+        t_orig = str(vr.get("telemetry_origin_assertion") or "").strip().lower()
+        e_mode = str(vr.get("execution_mode_assertion") or "").strip().upper()
+        if t_orig in ("simulated_test_fixture", "synthetic_fixture", "mock", "synthetic"):
+            excluded_synthetic += 1
+            continue
+        if e_mode == "DEMONSTRATION" or t_orig == "demonstration":
+            excluded_demo += 1
+            continue
+        if expected_ext_rev and str(vr.get("extractor_revision") or "").strip().lower() != expected_ext_rev.lower():
+            excluded_incompat_rev += 1
+            continue
+        eligible_vectors.append(vr)
+
+    # 4. Feature distribution drift & missingness/coverage drift
+    cur_feature_vals: Dict[str, List[Any]] = {}
+    not_applicable_cnt = 0
+    unexpected_missing_cnt = 0
+    collection_failure_cnt = 0
+    miss_num_per_col: Dict[str, int] = {}
+    miss_den_per_col: Dict[str, int] = {}
+
+    for vr in eligible_vectors:
+        try:
+            fmap = json.loads(vr["feature_vector_json"]) if isinstance(vr["feature_vector_json"], str) else {}
+        except Exception:
+            fmap = {}
+        try:
+            amap = json.loads(vr["availability_flags_json"]) if isinstance(vr["availability_flags_json"], str) else {}
+        except Exception:
+            amap = {}
+        try:
+            rmap = json.loads(vr["unavailable_reasons_json"]) if isinstance(vr["unavailable_reasons_json"], str) else {}
+        except Exception:
+            rmap = {}
+
+        for col, raw_v in fmap.items():
+            if col.endswith("_available"):
+                continue
+            is_avail = amap.get(f"{col}_available", True)
+            reason = str(rmap.get(col) or rmap.get(f"{col}_available") or "").strip()
+            if not is_avail or raw_v is None:
+                if reason in INAPPLICABLE_UNAVAILABLE_REASONS:
+                    not_applicable_cnt += 1
+                elif reason in COLLECTION_FAILURE_REASONS:
+                    collection_failure_cnt += 1
+                    miss_den_per_col[col] = miss_den_per_col.get(col, 0) + 1
+                    miss_num_per_col[col] = miss_num_per_col.get(col, 0) + 1
+                else:
+                    unexpected_missing_cnt += 1
+                    miss_den_per_col[col] = miss_den_per_col.get(col, 0) + 1
+                    miss_num_per_col[col] = miss_num_per_col.get(col, 0) + 1
+                continue
+            miss_den_per_col[col] = miss_den_per_col.get(col, 0) + 1
+            cur_feature_vals.setdefault(col, []).append(raw_v)
+
+    gap_count = 0
+    unhealthy_channels: List[Dict[str, Any]] = []
+    try:
+        gap_q = "SELECT COUNT(*) FROM ml_transport_gaps WHERE reported_at_utc >= ? AND reported_at_utc <= ?"
+        gap_p: List[Any] = [win_start_iso, eval_iso]
+        if agent_id is not None:
+            gap_q += " AND agent_id = ?"
+            gap_p.append(agent_id.strip())
+        gap_count = int(conn.execute(gap_q, gap_p).fetchone()[0])
+    except sqlite3.OperationalError:
+        gap_count = 0
+
+    try:
+        ch_q = "SELECT agent_id, channel, status, current_epoch FROM agent_channel_epochs WHERE status != 'ACTIVE'"
+        ch_p: List[Any] = []
+        if agent_id is not None:
+            ch_q += " AND agent_id = ?"
+            ch_p.append(agent_id.strip())
+        unhealthy_channels = [dict(r) for r in conn.execute(ch_q, ch_p).fetchall()]
+    except sqlite3.OperationalError:
+        unhealthy_channels = []
+
+    if baseline_status != "COMPATIBLE" or baseline_obj is None:
+        feature_drift: Dict[str, Any] = {"status": baseline_status, "reason": baseline_reason}
+    elif len(eligible_vectors) < min_samples:
+        feature_drift = {
+            "status": "INSUFFICIENT_DATA",
+            "current_count": len(eligible_vectors),
+            "min_samples_required": min_samples,
+        }
+    else:
+        feature_drift = compute_feature_distribution_drift(
+            baseline_obj.get("feature_stats") or {},
+            cur_feature_vals,
+            warn_psi=warn_psi,
+            max_psi=max_psi,
+        )
+
+    per_col_miss_rate = {
+        col: round(miss_num_per_col.get(col, 0) / den, 6)
+        for col, den in sorted(miss_den_per_col.items())
+        if den > 0
+    }
+    max_miss_shift_obs = 0.0
+    if baseline_status == "COMPATIBLE" and baseline_obj and per_col_miss_rate:
+        ref_miss = baseline_obj.get("missingness_baseline") or {}
+        for col, cur_mr in per_col_miss_rate.items():
+            if col in ref_miss:
+                max_miss_shift_obs = max(max_miss_shift_obs, abs(cur_mr - float(ref_miss[col])))
+
+    cov_status = "OK"
+    if unhealthy_channels or gap_count > 0 or collection_failure_cnt > 0:
+        cov_status = "COVERAGE_DEGRADED"
+    elif max_miss_shift_obs > max_missing_shift:
+        cov_status = "REVIEW_REQUIRED"
+
+    # 5. Detector alert-rate monitoring (forwarded only; local rates unavailable centrally)
+    alert_rates: Dict[str, Any] = {
+        "local_rate_status": "LOCAL_RATE_UNAVAILABLE",
+        "local_rate_limitation": "Central SOC receives forwarded detections only; local-only alert counters are not transmitted.",
+        "exposure_observations": len(eligible_vectors),
+        "exposure_note": (
+            "Normalized against eligible central ml_feature_vectors when > 0; otherwise per-hour over bounded window."
+        ),
+        "window_hours": float(window_hours),
+        "forwarded_by_detector": {},
+    }
+    try:
+        ev_q = "SELECT data, quarantine_status FROM events LIMIT ?"
+        ev_rows = conn.execute(ev_q, (bounded_limit,)).fetchall()
+        det_counts: Dict[str, int] = {}
+        for er in ev_rows:
+            if er["quarantine_status"] not in ("ACTIVE_VERIFIED", "RELEASED"):
+                continue
+            try:
+                ed = json.loads(er["data"])
+            except Exception:
+                continue
+            if agent_id and str(ed.get("agent_id") or "") != agent_id.strip():
+                continue
+            if ed.get("synthetic_fixture") is True:
+                continue
+            ts_str = str(ed.get("timestamp") or "")
+            if ts_str and not (win_start_iso <= ts_str <= eval_iso):
+                continue
+            dtype = str(ed.get("detection_type") or "unknown")
+            det_counts[dtype] = det_counts.get(dtype, 0) + 1
+        denom = len(eligible_vectors)
+        for dtype, cnt in sorted(det_counts.items()):
+            alert_rates["forwarded_by_detector"][dtype] = {
+                "forwarded_count": cnt,
+                "forwarded_rate_per_1k_obs": round((cnt / denom) * 1000.0, 4) if denom > 0 else None,
+                "forwarded_rate_per_hour": round(cnt / float(window_hours), 4),
+            }
+    except sqlite3.OperationalError:
+        pass
+
+    # 6. Model score drift (gated on matching model identity + model_validation baseline)
+    score_baseline = (baseline_obj or {}).get("score_baseline") if baseline_status == "COMPATIBLE" else None
+    if not rows or not score_baseline:
+        model_score_drift = {
+            "status": "MODEL_SCORE_DRIFT_UNAVAILABLE",
+            "reason": "No compatible scored shadow observations or model_validation baseline available.",
+        }
+    else:
+        matched_rows = [
+            r for r in rows
+            if r.get("model_id") == baseline_obj.get("model_id")
+            and r.get("model_version") == baseline_obj.get("model_version")
+            and r.get("feature_schema_version") == baseline_obj.get("feature_schema")
+            and (
+                not score_baseline.get("model_type")
+                or str(r.get("model_type") or "").lower() == str(score_baseline.get("model_type")).lower()
+            )
+            and (
+                not baseline_obj.get("extractor_revision")
+                or not expected_ext_rev
+                or str(baseline_obj.get("extractor_revision")).lower() == expected_ext_rev.lower()
+            )
+        ]
+        if not matched_rows:
+            model_score_drift = {
+                "status": "MODEL_SCORE_DRIFT_UNAVAILABLE",
+                "reason": "No shadow scores match the baseline model_id/model_version/schema.",
+            }
+        else:
+            m_scores = [float(r["model_score"]) for r in matched_rows if r.get("model_score") is not None]
+            m_mean = sum(m_scores) / len(m_scores) if m_scores else 0.0
+            m_exc = sum(1 for r in matched_rows if r.get("predicted_anomaly")) / len(matched_rows)
+            m_shift = abs(m_mean - float(score_baseline.get("mean_score", m_mean)))
+            model_score_drift = {
+                "status": "REVIEW_REQUIRED" if m_shift > 0.25 else "NO_DRIFT_DETECTED",
+                "matched_count": len(matched_rows),
+                "mean_score": round(m_mean, 6),
+                "mean_score_shift": round(m_shift, 6),
+                "threshold_exceedance_rate": round(m_exc, 6),
+                "note": "Threshold exceedance rate is not measured FPR without verified benign labels.",
+            }
+
+    # 7. Concept drift (requires qualified operational labels)
     feedback_count = conn.execute("SELECT COUNT(*) FROM ml_analyst_feedback").fetchone()[0]
-    summary["analyst_feedback_count"] = int(feedback_count)
+    qualified_fb = get_qualified_ml_feedback(conn, os_name=norm_filter, as_of_iso=eval_iso)
+    qualified_feedback_count = len(qualified_fb)
+    if qualified_feedback_count < min_samples:
+        concept_drift = {
+            "status": "CONCEPT_DRIFT_UNAVAILABLE",
+            "qualified_label_count": qualified_feedback_count,
+            "min_samples_required": min_samples,
+            "reason": "Insufficient qualified operational feedback for label-backed concept drift.",
+        }
+    else:
+        pos_prop = sum(int(f["confirmed_label"]) for f in qualified_fb) / qualified_feedback_count
+        concept_drift = {
+            "status": "CONCEPT_DIAGNOSTIC_READY",
+            "qualified_label_count": qualified_feedback_count,
+            "adjudicated_positive_proportion": round(pos_prop, 6),
+            "limitation": "Conditional on analyst-selected adjudications; does not independently prove concept drift.",
+        }
+
+    # 8. Overall drift review policy & repeated-window deduplication
+    w6c_reasons = list(summary.get("trigger_reasons") or [])
+    if baseline_status in ("BASELINE_UNAVAILABLE", "BASELINE_INCOMPATIBLE") and not rows:
+        overall_status = baseline_status
+    elif feature_drift.get("status") == "REVIEW_REQUIRED" or cov_status == "REVIEW_REQUIRED" or model_score_drift.get("status") == "REVIEW_REQUIRED":
+        overall_status = "REVIEW_REQUIRED"
+        if feature_drift.get("status") == "REVIEW_REQUIRED":
+            w6c_reasons.append("feature_distribution_drift")
+        if cov_status == "REVIEW_REQUIRED":
+            w6c_reasons.append("missingness_shift")
+    elif feature_drift.get("status") == "DRIFT_WARNING" or cov_status == "COVERAGE_DEGRADED":
+        overall_status = "DRIFT_WARNING"
+    elif baseline_status == "COMPATIBLE" and len(eligible_vectors) < min_samples and not rows:
+        overall_status = "INSUFFICIENT_DATA"
+    elif baseline_status == "COMPATIBLE" and feature_drift.get("status") == "NO_DRIFT_DETECTED":
+        overall_status = "NO_DRIFT_DETECTED"
+    else:
+        overall_status = baseline_status if baseline_status != "COMPATIBLE" else "INSUFFICIENT_DATA"
+
+    # Deduplicate repeated evaluations of the same window
+    from app.canonical import compute_payload_hash
+
+    window_hash = compute_payload_hash(
+        {
+            "os": target_os,
+            "agent_id": agent_id or "all",
+            "feature_family": feature_family or "all",
+            "window_start_utc": win_start_iso,
+            "window_end_utc": eval_iso,
+            "baseline_id": (baseline_obj or {}).get("baseline_id"),
+            "vector_count": len(eligible_vectors),
+            "overall_drift_status": overall_status,
+        }
+    )
+    is_dup_window = False
+    eval_count = 1
+    try:
+        existing_rev = conn.execute(
+            "SELECT evaluation_count FROM ml_drift_review_ledger WHERE review_key = ?",
+            (window_hash,),
+        ).fetchone()
+        if existing_rev:
+            is_dup_window = True
+            eval_count = int(existing_rev["evaluation_count"]) + 1
+            conn.execute(
+                "UPDATE ml_drift_review_ledger SET last_seen_at = ?, evaluation_count = ? WHERE review_key = ?",
+                (eval_iso, eval_count, window_hash),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO ml_drift_review_ledger (
+                    review_key, window_hash, os, agent_id, drift_status,
+                    trigger_reasons_json, first_seen_at, last_seen_at, evaluation_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)
+                """,
+                (window_hash, window_hash, target_os, agent_id, overall_status, json.dumps(w6c_reasons), eval_iso, eval_iso),
+            )
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+
+    summary.update(
+        {
+            "overall_drift_status": overall_status,
+            "baseline_status": baseline_status,
+            "baseline_reason": baseline_reason,
+            "baseline_identity": (
+                {
+                    "baseline_id": baseline_obj["baseline_id"],
+                    "baseline_kind": baseline_obj["baseline_kind"],
+                    "feature_schema": baseline_obj["feature_schema"],
+                    "extractor_revision": baseline_obj["extractor_revision"],
+                    "dataset_hash": baseline_obj["dataset_hash"],
+                    "telemetry_provenance": baseline_obj["telemetry_provenance"],
+                }
+                if baseline_obj
+                else None
+            ),
+            "evaluation_window": {
+                "window_start_utc": win_start_iso,
+                "window_end_utc": eval_iso,
+                "window_hours": float(window_hours),
+                "max_observations": bounded_limit,
+                "min_samples": int(min_samples),
+                "agent_id": agent_id,
+                "feature_family": feature_family,
+            },
+            "sample_counts": {
+                "raw_vectors_scanned": len(vec_rows),
+                "eligible_vectors": len(eligible_vectors),
+                "scored_shadow_rows": len(rows),
+            },
+            "eligibility_exclusions": {
+                "synthetic_excluded": excluded_synthetic,
+                "demonstration_excluded": excluded_demo,
+                "incompatible_extractor_excluded": excluded_incompat_rev,
+            },
+            "feature_drift": feature_drift,
+            "missingness_and_coverage": {
+                "status": cov_status,
+                "not_applicable_count": not_applicable_cnt,
+                "unexpected_missing_count": unexpected_missing_cnt,
+                "collection_failure_count": collection_failure_cnt,
+                "transport_gap_count": gap_count,
+                "unhealthy_channels": unhealthy_channels,
+                "max_missingness_shift": round(max_miss_shift_obs, 6),
+                "per_feature_missingness_rate": per_col_miss_rate,
+            },
+            "detector_alert_rates": alert_rates,
+            "model_score_drift": model_score_drift,
+            "concept_drift": concept_drift,
+            "review_deduplication": {
+                "window_hash": window_hash,
+                "is_duplicate_window_evaluation": is_dup_window,
+                "evaluation_count": eval_count,
+            },
+            "trigger_reasons": sorted(set(w6c_reasons)),
+            "advisory_only": True,
+            "auto_retraining_allowed": False,
+            "auto_demotion_allowed": False,
+            "analyst_feedback_count": int(feedback_count),
+            "qualified_analyst_feedback_count": int(qualified_feedback_count),
+        }
+    )
     return summary

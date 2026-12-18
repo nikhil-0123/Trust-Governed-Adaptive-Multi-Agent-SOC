@@ -695,6 +695,9 @@ class TestModelsRegistryIntegrityAndDriftGating:
         reg.register_model(xgb_res.manifest_path)
 
         # Cannot jump directly SHADOW -> APPROVED
+        comp_xgb = reg.compare_candidate_with_incumbent(f"{xgb_res.manifest['model_id']}@1.0.0")
+        ext_rev = xgb_res.manifest.get("feature_extractor_revision")
+        art_hash = xgb_res.manifest["artifact_hash"]
         with pytest.raises(ArtifactIntegrityError, match="Disallowed lifecycle transition"):
             reg.promote_model(
                 xgb_res.manifest["model_id"],
@@ -703,12 +706,41 @@ class TestModelsRegistryIntegrityAndDriftGating:
                 approved_by="owner",
                 reason="skip test",
                 evidence_ref="ref",
+                expected_current_state=LifecycleState.SHADOW,
+                expected_artifact_hash=art_hash,
+                expected_extractor_revision=ext_rev,
+                comparison_hash=comp_xgb["comparison_hash"],
+                operation_id="op-skip-1",
             )
 
         # Valid step-by-step promotion: SHADOW -> REVIEW_REQUIRED -> QUALIFIED -> APPROVED
         reg.promote_model(xgb_res.manifest["model_id"], "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "drift review", "rev://1")
-        reg.promote_model(xgb_res.manifest["model_id"], "1.0.0", LifecycleState.QUALIFIED, "reviewer", "metrics met", "eval://1")
-        approved = reg.promote_model(xgb_res.manifest["model_id"], "1.0.0", LifecycleState.APPROVED, "owner", "approved", "signoff://1")
+        reg.promote_model(
+            xgb_res.manifest["model_id"],
+            "1.0.0",
+            LifecycleState.QUALIFIED,
+            "reviewer",
+            "metrics met",
+            "eval://1",
+            expected_current_state=LifecycleState.REVIEW_REQUIRED,
+            expected_artifact_hash=art_hash,
+            expected_extractor_revision=ext_rev,
+            comparison_hash=comp_xgb["comparison_hash"],
+            operation_id="op-qual-1",
+        )
+        approved = reg.promote_model(
+            xgb_res.manifest["model_id"],
+            "1.0.0",
+            LifecycleState.APPROVED,
+            "owner",
+            "approved",
+            "signoff://1",
+            expected_current_state=LifecycleState.QUALIFIED,
+            expected_artifact_hash=art_hash,
+            expected_extractor_revision=ext_rev,
+            comparison_hash=comp_xgb["comparison_hash"],
+            operation_id="op-appr-1",
+        )
         assert approved["lifecycle_state"] == "APPROVED"
 
         loaded = reg.load_verified_model(xgb_res.manifest_path, expected_os=os_name, min_execution_mode="production")
@@ -2173,10 +2205,23 @@ class TestW1AProvenanceAndCalibrationHardening:
         with pytest.raises(ArtifactIntegrityError, match="failed calibration status"):
             reg.promote_model("sat_blocked", "1.0.0", LifecycleState.SHADOW, "owner", "bypass try", "ref://1")
         # Moving to REVIEW_REQUIRED for audit is allowed while remaining disabled, and QUALIFIED/APPROVED fails closed
+        comp_sat = reg.compare_candidate_with_incumbent("sat_blocked@1.0.0")
         rev_rec = reg.promote_model("sat_blocked", "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "ack", "ref://1")
         assert rev_rec["permitted_execution_mode"] == "disabled"
         with pytest.raises(ArtifactIntegrityError, match="failed calibration status"):
-            reg.promote_model("sat_blocked", "1.0.0", LifecycleState.QUALIFIED, "reviewer", "bypass", "ref://2")
+            reg.promote_model(
+                "sat_blocked",
+                "1.0.0",
+                LifecycleState.QUALIFIED,
+                "reviewer",
+                "bypass",
+                "ref://2",
+                expected_current_state=LifecycleState.REVIEW_REQUIRED,
+                expected_artifact_hash=sat_m["artifact_hash"],
+                expected_extractor_revision=sat_m["feature_extractor_revision"],
+                comparison_hash=comp_sat["comparison_hash"],
+                operation_id="op-sat-qual",
+            )
 
         # 3. Legacy pre-W1-A manifest compatibility without qualification bypass
         legacy_ok = json.loads(json.dumps(base_manifest))
@@ -2212,12 +2257,37 @@ class TestW1AProvenanceAndCalibrationHardening:
         reg.register_model(legacy_b2_exp_p)
         with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
             reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.SHADOW, "reviewer", "shadow bypass", "ref://b2")
+        comp_b2 = reg.compare_candidate_with_incumbent("legacy_b2_high_fpr@1.0.0")
         b2_rev = reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "audit", "ref://b2")
         assert b2_rev["permitted_execution_mode"] == "disabled"
         with pytest.raises(ArtifactIntegrityError, match="exceeds calibration budget"):
-            reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.QUALIFIED, "reviewer", "promote b2", "ref://b2")
+            reg.promote_model(
+                "legacy_b2_high_fpr",
+                "1.0.0",
+                LifecycleState.QUALIFIED,
+                "reviewer",
+                "promote b2",
+                "ref://b2",
+                expected_current_state=LifecycleState.REVIEW_REQUIRED,
+                expected_artifact_hash=b2_rev["artifact_hash"],
+                expected_extractor_revision=base_manifest["feature_extractor_revision"],
+                comparison_hash=comp_b2["comparison_hash"],
+                operation_id="op-b2-qual",
+            )
         with pytest.raises(ArtifactIntegrityError, match="Disallowed lifecycle transition|exceeds calibration budget"):
-            reg.promote_model("legacy_b2_high_fpr", "1.0.0", LifecycleState.APPROVED, "reviewer", "approve b2", "ref://b2")
+            reg.promote_model(
+                "legacy_b2_high_fpr",
+                "1.0.0",
+                LifecycleState.APPROVED,
+                "reviewer",
+                "approve b2",
+                "ref://b2",
+                expected_current_state=LifecycleState.REVIEW_REQUIRED,
+                expected_artifact_hash=b2_rev["artifact_hash"],
+                expected_extractor_revision=base_manifest["feature_extractor_revision"],
+                comparison_hash=comp_b2["comparison_hash"],
+                operation_id="op-b2-appr",
+            )
 
         # Stripping calibration metadata from a failed-calibration manifest must NOT bypass execution restrictions
         stripped_partial = json.loads(json.dumps(sat_m))
@@ -2277,10 +2347,23 @@ class TestW1AProvenanceAndCalibrationHardening:
         legacy_nq_p = tmp_path / "base_if" / "legacy_nq.json"
         legacy_nq_p.write_text(json.dumps(legacy_nq), encoding="utf-8")
         reg.register_model(legacy_nq_p)
+        comp_nq = reg.compare_candidate_with_incumbent("legacy_nq@1.0.0")
         legacy_nq_rev = reg.promote_model("legacy_nq", "1.0.0", LifecycleState.REVIEW_REQUIRED, "reviewer", "audit", "ref://nq")
         assert legacy_nq_rev["permitted_execution_mode"] == "disabled"
         with pytest.raises(ArtifactIntegrityError, match="Cannot promote NOT_QUALIFIED"):
-            reg.promote_model("legacy_nq", "1.0.0", LifecycleState.QUALIFIED, "reviewer", "bypass", "ref://nq")
+            reg.promote_model(
+                "legacy_nq",
+                "1.0.0",
+                LifecycleState.QUALIFIED,
+                "reviewer",
+                "bypass",
+                "ref://nq",
+                expected_current_state=LifecycleState.REVIEW_REQUIRED,
+                expected_artifact_hash=legacy_nq_rev["artifact_hash"],
+                expected_extractor_revision=base_manifest["feature_extractor_revision"],
+                comparison_hash=comp_nq["comparison_hash"],
+                operation_id="op-nq-qual",
+            )
         legacy_nq_prod = json.loads(json.dumps(legacy_nq))
         legacy_nq_prod["lifecycle_state"] = "APPROVED"
         legacy_nq_prod_p = tmp_path / "base_if" / "legacy_nq_prod.json"

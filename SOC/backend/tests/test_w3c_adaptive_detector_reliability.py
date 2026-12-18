@@ -124,8 +124,9 @@ class TestW3CAdaptiveDetectorReliability(unittest.TestCase):
             cs = compute_detector_reliability(conn, dkey, eval_dt=self.t0, config=self.cfg)
             self.assertEqual(cs["status"], "COLD_START")
             self.assertAlmostEqual(cs["reliability_estimate"], 0.5)
-            self.assertIsNone(cs["credible_interval_95"])
-            self.assertEqual(cs["uncertainty_status"], "UNAVAILABLE_STDLIB_ONLY")
+            self.assertIsInstance(cs["credible_interval_95"], list)
+            self.assertEqual(len(cs["credible_interval_95"]), 2)
+            self.assertEqual(cs["uncertainty_status"], "PSEUDO_POSTERIOR_BETA_QUANTILES")
 
             # 2. INCONCLUSIVE produces no TP/FP update
             record_detector_feedback(

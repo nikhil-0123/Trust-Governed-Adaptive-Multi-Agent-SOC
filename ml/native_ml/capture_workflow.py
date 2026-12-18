@@ -699,6 +699,189 @@ def prepare_export_for_native_training(
     }
 
 
+def prepare_multi_capture_for_native_training(
+    captures: Sequence[Mapping[str, Any]],
+    *,
+    os_name: str,
+    output_manifest_path: Optional[Path] = None,
+    qualification_policy: Optional[QualificationPolicy] = None,
+    code_revision: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Prepare and qualify a multi-capture native dataset (e.g., B3 train/val + B4 locked test)
+    without carrying feature-extractor rolling state across capture boundaries.
+    """
+    if len(captures) < 2:
+        raise ValueError("prepare_multi_capture_for_native_training requires at least 2 captures")
+
+    norm_os = os_name.strip().lower()
+    pol = qualification_policy or QualificationPolicy()
+    src_prov = collect_source_provenance(os_name=norm_os, requested_revision=code_revision)
+
+    combined_records = []
+    capture_entries: List[Dict[str, Any]] = []
+    seen_agent_sources: set[Tuple[str, str]] = set()
+    event_family_counts: Dict[str, int] = {}
+    late_out_of_order_total = 0
+
+    for cap in captures:
+        cap_id = str(cap["capture_id"]).strip()
+        ev_path = Path(cap["events_jsonl_path"]).resolve()
+        sess_path = Path(cap["sessions_json_path"]).resolve()
+        acc_path = Path(cap["acceptance_manifest_path"]).resolve() if cap.get("acceptance_manifest_path") else None
+        src_fmt = str(cap.get("source_format") or "auto")
+
+        from .export_adapter import resolve_export_dataset_provenance
+
+        events, export_meta = load_endpoint_exports_readonly(ev_path, expected_os=norm_os, source_format=src_fmt)
+        prov = resolve_export_dataset_provenance(export_metadata=export_meta)
+        sessions, sessions_sha = load_physical_sessions(sess_path, expected_os=norm_os)
+
+        if acc_path is not None:
+            if not acc_path.is_file():
+                raise FileNotFoundError(f"Acceptance manifest not found: {acc_path}")
+            acc_obj = json.loads(acc_path.read_text(encoding="utf-8"))
+            acc_comp = acc_obj.get("capture_completeness") or {}
+            if acc_comp.get("interval_completeness_status") != "COMPLETE":
+                raise ValueError(
+                    f"Capture '{cap_id}' completeness is not COMPLETE: {acc_comp.get('interval_completeness_status')!r}"
+                )
+            acc_prov = acc_obj.get("input_provenance") or {}
+            acc_dsha = acc_prov.get("dataset_sha256") or (acc_obj.get("qualification_baseline") or {}).get("data_sha256")
+            if acc_dsha and acc_dsha != prov.get("dataset_sha256"):
+                raise ValueError(
+                    f"Capture '{cap_id}' acceptance dataset_sha256 mismatch: "
+                    f"{acc_dsha!r} != {prov.get('dataset_sha256')!r}"
+                )
+            if acc_prov.get("sessions_json_sha256") and acc_prov.get("sessions_json_sha256") != sessions_sha:
+                raise ValueError(
+                    f"Capture '{cap_id}' sessions_json_sha256 mismatch: "
+                    f"{acc_prov.get('sessions_json_sha256')!r} != {sessions_sha!r}"
+                )
+
+        # Build features independently per capture so extractor state never crosses capture gaps
+        cap_records = build_native_dataset(norm_os, events, scenarios=_sessions_to_scenarios(sessions))
+        for rec in cap_records:
+            key = (rec.agent_id, rec.source_event_id)
+            if key in seen_agent_sources:
+                raise ValueError(f"Duplicate (agent_id, source_event_id) across captures: {key}")
+            seen_agent_sources.add(key)
+            event_family_counts[rec.event_family] = event_family_counts.get(rec.event_family, 0) + 1
+            if rec.data_quality_status == "LATE_OUT_OF_ORDER":
+                late_out_of_order_total += 1
+        combined_records.extend(cap_records)
+
+        capture_entries.append(
+            {
+                "capture_id": cap_id,
+                "events_jsonl_path": str(ev_path),
+                "sessions_json_path": str(sess_path),
+                "acceptance_manifest_path": str(acc_path) if acc_path else None,
+                "dataset_sha256": prov.get("dataset_sha256"),
+                "dataset_sha256_scope": prov.get("dataset_sha256_scope"),
+                "active_file_sha256": prov.get("active_file_sha256"),
+                "dataset_shard_count": prov.get("dataset_shard_count"),
+                "sessions_json_sha256": sessions_sha,
+                "record_count": len(cap_records),
+                "distinct_agents": sorted({r.agent_id for r in cap_records}),
+                "distinct_hosts": sorted({r.hostname for r in cap_records}),
+            }
+        )
+
+    composite_payload = {
+        "schema": "multi_capture_native_dataset_v1",
+        "os": norm_os,
+        "source_revision": src_prov["effective_source_revision"],
+        "source_fingerprint_sha256": src_prov["source_fingerprint_sha256"],
+        "captures": [
+            {
+                "capture_id": c["capture_id"],
+                "dataset_sha256": c["dataset_sha256"],
+                "sessions_json_sha256": c["sessions_json_sha256"],
+            }
+            for c in capture_entries
+        ],
+    }
+    composite_sha = hashlib.sha256(
+        json.dumps(composite_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    ).hexdigest()
+    composite_sessions_sha = hashlib.sha256(
+        json.dumps([c["sessions_json_sha256"] for c in capture_entries], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    from dataclasses import asdict
+    from .qualification import LabelCategory, chronological_split_native
+
+    labeled_records = [
+        r
+        for r in combined_records
+        if r.label_category in (LabelCategory.VERIFIED_BENIGN.value, LabelCategory.VERIFIED_POSITIVE.value)
+        and r.scenario_id != "unlabeled"
+    ]
+    split_res = chronological_split_native(labeled_records, embargo_seconds=pol.embargo_seconds)
+    qual_baseline = qualify_native_dataset(
+        combined_records,
+        os_name=norm_os,
+        task_type="baseline_unsupervised",
+        policy=pol,
+        data_sha256=composite_sha,
+    )
+    qual_supervised = qualify_native_dataset(
+        combined_records,
+        os_name=norm_os,
+        task_type="supervised",
+        policy=pol,
+        data_sha256=composite_sha,
+    )
+
+    split_scenarios = {
+        "train": sorted({r.scenario_id for r in split_res["train"]}),
+        "val": sorted({r.scenario_id for r in split_res["val"]}),
+        "test": sorted({r.scenario_id for r in split_res["test"]}),
+    }
+
+    manifest = {
+        "manifest_version": "1.0",
+        "schema_version": "multi_capture_prep_v1",
+        "os": norm_os,
+        "evaluated_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "composite_dataset_sha256": composite_sha,
+        "composite_sessions_sha256": composite_sessions_sha,
+        "source_provenance": src_prov,
+        "captures": capture_entries,
+        "total_records": len(combined_records),
+        "distinct_agents": sorted({r.agent_id for r in combined_records}),
+        "distinct_hosts": sorted({r.hostname for r in combined_records}),
+        "event_family_counts": dict(sorted(event_family_counts.items())),
+        "late_out_of_order_count": late_out_of_order_total,
+        "embargo_seconds": pol.embargo_seconds,
+        "embargo_dropped_count": len(split_res["embargo_dropped"]),
+        "unlabeled_background_excluded_count": int(qual_baseline.label_category_counts.get("UNLABELED_BACKGROUND", 0)),
+        "split_scenario_ids": split_scenarios,
+        "split_record_counts": {
+            "train": len(split_res["train"]),
+            "val": len(split_res["val"]),
+            "test": len(split_res["test"]),
+        },
+        "qualification_baseline": asdict(qual_baseline),
+        "qualification_supervised": asdict(qual_supervised),
+    }
+
+    if output_manifest_path is not None:
+        _atomic_write_json(Path(output_manifest_path), manifest)
+
+    return {
+        "manifest": manifest,
+        "records": combined_records,
+        "split": split_res,
+        "qualification_baseline": qual_baseline,
+        "qualification_supervised": qual_supervised,
+        "composite_dataset_sha256": composite_sha,
+        "composite_sessions_sha256": composite_sessions_sha,
+        "code_revision": str(src_prov["effective_source_revision"]),
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only physical PC2 (Windows) / PC3 (Ubuntu) data-quality capture workflow."
