@@ -714,6 +714,29 @@ class TestMitreWP00Synchronization(unittest.TestCase):
             )
             self.assertEqual(dec_1490.decision, "HUMAN_APPROVAL")
 
+    def test_19_ssh_brute_force_alias_maps_to_t1110(self):
+        with get_db_connection() as conn:
+            self._seed(conn, "inc-ssh-1", "e-ssh-upper", {
+                "detection_type": "SSH_BRUTE_FORCE",
+                "evidence": {"source_ip": "203.0.113.99", "failed_attempts": 12},
+            }, severity="HIGH")
+            self._seed(conn, "inc-ssh-2", "e-ssh-lower", {
+                "detection_type": "ssh_brute_force",
+                "evidence": {"source_ip": "203.0.113.99", "failed_attempts": 12},
+            }, severity="HIGH")
+
+            self.assertEqual(self.engine.process_event(conn, "e-ssh-upper"), "MAPPED")
+            self.assertEqual(self.engine.process_event(conn, "e-ssh-lower"), "MAPPED")
+            conn.commit()
+
+            for inc_id in ("inc-ssh-1", "inc-ssh-2"):
+                row = conn.execute(
+                    "SELECT technique_id, technique_name, tactic FROM threat_context WHERE incident_id = ?",
+                    (inc_id,),
+                ).fetchone()
+                self.assertIsNotNone(row)
+                self.assertEqual((row["technique_id"], row["technique_name"], row["tactic"]), ("T1110", "Brute Force", "Credential Access"))
+
 
 if __name__ == '__main__':
 

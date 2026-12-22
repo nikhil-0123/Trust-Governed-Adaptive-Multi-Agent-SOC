@@ -194,7 +194,7 @@ class WindowsDetectionPipeline:
             agent_id=self.identity.agent_id,
             os_type="windows",
             soc_api_url=config.soc_api_url,
-            api_token=config.soc_api_token,
+            api_token=(getattr(config, "soc_agent_api_token", "") or config.soc_api_token),
             logger=logger,
             capabilities=self.get_effective_capabilities(),
             heartbeat_interval=15.0,

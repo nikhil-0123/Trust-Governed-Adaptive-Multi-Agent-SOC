@@ -24,6 +24,13 @@
       "tactic": "Credential Access"
     },
     {
+      "mapping_rule_id": "rule_ssh_bruteforce",
+      "detection_type": "ssh_brute_force",
+      "technique_id": "T1110",
+      "technique_name": "Brute Force",
+      "tactic": "Credential Access"
+    },
+    {
       "mapping_rule_id": "rule_process_ubuntu",
       "detection_type": "suspicious_process_execution",
       "technique_id": "T1059.004",

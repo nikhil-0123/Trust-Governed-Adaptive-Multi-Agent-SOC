@@ -71,35 +71,44 @@ def build_incident_threat_graph(
 
     rows = conn.execute(
         """
-        SELECT e.detection_event_id, e.agent_id, e.hostname, e.detection_type, e.severity, e.timestamp, e.data
+        SELECT e.*
         FROM incident_evidence ie
         JOIN events e ON ie.detection_event_id = e.detection_event_id
         WHERE ie.incident_id = ?
-        ORDER BY e.timestamp ASC
         """,
         (incident_id,),
     ).fetchall()
 
+    parsed_rows = []
+    for raw_r in rows:
+        rd = dict(raw_r)
+        data = json.loads(rd["data"]) if isinstance(rd.get("data"), str) else (rd.get("data") or {})
+        ev_ts = rd.get("timestamp") or data.get("timestamp") or rd.get("ingested_at") or ""
+        parsed_rows.append((str(ev_ts), rd, data))
+    parsed_rows.sort(key=lambda item: item[0])
+
     prev_ev_node = ""
-    for r in rows:
-        ev_id = str(r["detection_event_id"])
+    for ev_ts, rd, data in parsed_rows:
+        ev_id = str(rd["detection_event_id"])
+        inner = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}
+        det_type = rd.get("detection_type") or data.get("detection_type")
+        sev = rd.get("severity") or data.get("severity")
+
         ev_node = add_node(
             "detection_event",
             ev_id,
-            label=str(r["detection_type"] or ev_id[:8]),
-            attrs={"severity": r["severity"], "timestamp": r["timestamp"]},
+            label=str(det_type or ev_id[:8]),
+            attrs={"severity": sev, "timestamp": ev_ts},
         )
         add_edge(ev_node, inc_node, "BELONGS_TO", edge_kind="observed", evidence_ref=ev_id)
         if prev_ev_node:
             add_edge(prev_ev_node, ev_node, "PRECEDES_TEMPORALLY", edge_kind="inferred", evidence_ref=f"{prev_ev_node}->{ev_id}")
         prev_ev_node = ev_node
 
-        data = json.loads(r["data"]) if isinstance(r["data"], str) else {}
-        inner = data.get("evidence") if isinstance(data.get("evidence"), dict) else {}
-
-        host_label = str(r["hostname"] or r["agent_id"] or "").strip()
+        host_label = str(rd.get("hostname") or data.get("hostname") or rd.get("agent_id") or "").strip()
+        agent_val = rd.get("agent_id") or data.get("agent_id")
         if host_label:
-            ep_node = add_node("endpoint", r["agent_id"] or host_label, label=host_label)
+            ep_node = add_node("endpoint", agent_val or host_label, label=host_label)
             add_edge(ep_node, ev_node, "OBSERVED_ON", edge_kind="observed", evidence_ref=ev_id)
 
         user = data.get("username") or inner.get("username") or inner.get("target_user")

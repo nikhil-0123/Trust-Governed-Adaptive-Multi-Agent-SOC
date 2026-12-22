@@ -3384,13 +3384,22 @@ def get_incident_similar_memories(
 
     ev_rows = db.execute(
         """
-        SELECT e.detection_type FROM incident_evidence ie
+        SELECT e.data FROM incident_evidence ie
         JOIN events e ON ie.detection_event_id = e.detection_event_id
         WHERE ie.incident_id = ?
         """,
         (incident_id,),
     ).fetchall()
-    det_types = sorted({str(r["detection_type"]) for r in ev_rows if r["detection_type"]})
+    det_types_set = set()
+    for r in ev_rows:
+        try:
+            ev_obj = json.loads(r["data"]) if isinstance(r["data"], str) else (r["data"] or {})
+            dt = ev_obj.get("detection_type") if isinstance(ev_obj, dict) else None
+            if dt:
+                det_types_set.add(str(dt))
+        except Exception:
+            continue
+    det_types = sorted(det_types_set)
     mitre_rows = db.execute("SELECT technique_id FROM threat_context WHERE incident_id = ?", (incident_id,)).fetchall()
     mitre_ids = sorted({str(r["technique_id"]) for r in mitre_rows if r["technique_id"]})
     matches = retrieve_similar_memories(

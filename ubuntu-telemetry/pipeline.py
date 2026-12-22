@@ -178,7 +178,7 @@ class UbuntuDetectionPipeline:
             agent_id=self.identity.agent_id,
             os_type="linux",
             soc_api_url=config.soc_api_url,
-            api_token=config.soc_api_token,
+            api_token=(getattr(config, "soc_agent_api_token", "") or config.soc_api_token),
             logger=self.logger,
             capabilities=capabilities,
             heartbeat_interval=15.0,

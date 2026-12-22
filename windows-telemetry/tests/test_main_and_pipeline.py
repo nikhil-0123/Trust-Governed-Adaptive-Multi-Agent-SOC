@@ -382,5 +382,20 @@ class TestWindowsMainAndPipeline(unittest.TestCase):
         reloaded_collector.initialize()
         self.assertEqual(reloaded_collector.checkpoint_manager.load_checkpoint(), 502)
 
+    def test_heartbeat_worker_uses_per_agent_token_when_configured(self):
+        orig_agent_token = getattr(config, "soc_agent_api_token", "")
+        orig_shared_token = config.soc_api_token
+        try:
+            config.soc_api_token = "shared-soc-token-123"
+            config.soc_agent_api_token = "agent-specific-token-0123456789abcdef"
+            pipeline, _ = self._init_real_pipeline(initial_checkpoint=500)
+            self.assertEqual(pipeline.heartbeat_worker.api_token, "agent-specific-token-0123456789abcdef")
+            self.assertTrue(pipeline.heartbeat_worker._per_agent_auth_ok)
+            self.assertTrue(pipeline.heartbeat_worker._w4_ready)
+            self.assertIn("COMMAND_CONTRACT_W4_V1", pipeline.heartbeat_worker.capabilities)
+        finally:
+            config.soc_agent_api_token = orig_agent_token
+            config.soc_api_token = orig_shared_token
+
 if __name__ == "__main__":
     unittest.main()

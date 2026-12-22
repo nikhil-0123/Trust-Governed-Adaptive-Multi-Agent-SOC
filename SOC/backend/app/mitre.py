@@ -372,7 +372,9 @@ class MitreEngine:
             return "MAPPED"
 
         # 2. Check catalog: validate explicit mitre_technique_id override against base detection_type
-        default_rule = self.rules_by_type.get(det_type) if det_type else None
+        default_rule = None
+        if isinstance(det_type, str) and det_type:
+            default_rule = self.rules_by_type.get(det_type) or self.rules_by_type.get(det_type.strip().lower())
         tech_id_override = evidence.get("mitre_technique_id") if isinstance(evidence, dict) else None
         rule = None
 
