@@ -379,6 +379,10 @@ class MLVectorObservationV1(BaseModel):
         "Security",
         "System",
         "Microsoft-Windows-Sysmon/Operational",
+        "auth.log",
+        "proc",
+        "proc_snapshot",
+        "net_proc",
     ]
     channel_epoch: Optional[int] = Field(default=None, ge=1)
     observed_at_utc: str = Field(..., min_length=1, max_length=64)
@@ -389,10 +393,14 @@ class MLVectorObservationV1(BaseModel):
         "sysmon_proc",
         "sysmon_net",
         "sysmon_dns",
+        "ssh_auth",
+        "sudo",
+        "proc",
+        "net_socket",
         "detection",
         "other",
     ]
-    feature_schema_version: Literal["windows_native_features_v1"]
+    feature_schema_version: Literal["windows_native_features_v1", "ubuntu_native_features_v1"]
     feature_extractor_revision: str
     can_predict: bool
     rule_triggered: bool = False
@@ -450,21 +458,44 @@ class MLVectorObservationV1(BaseModel):
         if abs(parsed_ep - float(self.observed_epoch)) > 0.01:
             raise ValueError("observed_epoch disagrees with observed_at_utc")
 
-        nf_mod = _load_win_native_features_mod()
-        nf_mod.validate_native_feature_types_and_invariants(
-            self.feature_values,
-            self.availability_flags,
-            self.unavailable_reasons,
-        )
-        family_to_code = {
-            "other": 0,
-            "auth": 1,
-            "priv_acct": 2,
-            "sysmon_proc": 3,
-            "sysmon_net": 4,
-            "sysmon_dns": 5,
-            "detection": 6,
-        }
+        if self.feature_schema_version == "windows_native_features_v1":
+            if self.channel not in ("Security", "System", "Microsoft-Windows-Sysmon/Operational"):
+                raise ValueError(f"Channel '{self.channel}' is incompatible with windows_native_features_v1")
+            nf_mod = _load_win_native_features_mod()
+            nf_mod.validate_native_feature_types_and_invariants(
+                self.feature_values,
+                self.availability_flags,
+                self.unavailable_reasons,
+            )
+            family_to_code = {
+                "other": 0,
+                "auth": 1,
+                "priv_acct": 2,
+                "sysmon_proc": 3,
+                "sysmon_net": 4,
+                "sysmon_dns": 5,
+                "detection": 6,
+            }
+        else:
+            if self.channel not in ("auth.log", "proc", "proc_snapshot", "net_proc"):
+                raise ValueError(f"Channel '{self.channel}' is incompatible with ubuntu_native_features_v1")
+            from ml.native_ml.features import validate_ubuntu_native_feature_types_and_invariants
+            ok, ubu_err = validate_ubuntu_native_feature_types_and_invariants(
+                self.feature_values,
+                self.availability_flags,
+            )
+            if not ok:
+                raise ValueError(f"Invalid ubuntu_native_features_v1 payload: {ubu_err}")
+            family_to_code = {
+                "other": 0,
+                "ssh_auth": 1,
+                "sudo": 2,
+                "proc": 3,
+                "net_socket": 4,
+                "detection": 5,
+            }
+        if self.event_family not in family_to_code:
+            raise ValueError(f"event_family '{self.event_family}' is incompatible with {self.feature_schema_version}")
         if int(self.feature_values["event_family_code"]) != family_to_code[self.event_family]:
             raise ValueError(
                 f"event_family '{self.event_family}' disagrees with event_family_code "

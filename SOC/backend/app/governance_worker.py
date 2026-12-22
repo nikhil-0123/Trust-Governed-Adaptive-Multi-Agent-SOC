@@ -376,6 +376,33 @@ class GovernanceWorker(threading.Thread):
             approval_status = "PENDING"
             expires_at = (now_dt + timedelta(seconds=self.approval_timeout_seconds)).isoformat()
 
+        # W29-C: Bind governance decision to matching post-verification assessment snapshot
+        # (prevents stale analysis/assessment reuse; preserves conservative fallback).
+        pv_binding = None
+        try:
+            pv_row = conn.execute(
+                """
+                SELECT pv_id, factor_v_verified_ratio, full_model_trust_score,
+                       calibrated, governance_authoritative, authoritative_source, created_at
+                FROM post_verification_assessments
+                WHERE incident_id = ? AND preliminary_assessment_id = ? AND analysis_id = ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (incident_id, assessment_id, analysis_id),
+            ).fetchone()
+            if pv_row:
+                pv_binding = {
+                    "pv_id": pv_row["pv_id"],
+                    "factor_v_verified_ratio": pv_row["factor_v_verified_ratio"],
+                    "full_model_trust_score": pv_row["full_model_trust_score"],
+                    "calibrated": bool(pv_row["calibrated"]),
+                    "governance_authoritative": bool(pv_row["governance_authoritative"]),
+                    "authoritative_source": pv_row["authoritative_source"],
+                    "created_at": pv_row["created_at"],
+                }
+        except Exception:
+            pv_binding = None
+
         input_snapshot = {
             "incident_id": incident_id,
             "assessment_id": assessment_id,
@@ -383,6 +410,7 @@ class GovernanceWorker(threading.Thread):
             "evidence_revision": evidence_revision,
             "policy_fingerprint": policy_fingerprint,
             "adaptive_reliability_snapshot": adaptive_reliability,
+            "post_verification_binding": pv_binding,
             "authorized_actions": authorized_actions,
             "authorized_actions_digest": authorized_actions_digest,
             "trust_score": assessment_dict["trust_score"],

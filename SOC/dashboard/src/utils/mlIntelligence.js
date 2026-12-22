@@ -166,11 +166,11 @@ export const OTHER_RESEARCH_MODELS_STATUS = Object.freeze([
   }),
   Object.freeze({
     id: 'ubuntu_track',
-    name: 'Ubuntu Physical Collection & Validation',
+    name: 'Ubuntu Telemetry & Validation',
     track: 'ubuntu-telemetry / ubuntu_native_*',
-    status: 'HOLD',
-    compatibility: 'Physical Ubuntu host unavailable',
-    summary: 'Ubuntu physical telemetry collection, model training, and live validation remain on HOLD.'
+    status: 'EXPERIMENTAL',
+    compatibility: 'Ubuntu VM telemetry & rule detection active',
+    summary: 'Ubuntu telemetry collection, rule-based detection, and SOC forwarding are active; native Ubuntu ML training remains pending.'
   })
 ]);
 

@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch, MagicMock
 import logging
 import json
+from config.settings import config
 from transport.heartbeat import HeartbeatWorker
 
 class TestHeartbeatWorker(unittest.TestCase):
@@ -33,6 +34,23 @@ class TestHeartbeatWorker(unittest.TestCase):
         self.assertTrue(mock_urlopen.called)
         req = mock_urlopen.call_args[0][0]
         self.assertEqual(req.full_url, "http://127.0.0.1:8000/api/v1/endpoints/heartbeat")
+        hb_payload = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(hb_payload["agent_version"], config.version)
+
+    @patch("urllib.request.urlopen")
+    def test_handle_command_get_status_uses_config_version(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.__enter__.return_value = mock_resp
+        mock_urlopen.return_value = mock_resp
+
+        cmd = {"command_id": "cmd-789", "command_type": "GET_STATUS"}
+        self.worker._handle_command(cmd)
+
+        req = mock_urlopen.call_args[0][0]
+        payload = json.loads(req.data.decode("utf-8"))
+        self.assertEqual(payload["status"], "EXECUTED")
+        self.assertEqual(payload["result"]["agent_version"], config.version)
 
     @patch("urllib.request.urlopen")
     def test_handle_command_get_health(self, mock_urlopen):

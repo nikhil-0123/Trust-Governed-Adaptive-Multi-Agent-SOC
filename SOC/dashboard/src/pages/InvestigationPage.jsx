@@ -62,6 +62,9 @@ export function InvestigationPage({
     assessment: null,
     analysis: null,
     governance: null,
+    threatIntel: { matches: [], advisory_only: true, overrides_governance: false },
+    threatMemory: { matches: [], advisory_only: true, authorizes_response: false },
+    threatGraph: { nodes: [], edges: [], stats: null, engine: null },
     errors: {},
   });
   const [isLoading, setIsLoading] = useState(false);
@@ -94,13 +97,16 @@ export function InvestigationPage({
     setFeedbackStatus(null);
 
     try {
-      const [evRes, entRes, mitRes, assRes, anRes, govRes] = await Promise.allSettled([
+      const [evRes, entRes, mitRes, assRes, anRes, govRes, tiRes, memRes, graphRes] = await Promise.allSettled([
         api.getIncidentEvidence(incidentId, { signal: controller.signal }),
         api.getIncidentEntities(incidentId, { signal: controller.signal }),
         api.getIncidentMitre(incidentId, { signal: controller.signal }),
         api.getIncidentAssessment(incidentId, { signal: controller.signal }),
         api.getIncidentAnalysis(incidentId, { signal: controller.signal }),
         api.getIncidentGovernance(incidentId, { signal: controller.signal }),
+        api.getIncidentThreatIntel(incidentId, { signal: controller.signal }),
+        api.getIncidentThreatMemory(incidentId, 5, { signal: controller.signal }),
+        api.getIncidentThreatGraph(incidentId, { signal: controller.signal }),
       ]);
 
       if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
@@ -122,6 +128,9 @@ export function InvestigationPage({
         assessment: extract(assRes, null, 'assessment'),
         analysis: extract(anRes, null, 'analysis'),
         governance: extract(govRes, null, 'governance'),
+        threatIntel: extract(tiRes, { matches: [], advisory_only: true, overrides_governance: false }, 'threatIntel'),
+        threatMemory: extract(memRes, { matches: [], advisory_only: true, authorizes_response: false }, 'threatMemory'),
+        threatGraph: extract(graphRes, { nodes: [], edges: [], stats: null, engine: null }, 'threatGraph'),
         errors,
       });
 
@@ -559,6 +568,106 @@ export function InvestigationPage({
                     >
                       Open Full AI &amp; ML Workspace
                     </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4 lg:col-span-2">
+                <SectionHeader
+                  title="Threat Intelligence IOC Matches (Advisory Only)"
+                  subtitle="Matched indicators never override deterministic governance decisions"
+                  icon={ShieldCheck}
+                />
+                {state.errors.threatIntel ? (
+                  <UnavailableState
+                    title="Threat Intelligence Unavailable"
+                    reason={state.errors.threatIntel}
+                  />
+                ) : !Array.isArray(state.threatIntel?.matches) || state.threatIntel.matches.length === 0 ? (
+                  <EmptyState
+                    title="No Active IOC Matches"
+                    description="No stored or live non-expired STIX/IOC indicators matched this incident's evidence."
+                  />
+                ) : (
+                  <div className="space-y-2 text-xs font-mono">
+                    {state.threatIntel.matches.map((m) => (
+                      <div key={`${m.detection_event_id}-${m.ioc_id}`} className="p-3 rounded-lg bg-soc-panel border border-soc-border flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <span className="text-amber-400 font-bold uppercase mr-2">{m.ioc_type}</span>
+                          <span className="text-soc-textMain break-all">{m.ioc_value}</span>
+                          <div className="text-[10px] text-soc-textMuted">
+                            Source: {m.source} • Event: {m.detection_event_id?.slice(0, 12)}...
+                            {m.expires_at ? ` • Expires: ${m.expires_at}` : ' • No expiry'}
+                          </div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-amber-300 text-[10px]">
+                          Conf {Math.round((m.confidence ?? 0) * 100)}% • Advisory
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* W26-B: Trust-Validated Threat Memory Matches */}
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+                <SectionHeader
+                  title="Similar Verified Incidents (Threat Memory f12)"
+                  subtitle="Trust-gated historical knowledge (advisory only; never authorizes response)"
+                  icon={BrainCircuit}
+                />
+                {!Array.isArray(state.threatMemory?.matches) || state.threatMemory.matches.length === 0 ? (
+                  <EmptyState
+                    title="No Similar Verified Memories"
+                    description="No active trust-validated historical entries matched this incident."
+                  />
+                ) : (
+                  <div className="space-y-2 text-xs font-mono">
+                    {state.threatMemory.matches.map((m) => (
+                      <div key={m.memory_id} className="p-3 rounded-lg bg-soc-panel border border-soc-border space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-cyan-400 font-bold">v{m.version} • {m.source_incident_id?.slice(0, 12)}</span>
+                          <span className="text-emerald-400">Rel {Math.round((m.relevance ?? 0) * 100)}%</span>
+                        </div>
+                        <p className="text-soc-textMain font-sans">{m.summary}</p>
+                        <div className="text-[10px] text-soc-textMuted">
+                          Trust {Math.round((m.trust_score ?? 0) * 100)}% • {m.verification_status} • Advisory
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* W26-C: Evidence-Backed Threat Graph Explorer */}
+              <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+                <SectionHeader
+                  title="Evidence-Backed Threat Graph"
+                  subtitle={`Engine: ${state.threatGraph?.engine || 'unavailable'} • Observed vs inferred edges`}
+                  icon={Crosshair}
+                />
+                {!Array.isArray(state.threatGraph?.nodes) || state.threatGraph.nodes.length === 0 ? (
+                  <EmptyState
+                    title="No Graph Entities"
+                    description="No evidence-backed entities extracted for this incident."
+                  />
+                ) : (
+                  <div className="space-y-3 text-xs font-mono">
+                    <div className="flex flex-wrap gap-3 text-[11px]">
+                      <span>Nodes: <strong className="text-cyan-400">{state.threatGraph.stats?.node_count ?? state.threatGraph.nodes.length}</strong></span>
+                      <span>Observed edges: <strong className="text-emerald-400">{state.threatGraph.stats?.observed_edges ?? 0}</strong></span>
+                      <span>Inferred edges: <strong className="text-amber-400">{state.threatGraph.stats?.inferred_edges ?? 0}</strong></span>
+                    </div>
+                    <div className="max-h-48 overflow-y-auto space-y-1">
+                      {(state.threatGraph.edges || []).slice(0, 25).map((edge, idx) => (
+                        <div key={`${edge.source}-${edge.target}-${idx}`} className="px-2.5 py-1.5 rounded bg-soc-panel border border-soc-border flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-soc-textMain truncate">{edge.source} —[{edge.relation}]→ {edge.target}</span>
+                          <span className={edge.edge_kind === 'observed' ? 'text-emerald-400 shrink-0' : 'text-amber-400 shrink-0'}>
+                            {edge.edge_kind}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

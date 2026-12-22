@@ -19,7 +19,7 @@ export const PINNED_TACTIC_CATALOG = [
     name: 'Execution',
     techniques: [
       { id: 'T1059.001', name: 'Command and Scripting Interpreter: PowerShell', source: 'windows_suspicious_powershell', note: 'PowerShell script/encoded execution' },
-      { id: 'T1059.004', name: 'Command and Scripting Interpreter: Unix Shell', source: 'suspicious_process_execution', note: 'Evidence-gated Unix shell execution (Ubuntu on HOLD)' },
+      { id: 'T1059.004', name: 'Command and Scripting Interpreter: Unix Shell', source: 'suspicious_process_execution', note: 'Evidence-gated Unix shell execution (Ubuntu/Linux telemetry)' },
     ],
   },
   {

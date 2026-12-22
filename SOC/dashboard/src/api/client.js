@@ -615,4 +615,74 @@ export const api = {
       ...options,
     });
   },
+
+  // W13/W14: Endpoint Stats, Threat Intelligence & SOC Manager Health
+  async getEndpointStats(agentId, options = {}) {
+    return await request(`/api/v1/endpoints/${encodeURIComponent(agentId)}/stats`, options);
+  },
+
+  async getThreatIntelIocs(params = {}, options = {}) {
+    const qs = new URLSearchParams();
+    if (params.iocType) qs.set('ioc_type', params.iocType);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const query = qs.toString();
+    return await request(`/api/v1/threat-intel/iocs${query ? `?${query}` : ''}`, options);
+  },
+
+  async ingestThreatIntelStixBundle(bundle, source = 'stix_bundle', options = {}) {
+    const qs = new URLSearchParams({ source });
+    return await request(`/api/v1/threat-intel/stix-bundle?${qs.toString()}`, {
+      method: 'POST',
+      body: JSON.stringify(bundle),
+      ...options,
+    });
+  },
+
+  async refreshThreatIntelFeed(options = {}) {
+    return await request('/api/v1/threat-intel/refresh', {
+      method: 'POST',
+      ...options,
+    });
+  },
+
+  async getIncidentThreatIntel(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/threat-intel`, options);
+  },
+
+  async getManagerHealth(options = {}) {
+    return await request('/api/v1/manager/health', options);
+  },
+
+  // W26: Threat Memory (f12), Threat Graph (NetworkX), Storage Diagnostics
+  async getThreatMemory(params = {}, options = {}) {
+    const qs = new URLSearchParams();
+    if (params.status) qs.set('status', params.status);
+    if (params.limit) qs.set('limit', String(params.limit));
+    const query = qs.toString();
+    return await request(`/api/v1/threat-memory${query ? `?${query}` : ''}`, options);
+  },
+
+  async getIncidentThreatMemory(incidentId, topK = 5, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/threat-memory?top_k=${encodeURIComponent(String(topK))}`, options);
+  },
+
+  async invalidateThreatMemory(memoryId, reason = 'analyst_invalidation', options = {}) {
+    return await request(`/api/v1/threat-memory/${encodeURIComponent(memoryId)}/invalidate`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+      ...options,
+    });
+  },
+
+  async getIncidentThreatGraph(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/graph`, options);
+  },
+
+  async getThreatGraphSummary(limit = 25, options = {}) {
+    return await request(`/api/v1/threat-graph/summary?limit=${encodeURIComponent(String(limit))}`, options);
+  },
+
+  async getStorageInfo(options = {}) {
+    return await request('/api/v1/system/storage-info', options);
+  },
 };

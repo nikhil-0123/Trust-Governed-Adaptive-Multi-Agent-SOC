@@ -8,7 +8,12 @@ from typing import Optional
 DB_PATH = os.getenv("SOC_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "soc_central.db"))
 
 def open_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
-    """Open a SQLite connection with concurrency/safety PRAGMAs inside leak-safe setup."""
+    """Open a configured DB connection (SQLite3 WAL default; PostgreSQL opt-in via env)."""
+    use_pg = os.getenv("TGAM_USE_POSTGRES_PRIMARY", "false").strip().lower() in ("1", "true", "yes")
+    if use_pg and db_path is None:
+        from app.db_compat import PostgresStorageAdapter, is_postgres_runtime_ready
+        if is_postgres_runtime_ready():
+            return PostgresStorageAdapter().connect()
     target = db_path or DB_PATH
     conn = sqlite3.connect(target, timeout=10.0, check_same_thread=False)
     try:
@@ -23,6 +28,12 @@ def open_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
 
 
 def init_db():
+    use_pg = os.getenv("TGAM_USE_POSTGRES_PRIMARY", "false").strip().lower() in ("1", "true", "yes")
+    if use_pg:
+        from app.db_compat import PostgresStorageAdapter, is_postgres_runtime_ready
+        if is_postgres_runtime_ready():
+            PostgresStorageAdapter().ensure_schema()
+            return
     conn = open_connection(DB_PATH)
     try:
         # Enable WAL journal mode for concurrent reader/worker throughput

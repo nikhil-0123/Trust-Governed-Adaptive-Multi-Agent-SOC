@@ -86,7 +86,18 @@ class TestAssessmentEngineDB(unittest.TestCase):
         self.assertEqual(row["risk_score"], 1.0) # S only
         expl = json.loads(row["risk_explanation"])
         self.assertEqual(expl["normalized_C"], None)
+        self.assertEqual(expl["C_effective"], 0.0)
+        self.assertEqual(expl["mitre_availability"], "UNAVAILABLE")
+        self.assertEqual(expl["available_factors"], ["S"])
+        self.assertEqual(expl["observed_factors"], ["S"])
+        self.assertEqual(expl["configured_factors"], ["S", "A", "I", "C"])
+        self.assertEqual(expl["fallback_factors"], {"C": 0.0})
         self.assertIn("C", expl["excluded_factors"])
+        self.assertNotIn("C", expl["available_factors"])
+        self.assertEqual(
+            set(expl["available_factors"]) & set(expl["excluded_factors"]),
+            set(),
+        )
 
     def test_risk_s_and_c_multiple_distinct(self):
         inc_id = "inc_risk_2"
@@ -106,6 +117,10 @@ class TestAssessmentEngineDB(unittest.TestCase):
         self.assertAlmostEqual(row["risk_score"], 0.725)
         expl = json.loads(row["risk_explanation"])
         self.assertAlmostEqual(expl["normalized_C"], 0.9)
+        self.assertEqual(expl["available_factors"], ["S", "C"])
+        self.assertEqual(expl["observed_factors"], ["S", "C"])
+        self.assertEqual(expl["excluded_factors"], ["A", "I"])
+        self.assertEqual(expl["fallback_factors"], {})
 
     def test_append_only_persistence_and_latest(self):
         inc_id = "inc_persist"

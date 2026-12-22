@@ -49,43 +49,137 @@ class NetworkCollector:
             return "0.0.0.0", 0
 
     @staticmethod
-    def _map_socket_inodes_to_processes(proc_dir: str = "/proc") -> Tuple[Dict[int, Tuple[int, str]], bool]:
-        """Maps socket:<inode> links under /proc/<pid>/fd to (pid, name), flagging permission restrictions."""
-        mapping: Dict[int, Tuple[int, str]] = {}
-        permission_denied_seen = False
-        if not os.path.exists(proc_dir):
-            return mapping, False
+    def _read_proc_uid(pid_dir: str) -> Optional[int]:
+        """Reads the real UID from /proc/<pid>/status when accessible."""
+        status_path = os.path.join(pid_dir, "status")
         try:
-            for entry in os.listdir(proc_dir):
-                if not entry.isdigit():
-                    continue
-                pid = int(entry)
-                fd_dir = os.path.join(proc_dir, entry, "fd")
-                proc_name = "unknown"
+            with open(status_path, "r", encoding="utf-8", errors="replace") as sf:
+                for line in sf:
+                    if line.startswith("Uid:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            return int(parts[1])
+                        return None
+        except OSError:
+            return None
+        return None
+
+    @staticmethod
+    def _read_proc_comm(pid_dir: str) -> str:
+        """Reads process name from /proc/<pid>/comm when accessible."""
+        try:
+            with open(os.path.join(pid_dir, "comm"), "r", encoding="utf-8", errors="replace") as cf:
+                return cf.read().strip() or "unknown"
+        except OSError:
+            return "unknown"
+
+    @classmethod
+    def _scan_proc_socket_inodes(
+        cls,
+        proc_dir: str = "/proc",
+        target_inodes: Optional[Set[int]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Scans /proc/<pid>/fd once to resolve requested socket inodes.
+        Separates global scan completeness from per-UID permission restrictions
+        and preserves multi-owner ambiguity instead of inventing unique ownership.
+        """
+        inode_owners: Dict[int, Set[Tuple[int, str]]] = {}
+        permission_denied_seen = False
+        restricted_uids: Set[int] = set()
+        restricted_unknown_uid = False
+        exited_process_races = 0
+
+        if not os.path.exists(proc_dir):
+            return {
+                "inode_owners": inode_owners,
+                "permission_denied_seen": False,
+                "restricted_uids": restricted_uids,
+                "restricted_unknown_uid": False,
+                "exited_process_races": 0,
+            }
+
+        try:
+            entries = os.listdir(proc_dir)
+        except OSError:
+            return {
+                "inode_owners": inode_owners,
+                "permission_denied_seen": False,
+                "restricted_uids": restricted_uids,
+                "restricted_unknown_uid": False,
+                "exited_process_races": 0,
+            }
+
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            pid_dir = os.path.join(proc_dir, entry)
+            fd_dir = os.path.join(pid_dir, "fd")
+            proc_name: Optional[str] = None
+            pid_perm_denied = False
+
+            try:
+                fd_entries = os.listdir(fd_dir)
+            except PermissionError:
+                pid_perm_denied = True
+                fd_entries = []
+            except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+                exited_process_races += 1
+                continue
+            except OSError:
+                continue
+
+            for fd in fd_entries:
                 try:
-                    with open(os.path.join(proc_dir, entry, "comm"), "r", encoding="utf-8", errors="replace") as cf:
-                        proc_name = cf.read().strip() or "unknown"
-                except Exception:
-                    pass
-                try:
-                    for fd in os.listdir(fd_dir):
-                        try:
-                            target = os.readlink(os.path.join(fd_dir, fd))
-                            if target.startswith("socket:[") and target.endswith("]"):
-                                inode_str = target[8:-1]
-                                if inode_str.isdigit():
-                                    mapping[int(inode_str)] = (pid, proc_name)
-                        except PermissionError:
-                            permission_denied_seen = True
-                        except Exception:
-                            pass
+                    target = os.readlink(os.path.join(fd_dir, fd))
                 except PermissionError:
-                    permission_denied_seen = True
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        return mapping, permission_denied_seen
+                    pid_perm_denied = True
+                    continue
+                except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+                    exited_process_races += 1
+                    continue
+                except OSError:
+                    continue
+
+                if target.startswith("socket:[") and target.endswith("]"):
+                    inode_str = target[8:-1]
+                    if inode_str.isdigit():
+                        inode_int = int(inode_str)
+                        if target_inodes is not None and inode_int not in target_inodes:
+                            continue
+                        if proc_name is None:
+                            proc_name = cls._read_proc_comm(pid_dir)
+                        inode_owners.setdefault(inode_int, set()).add((pid, proc_name))
+
+            if pid_perm_denied:
+                permission_denied_seen = True
+                proc_uid = cls._read_proc_uid(pid_dir)
+                if proc_uid is not None:
+                    restricted_uids.add(proc_uid)
+                else:
+                    restricted_unknown_uid = True
+
+        return {
+            "inode_owners": inode_owners,
+            "permission_denied_seen": permission_denied_seen,
+            "restricted_uids": restricted_uids,
+            "restricted_unknown_uid": restricted_unknown_uid,
+            "exited_process_races": exited_process_races,
+        }
+
+    @classmethod
+    def _map_socket_inodes_to_processes(cls, proc_dir: str = "/proc") -> Tuple[Dict[int, Tuple[int, str]], bool]:
+        """
+        Backward-compatible helper mapping uniquely owned socket:<inode> links to (pid, name).
+        Ambiguous shared inodes are omitted so unique ownership is never fabricated.
+        """
+        scan = cls._scan_proc_socket_inodes(proc_dir=proc_dir, target_inodes=None)
+        mapping: Dict[int, Tuple[int, str]] = {}
+        for inode, owners in scan["inode_owners"].items():
+            if len(owners) == 1:
+                mapping[inode] = next(iter(owners))
+        return mapping, bool(scan["permission_denied_seen"])
 
     def collect_sockets(
         self,
@@ -96,9 +190,10 @@ class NetworkCollector:
         if tcp_paths is None:
             tcp_paths = ["/proc/net/tcp", "/proc/net/tcp6"]
 
-        inode_map, perm_denied = self._map_socket_inodes_to_processes(proc_dir)
         observed_at = datetime.now(timezone.utc).isoformat()
-        sockets = []
+        raw_sockets: List[Dict[str, Any]] = []
+        target_inodes: Set[int] = set()
+
         for path in tcp_paths:
             if not os.path.exists(path):
                 continue
@@ -115,17 +210,9 @@ class NetworkCollector:
                         state_name = TCP_STATES.get(state_code, "UNKNOWN")
                         uid = int(parts[7]) if len(parts) > 7 and parts[7].isdigit() else None
                         inode = int(parts[9]) if len(parts) > 9 and parts[9].isdigit() else None
-
-                        pid, proc_name = (None, None)
-                        if inode is not None and inode in inode_map:
-                            pid, proc_name = inode_map[inode]
-                            proc_vis = "resolved"
-                        elif perm_denied:
-                            proc_vis = "unavailable_permission_denied"
-                        else:
-                            proc_vis = "unmatched"
-
-                        sockets.append({
+                        if inode is not None and inode > 0:
+                            target_inodes.add(inode)
+                        raw_sockets.append({
                             "protocol": proto,
                             "local_ip": local_ip,
                             "local_port": local_port,
@@ -134,14 +221,54 @@ class NetworkCollector:
                             "state": state_name,
                             "uid": uid,
                             "inode": inode,
-                            "pid": pid,
-                            "process_name": proc_name,
-                            "process_visibility": proc_vis,
-                            "visibility": "socket_snapshot",
-                            "timestamp": observed_at,
                         })
             except Exception as e:
                 self.logger.warning(f"Error inspecting {path}: {e}")
+
+        if not raw_sockets:
+            return []
+
+        if target_inodes:
+            scan = self._scan_proc_socket_inodes(proc_dir=proc_dir, target_inodes=target_inodes)
+            inode_owners: Dict[int, Set[Tuple[int, str]]] = scan["inode_owners"]
+            restricted_uids: Set[int] = scan["restricted_uids"]
+        else:
+            inode_owners = {}
+            restricted_uids = set()
+
+        sockets: List[Dict[str, Any]] = []
+        for entry in raw_sockets:
+            inode = entry["inode"]
+            uid = entry["uid"]
+            owners = sorted(inode_owners.get(inode, set())) if (inode is not None and inode > 0) else []
+
+            pid: Optional[int] = None
+            proc_name: Optional[str] = None
+            if len(owners) == 1:
+                pid, proc_name = owners[0]
+                proc_vis = "resolved"
+            elif len(owners) > 1:
+                proc_vis = "ambiguous_shared_inode"
+            elif uid is not None and uid in restricted_uids:
+                proc_vis = "unavailable_permission_denied"
+            else:
+                proc_vis = "unmatched"
+
+            sockets.append({
+                "protocol": entry["protocol"],
+                "local_ip": entry["local_ip"],
+                "local_port": entry["local_port"],
+                "remote_ip": entry["remote_ip"],
+                "remote_port": entry["remote_port"],
+                "state": entry["state"],
+                "uid": uid,
+                "inode": inode,
+                "pid": pid,
+                "process_name": proc_name,
+                "process_visibility": proc_vis,
+                "visibility": "socket_snapshot",
+                "timestamp": observed_at,
+            })
 
         return sockets
 

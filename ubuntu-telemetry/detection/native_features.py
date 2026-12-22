@@ -17,11 +17,27 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import ipaddress
+import json
+import math
 import re
-from typing import Any, Deque, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Mapping, Optional, Tuple
 
 UBUNTU_NATIVE_SCHEMA_VERSION = "ubuntu_native_features_v1"
+UBUNTU_NATIVE_EXTRACTOR_VERSION = "1.0.0"
+
+UNAVAILABLE_PROCESS_VISIBILITY = frozenset(
+    {
+        None,
+        "",
+        "unavailable",
+        "unavailable_permission_denied",
+        "permission_restricted",
+        "unmatched",
+        "ambiguous_shared_inode",
+    }
+)
 
 _SUSPICIOUS_SOCKET_PORTS = frozenset({4444, 5555, 1337, 31337, 6666, 9001})
 _SUSPICIOUS_CMD_PATTERNS = (
@@ -265,9 +281,11 @@ class UbuntuNativeFeatureExtractor:
         username = event.get("username") or evidence.get("username")
         username = str(username).strip() if username and str(username).strip() not in ("", "-") else None
 
+        raw_pvis = evidence.get("process_visibility")
+        norm_pvis = str(raw_pvis).strip().lower() if isinstance(raw_pvis, str) else None
         proc_vis = (
             bool(evidence.get("exe_accessible"))
-            or evidence.get("process_visibility") not in (None, "unavailable", "permission_restricted")
+            or (norm_pvis is not None and norm_pvis not in UNAVAILABLE_PROCESS_VISIBILITY)
         )
         sock_state = str(evidence.get("state") or "").upper()
         is_outbound_sock = 1.0 if (
@@ -538,3 +556,80 @@ class UbuntuNativeFeatureExtractor:
                 "is_outbound_socket": bool(is_outbound_sock),
             },
         )
+
+
+def build_ubuntu_native_extractor_revision(
+    *,
+    extractor_version: str = UBUNTU_NATIVE_EXTRACTOR_VERSION,
+    retention_seconds: float = 900.0,
+    max_events_per_host: int = 20000,
+    max_dedup_cache: int = 50000,
+) -> str:
+    """Computes deterministic SHA-256 revision digest for Ubuntu native feature extraction semantics."""
+    manifest = {
+        "schema_version": UBUNTU_NATIVE_SCHEMA_VERSION,
+        "extractor_version": str(extractor_version),
+        "context_columns": list(UBUNTU_NATIVE_CONTEXT_COLUMNS),
+        "feature_columns": list(UBUNTU_NATIVE_FEATURE_COLUMNS),
+        "availability_columns": list(UBUNTU_NATIVE_AVAILABILITY_COLUMNS),
+        "suspicious_socket_ports": sorted(_SUSPICIOUS_SOCKET_PORTS),
+        "suspicious_cmd_patterns": list(_SUSPICIOUS_CMD_PATTERNS),
+        "unavailable_process_visibility": sorted(x for x in UNAVAILABLE_PROCESS_VISIBILITY if isinstance(x, str)),
+        "retention_seconds": float(retention_seconds),
+        "max_events_per_host": int(max_events_per_host),
+        "max_dedup_cache": int(max_dedup_cache),
+    }
+    encoded = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+DEFAULT_UBUNTU_NATIVE_EXTRACTOR_REVISION: str = build_ubuntu_native_extractor_revision()
+
+
+def compute_ubuntu_observation_id(
+    *,
+    agent_id: str,
+    channel: str,
+    source_event_id: str,
+    detection_event_id: Optional[str] = None,
+    observation_role: str = "routine_source",
+) -> str:
+    """Deterministic SHA-256 identity separating routine observations from derived detections."""
+    payload = {
+        "os": "ubuntu",
+        "schema_version": UBUNTU_NATIVE_SCHEMA_VERSION,
+        "agent_id": str(agent_id).strip(),
+        "channel": str(channel).strip(),
+        "source_event_id": str(source_event_id).strip(),
+        "detection_event_id": str(detection_event_id).strip() if detection_event_id else None,
+        "observation_role": str(observation_role).strip(),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_ubuntu_native_feature_types_and_invariants(
+    feature_values: Mapping[str, Any],
+    availability_flags: Mapping[str, Any],
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates strict missingness parity and numeric hygiene for `ubuntu_native_features_v1`:
+    - Every feature column must have an explicit 0/1 availability flag (never bool-ambiguous or missing).
+    - When availability == 0, the feature value MUST be None (never fabricated 0.0).
+    - When availability == 1, the feature value MUST be a finite number (genuine 0.0 is valid).
+    """
+    for col in UBUNTU_NATIVE_FEATURE_COLUMNS:
+        avail_key = f"{col}_available"
+        if avail_key not in availability_flags:
+            return False, f"MISSING_AVAILABILITY_FLAG:{avail_key}"
+        flag = availability_flags[avail_key]
+        if isinstance(flag, bool) or flag not in (0, 1):
+            return False, f"INVALID_AVAILABILITY_FLAG:{avail_key}"
+        val = feature_values.get(col)
+        if flag == 0:
+            if val is not None:
+                return False, f"UNAVAILABLE_FEATURE_NON_NULL:{col}"
+        else:
+            if val is None or isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                return False, f"INVALID_AVAILABLE_FEATURE_VALUE:{col}"
+    return True, None

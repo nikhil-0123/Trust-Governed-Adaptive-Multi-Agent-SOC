@@ -1,0 +1,52 @@
+services:
+  soc-backend:
+    build:
+      context: ./SOC/backend
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      EXECUTION_MODE: ${EXECUTION_MODE:-DEMONSTRATION}
+      SOC_API_TOKEN: ${SOC_API_TOKEN:?Set SOC_API_TOKEN in .env}
+      SOC_ADMIN_API_TOKEN: ${SOC_ADMIN_API_TOKEN:?Set SOC_ADMIN_API_TOKEN in .env}
+      SOC_REAL_CONTAINMENT_ENABLED: "false"
+      SOC_ML_MODE: ${SOC_ML_MODE:-shadow}
+      TGAM_REASONING_PROVIDER: ${TGAM_REASONING_PROVIDER:-mock}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:4b}
+      TGAM_USE_POSTGRES_PRIMARY: ${TGAM_USE_POSTGRES_PRIMARY:-false}
+      TGAM_DATABASE_URL: ${TGAM_DATABASE_URL:-}
+    volumes:
+      - soc_data:/app/data
+      - ./SOC/manager:/manager:ro
+    restart: unless-stopped
+
+  soc-dashboard:
+    build:
+      context: ./SOC/dashboard
+      dockerfile: Dockerfile
+    ports:
+      - "5173:80"
+    depends_on:
+      - soc-backend
+    restart: unless-stopped
+
+  # Optional PostgreSQL + pgvector profile (run with: docker compose --profile postgres up)
+  postgres:
+    image: pgvector/pgvector:pg16
+    profiles: ["postgres"]
+    environment:
+      POSTGRES_DB: tgam_soc
+      POSTGRES_USER: tgam_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_env}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tgam_user -d tgam_soc"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  soc_data:
+  pg_data:

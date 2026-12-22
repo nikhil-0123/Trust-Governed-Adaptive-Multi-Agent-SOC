@@ -25,7 +25,7 @@ SSH_ACCEPTED_RE = re.compile(
     r"Accepted\s+(?P<method>\S+)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\d{1,3}(?:\.\d{1,3}){3}|[a-fA-F0-9:]+)\s+port\s+(?P<port>\d+)"
 )
 SSH_INVALID_USER_RE = re.compile(
-    r"Invalid\s+user\s+(?P<user>\S+)\s+from\s+(?P<ip>\d{1,3}(?:\.\d{1,3}){3}|[a-fA-F0-9:]+)"
+    r"Invalid\s+user\s+(?P<user>\S+)\s+from\s+(?P<ip>\d{1,3}(?:\.\d{1,3}){3}|[a-fA-F0-9:]+)(?:\s+port\s+(?P<port>\d+))?"
 )
 
 # Sudo regexes
@@ -421,6 +421,7 @@ class AuthLogCollector:
                     auth_status = "failed"
                     username = m_ssh_inv.group("user")
                     source_ip = m_ssh_inv.group("ip")
+                    port = int(m_ssh_inv.group("port")) if m_ssh_inv.group("port") else None
                     event_subtype = "ssh_invalid_user"
                 else:
                     # Check Sudo failure

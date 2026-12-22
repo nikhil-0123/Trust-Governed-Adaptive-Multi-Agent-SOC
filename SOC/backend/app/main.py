@@ -227,47 +227,76 @@ assessment_worker = None
 reasoning_worker = None
 governance_worker = None
 shadow_ml_worker = None
+soc_manager = None
+
+
+def _load_soc_manager_cls():
+    import importlib.util
+    from pathlib import Path
+    orch_path = Path(__file__).resolve().parents[2] / "manager" / "orchestrator.py"
+    spec = importlib.util.spec_from_file_location("tgam_soc_manager_orchestrator", str(orch_path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.SOCManagerOrchestrator
+
 
 def startup_event():
     if is_demonstration_mode():
         validate_demonstration_security_config()
     database.init_db()
+    try:
+        from app.threat_intel import ensure_threat_intel_schema
+        from app.threat_memory import ensure_threat_memory_schema
+        ti_conn = database.open_connection()
+        try:
+            ensure_threat_intel_schema(ti_conn)
+            ensure_threat_memory_schema(ti_conn)
+            ti_conn.commit()
+        finally:
+            ti_conn.close()
+    except Exception as exc:
+        logger.warning(f"Threat intel/memory schema init skipped: {exc}")
+
     if os.getenv("DISABLE_STARTUP_WORKERS") == "1":
         return
-    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker
+    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker, soc_manager
     fusion_worker = FusionWorker()
-    fusion_worker.start()
     mitre_worker = MitreWorker()
-    mitre_worker.start()
     assessment_worker = AssessmentWorker()
-    assessment_worker.start()
     reasoning_worker = ReasoningWorker()
-    reasoning_worker.start()
     governance_worker = GovernanceWorker()
-    governance_worker.start()
     shadow_ml_worker = ShadowMLWorker()
-    shadow_ml_worker.start()
+
+    manager_cls = _load_soc_manager_cls()
+    if manager_cls is not None:
+        soc_manager = manager_cls(
+            workers=[
+                ("fusion", fusion_worker),
+                ("mitre", mitre_worker),
+                ("assessment", assessment_worker),
+                ("reasoning", reasoning_worker),
+                ("governance", governance_worker),
+                ("ml_shadow", shadow_ml_worker),
+            ],
+            logger=logger,
+        )
+        soc_manager.start_all()
+    else:
+        for w in (fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker):
+            w.start()
+
 
 def shutdown_event():
-    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker
-    if fusion_worker:
-        fusion_worker.stop()
-        fusion_worker.join(timeout=5.0)
-    if mitre_worker:
-        mitre_worker.stop()
-        mitre_worker.join(timeout=5.0)
-    if assessment_worker:
-        assessment_worker.stop()
-        assessment_worker.join(timeout=5.0)
-    if reasoning_worker:
-        reasoning_worker.stop()
-        reasoning_worker.join(timeout=5.0)
-    if governance_worker:
-        governance_worker.stop()
-        governance_worker.join(timeout=5.0)
-    if shadow_ml_worker:
-        shadow_ml_worker.stop()
-        shadow_ml_worker.join(timeout=5.0)
+    global fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker, soc_manager
+    if soc_manager is not None:
+        soc_manager.stop_all()
+        soc_manager = None
+    for w in (fusion_worker, mitre_worker, assessment_worker, reasoning_worker, governance_worker, shadow_ml_worker):
+        if w is not None:
+            if hasattr(w, "join"):
+                w.join(timeout=5.0)
 
 def get_db():
     conn = database.open_connection()
@@ -3163,3 +3192,304 @@ def get_detector_reliability(
         }
         detectors.append(est)
     return {"config": cfg, "detectors": detectors}
+
+
+@app.get("/api/v1/endpoints/{agent_id}/stats")
+def get_endpoint_stats(
+    agent_id: str,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    ep_row = db.execute(
+        "SELECT agent_id, hostname, os, status, last_heartbeat, agent_version, capabilities FROM endpoints WHERE agent_id = ?",
+        (agent_id,),
+    ).fetchone()
+    if not ep_row:
+        raise HTTPException(status_code=404, detail="Endpoint not found")
+    ep = dict(ep_row)
+    ev_count = int(
+        db.execute("SELECT COUNT(*) FROM events WHERE agent_id = ?", (agent_id,)).fetchone()[0]
+    )
+    inc_count = int(
+        db.execute(
+            """
+            SELECT COUNT(DISTINCT ie.incident_id)
+            FROM incident_evidence ie
+            JOIN events e ON ie.detection_event_id = e.detection_event_id
+            WHERE e.agent_id = ?
+            """,
+            (agent_id,),
+        ).fetchone()[0]
+    )
+    try:
+        caps = json.loads(ep["capabilities"]) if isinstance(ep.get("capabilities"), str) else (ep.get("capabilities") or [])
+    except Exception:
+        caps = []
+    return {
+        "agent_id": ep["agent_id"],
+        "hostname": ep["hostname"],
+        "os": ep["os"],
+        "status": ep["status"],
+        "agent_version": ep["agent_version"],
+        "last_heartbeat": ep["last_heartbeat"],
+        "capabilities": caps,
+        "event_count": ev_count,
+        "incident_count": inc_count,
+    }
+
+
+@app.get("/api/v1/threat-intel/iocs")
+def list_threat_intel_iocs(
+    ioc_type: Optional[str] = None,
+    limit: int = 200,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_intel import ensure_threat_intel_schema
+
+    ensure_threat_intel_schema(db)
+    safe_limit = max(1, min(int(limit), 1000))
+    if ioc_type:
+        rows = db.execute(
+            "SELECT * FROM threat_intel_iocs WHERE ioc_type = ? ORDER BY ingested_at DESC LIMIT ?",
+            (ioc_type.strip().lower(), safe_limit),
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT * FROM threat_intel_iocs ORDER BY ingested_at DESC LIMIT ?",
+            (safe_limit,),
+        ).fetchall()
+    return {"iocs": [dict(r) for r in rows]}
+
+
+@app.post("/api/v1/threat-intel/stix-bundle")
+def ingest_threat_intel_stix_bundle(
+    bundle: Dict[str, Any],
+    source: str = "stix_bundle",
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_intel import ingest_stix_bundle
+
+    try:
+        result = ingest_stix_bundle(db, bundle, source=source)
+        db.commit()
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
+@app.get("/api/v1/incidents/{incident_id}/threat-intel")
+def get_incident_threat_intel_matches(
+    incident_id: str,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_intel import get_persisted_incident_ioc_matches, match_event_against_iocs
+
+    all_matches: List[Dict[str, Any]] = []
+    seen_pairs = set()
+    for persisted in get_persisted_incident_ioc_matches(db, incident_id):
+        key = (persisted["detection_event_id"], persisted["ioc_id"])
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            all_matches.append(persisted)
+
+    rows = db.execute(
+        """
+        SELECT e.detection_event_id, e.data
+        FROM incident_evidence ie
+        JOIN events e ON ie.detection_event_id = e.detection_event_id
+        WHERE ie.incident_id = ?
+        """,
+        (incident_id,),
+    ).fetchall()
+    for r in rows:
+        try:
+            ev_data = json.loads(r["data"]) if isinstance(r["data"], str) else {}
+        except Exception:
+            continue
+        for m in match_event_against_iocs(db, ev_data):
+            key = (r["detection_event_id"], m["ioc_id"])
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                all_matches.append({"detection_event_id": r["detection_event_id"], **m})
+    return {
+        "incident_id": incident_id,
+        "advisory_only": True,
+        "overrides_governance": False,
+        "matches": all_matches,
+    }
+
+
+@app.post("/api/v1/threat-intel/refresh")
+def trigger_threat_intel_refresh(
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_intel import refresh_taxii_feed
+
+    try:
+        res = refresh_taxii_feed(db)
+        db.commit()
+        return res
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"TAXII refresh failed: {exc}")
+
+
+@app.get("/api/v1/manager/health")
+def get_soc_manager_health(
+    principal: str = Depends(verify_operator_or_admin_token),
+):
+    if soc_manager is None:
+        return {"status": "STOPPED", "worker_count": 0, "healthy_count": 0, "workers": {}}
+    return soc_manager.get_health_summary()
+
+
+@app.get("/api/v1/threat-memory")
+def list_threat_memory_entries(
+    status: str = "ACTIVE",
+    limit: int = 100,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_memory import ensure_threat_memory_schema
+
+    ensure_threat_memory_schema(db)
+    safe_limit = max(1, min(int(limit), 500))
+    rows = db.execute(
+        """
+        SELECT memory_id, fingerprint, version, status, source_incident_id,
+               detection_types_json, mitre_techniques_json, summary,
+               trust_score, verification_status, invalidation_reason,
+               advisory_only, authorizes_response, created_at, updated_at
+        FROM threat_memory_entries
+        WHERE status = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+        """,
+        (status.strip().upper(), safe_limit),
+    ).fetchall()
+    return {"entries": [dict(r) for r in rows], "advisory_only": True, "authorizes_response": False}
+
+
+@app.get("/api/v1/incidents/{incident_id}/threat-memory")
+def get_incident_similar_memories(
+    incident_id: str,
+    top_k: int = 5,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_memory import retrieve_similar_memories
+
+    ev_rows = db.execute(
+        """
+        SELECT e.detection_type FROM incident_evidence ie
+        JOIN events e ON ie.detection_event_id = e.detection_event_id
+        WHERE ie.incident_id = ?
+        """,
+        (incident_id,),
+    ).fetchall()
+    det_types = sorted({str(r["detection_type"]) for r in ev_rows if r["detection_type"]})
+    mitre_rows = db.execute("SELECT technique_id FROM threat_context WHERE incident_id = ?", (incident_id,)).fetchall()
+    mitre_ids = sorted({str(r["technique_id"]) for r in mitre_rows if r["technique_id"]})
+    matches = retrieve_similar_memories(
+        db,
+        query_text=" ".join(det_types + mitre_ids),
+        detection_types=det_types,
+        mitre_techniques=mitre_ids,
+        exclude_incident_id=incident_id,
+        top_k=top_k,
+    )
+    return {"incident_id": incident_id, "advisory_only": True, "authorizes_response": False, "matches": matches}
+
+
+@app.post("/api/v1/threat-memory/{memory_id}/invalidate")
+def invalidate_threat_memory_endpoint(
+    memory_id: str,
+    payload: Optional[Dict[str, Any]] = None,
+    principal: str = Depends(verify_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_memory import invalidate_memory_entry
+
+    reason = str((payload or {}).get("reason") or "analyst_invalidation")
+    ok = invalidate_memory_entry(db, memory_id, reason)
+    db.commit()
+    if not ok:
+        raise HTTPException(status_code=404, detail="Active memory entry not found")
+    return {"memory_id": memory_id, "status": "INVALIDATED", "reason": reason}
+
+
+@app.get("/api/v1/incidents/{incident_id}/graph")
+def get_incident_threat_graph_endpoint(
+    incident_id: str,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_graph import build_incident_threat_graph
+
+    return build_incident_threat_graph(db, incident_id)
+
+
+@app.get("/api/v1/threat-graph/summary")
+def get_threat_graph_summary_endpoint(
+    limit: int = 25,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_graph import build_global_threat_graph_summary
+
+    return build_global_threat_graph_summary(db, limit=limit)
+
+
+@app.get("/api/v1/system/storage-info")
+def get_system_storage_info(
+    principal: str = Depends(verify_operator_or_admin_token),
+):
+    from app.db_compat import get_storage_backend_info
+    from app.threat_memory import get_embedding_backend_info
+
+    return {
+        "storage": get_storage_backend_info(),
+        "embeddings": get_embedding_backend_info(),
+    }
+
+
+@app.get("/api/v1/incidents/{incident_id}/hybrid-status")
+def get_incident_hybrid_status(
+    incident_id: str,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.ml_shadow import fuse_rule_and_ml_detection
+
+    rows = db.execute(
+        """
+        SELECT e.detection_event_id, e.detection_type, e.os
+        FROM incident_evidence ie
+        JOIN events e ON ie.detection_event_id = e.detection_event_id
+        WHERE ie.incident_id = ?
+        """,
+        (incident_id,),
+    ).fetchall()
+    fused: List[Dict[str, Any]] = []
+    for r in rows:
+        ev_id = str(r["detection_event_id"])
+        ml_row = db.execute(
+            """
+            SELECT model_id, model_version, model_score, predicted_anomaly,
+                   feature_schema_version, qualification_state, lifecycle_state
+            FROM ml_shadow_scores
+            WHERE detection_event_id = ?
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (ev_id,),
+        ).fetchone()
+        fused.append(
+            fuse_rule_and_ml_detection(
+                {"detection_event_id": ev_id, "detection_type": r["detection_type"], "os": r["os"]},
+                dict(ml_row) if ml_row else None,
+            )
+        )
+    return {"incident_id": incident_id, "fused_detections": fused}

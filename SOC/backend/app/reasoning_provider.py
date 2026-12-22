@@ -402,18 +402,71 @@ class MockLLMProvider(LLMProvider):
                         "supporting_claims": [c.get("claim_id") for c in verified_claims]
                     })
                 
+            distinct_sources = sorted({
+                str(
+                    ((e.get("evidence") if isinstance(e.get("evidence"), dict) else {}).get("source"))
+                    or ((e.get("evidence") if isinstance(e.get("evidence"), dict) else {}).get("channel"))
+                    or e.get("detector_name")
+                    or "unknown"
+                )
+                for e in evidence_list
+                if isinstance(e, dict)
+            })
+            if len(distinct_sources) == 1:
+                evidence_summary = (
+                    f"Mock provider observed {len(evidence_list)} normalized telemetry event(s) "
+                    f"from a single source ({distinct_sources[0]})."
+                )
+            elif len(distinct_sources) > 1:
+                evidence_summary = (
+                    f"Mock provider correlated {len(evidence_list)} normalized telemetry event(s) "
+                    f"across {len(distinct_sources)} source(s): {', '.join(distinct_sources)}."
+                )
+            else:
+                evidence_summary = (
+                    f"Mock provider received {len(evidence_list)} normalized telemetry event(s) "
+                    "with no identifiable source metadata."
+                )
+
+            auth_mitre = user_data.get("authoritative_mitre_context", [])
+            uncertainty_factors = ["mock_reasoning_provider_non_authoritative"]
+            if len(distinct_sources) <= 1:
+                uncertainty_factors.append("single_source_telemetry_only")
+            if not auth_mitre:
+                uncertainty_factors.append("mitre_context_unmapped")
+            if any(
+                isinstance(e, dict)
+                and isinstance(e.get("evidence"), dict)
+                and (
+                    e["evidence"].get("process_visibility")
+                    in ("unavailable_permission_denied", "unavailable", "unmatched", "ambiguous_shared_inode")
+                    or (e["evidence"].get("visibility") == "socket_snapshot" and e["evidence"].get("pid") is None)
+                )
+                for e in evidence_list
+            ):
+                uncertainty_factors.append("process_attribution_incomplete")
+            if any(
+                isinstance(e, dict)
+                and isinstance(e.get("evidence"), dict)
+                and e["evidence"].get("visibility") == "socket_snapshot"
+                for e in evidence_list
+            ):
+                uncertainty_factors.append("socket_snapshot_no_packet_content")
+            if rejected_claims:
+                uncertainty_factors.append("unverified_candidate_claims_present")
+
             return json.dumps({
-                "incident_summary": f"Multi-Agent assessment for incident {incident_id}. Analysis Agent identified {len(cand_claims)} candidate claim(s); Verification Agent cross-examined and verified {len(verified_claims)} ground-truth fact(s).",
-                "evidence_summary": f"Correlated {len(evidence_list)} normalized security telemetry events across host and network collectors.",
+                "incident_summary": f"Mock provider assessment for incident {incident_id}. Analysis Agent identified {len(cand_claims)} candidate claim(s); Verification Agent verified {len(verified_claims)} claim(s) against persisted event(s).",
+                "evidence_summary": evidence_summary,
                 "verified_claims": verified_claims,
                 "rejected_claims": rejected_claims,
                 "unsupported_claims": [],
                 "verification_results": ver_results,
-                "authoritative_mitre_context": user_data.get("authoritative_mitre_context", []),
+                "authoritative_mitre_context": auth_mitre,
                 "proposed_mitre_context": [],
                 "uncertainty": {
-                    "description": "Secondary persistence mechanism may be dormant; continued agent beaconing advised.",
-                    "factors": ["Telemetry retention limits", "Encrypted transport traffic"]
+                    "description": f"Mock reasoning output based strictly on {len(evidence_list)} persisted event(s) from {len(distinct_sources)} source(s). Independent corroboration and human review are required before operational action.",
+                    "factors": uncertainty_factors,
                 },
                 "recommendations": recommendations
             })

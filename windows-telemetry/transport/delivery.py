@@ -18,6 +18,27 @@ from .outbox import (
 )
 from .client import TransportClient
 
+def classify_windows_delivery_failure(status_code: int, error_msg: str = "") -> str:
+    """Classify Windows delivery failure into an explicit reliability category."""
+    if status_code == 0:
+        return "transient_network"
+    if status_code in (401, 403):
+        return "auth_failure"
+    if status_code in (400, 422):
+        return "permanent_validation"
+    if status_code == 409:
+        return "integrity_error"
+    if status_code == 429:
+        return "rate_limited"
+    if status_code in (502, 504):
+        return "transient_gateway_5xx"
+    if status_code in (500, 503):
+        return "transient_server_5xx"
+    if 501 <= status_code <= 599:
+        return "permanent_5xx"
+    return "contract_violation"
+
+
 def evaluate_delivery_outcome(
     event_id: str,
     status_code: int,
@@ -187,12 +208,27 @@ def evaluate_delivery_outcome(
             "error": sanitized_err
         }
 
-    # 7. HTTP 5xx, Network/Transient errors, or other status
+    # 7. Network/transport outage (status_code == 0) and gateway timeouts (502/504):
+    # remain retryable indefinitely with bounded backoff so prolonged outages never quarantine valid detections.
     new_attempts = current_attempts + 1
     sanitized_err = sanitize_error_message(error_msg or f"HTTP {status_code}")
+    fclass = classify_windows_delivery_failure(status_code, sanitized_err)
+    if status_code in (0, 502, 504):
+        delay = compute_transient_backoff(new_attempts)
+        return {
+            "action": "RETRY_TRANSIENT",
+            "failure_class": fclass,
+            "quarantine_reason": None,
+            "is_duplicate": False,
+            "retry_delay": delay,
+            "error": sanitized_err
+        }
+
+    # 8. HTTP 5xx or other status (preserves existing WP2 max_retries quarantine contract for 500/503)
     if new_attempts >= max_retries:
         return {
             "action": "QUARANTINE",
+            "failure_class": fclass,
             "quarantine_reason": "max_retries_exceeded",
             "is_duplicate": False,
             "retry_delay": 0.0,
@@ -201,6 +237,7 @@ def evaluate_delivery_outcome(
     delay = compute_transient_backoff(new_attempts)
     return {
         "action": "RETRY_TRANSIENT",
+        "failure_class": fclass,
         "quarantine_reason": None,
         "is_duplicate": False,
         "retry_delay": delay,

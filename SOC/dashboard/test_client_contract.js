@@ -880,7 +880,7 @@ assert.strictEqual(FROZEN_W6_RESEARCH_EVALUATION.unavailableAttackMetrics.length
 assert.strictEqual(FROZEN_W6_RESEARCH_EVALUATION.benchmark.artifactSizeBytes, 1018399);
 assert.strictEqual(FROZEN_W6_RESEARCH_EVALUATION.benchmark.batchThroughputEps, 172477.61);
 assert.strictEqual(OTHER_RESEARCH_MODELS_STATUS.find((x) => x.id === 'win_xgb_supervised').status, 'NOT_QUALIFIED');
-assert.strictEqual(OTHER_RESEARCH_MODELS_STATUS.find((x) => x.id === 'ubuntu_track').status, 'HOLD');
+assert.strictEqual(OTHER_RESEARCH_MODELS_STATUS.find((x) => x.id === 'ubuntu_track').status, 'EXPERIMENTAL');
 console.log('[PASS] W7-E frozen research evaluation metrics, denominators & benchmarks verified.');
 
 // 30. W7-E LLM reachable vs reasoning completed vs claims verified vs fallback

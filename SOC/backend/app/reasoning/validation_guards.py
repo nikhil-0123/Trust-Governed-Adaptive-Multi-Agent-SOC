@@ -7,6 +7,7 @@ Shared deterministic validation guards for W2-B:
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -276,3 +277,280 @@ def validate_recommendation_action_suitability(
         return False, "QUARANTINE_FILE_MISSING_FILE_TARGET_EVIDENCE"
 
     return True, "OK"
+
+
+# ---------------------------------------------------------------------------
+# W9-H.3: Deterministic Semantic Evidence Verification Guards
+# ---------------------------------------------------------------------------
+
+_ACTIVE_SOCKET_STATES = frozenset(
+    {
+        "ESTABLISHED",
+        "SYN_SENT",
+        "SYN_RECV",
+        "FIN_WAIT1",
+        "FIN_WAIT2",
+        "CLOSE_WAIT",
+        "LAST_ACK",
+        "CLOSING",
+    }
+)
+_UNSPECIFIED_IPS = frozenset({"", "none", "null", "unknown", "unavailable", "0.0.0.0", "::"})
+_NEGATION_RE = re.compile(
+    r"(?:\bno\b|\bnot\b|\bwithout\b|\bnever\b|\bcannot\b|\blacks?\b|\babsence of\b|\bno evidence of\b|\bno observed\b|\bnon-)\s*$",
+    re.IGNORECASE,
+)
+
+_EXTERNAL_CONN_PATTERNS = (
+    re.compile(r"\bexternal\s+(?:network\s+)?(?:connection|communication|traffic|peer|host|ip|access|c2|exfiltration|actor)\b", re.IGNORECASE),
+    re.compile(r"\bconnected\s+to\s+(?:an?\s+)?external\b", re.IGNORECASE),
+    re.compile(r"\binternet[- ]facing\s+connection\b", re.IGNORECASE),
+    re.compile(r"\bremote\s+(?:external\s+)?(?:peer|host|ip)\s+(?:connected|established|communicating)\b", re.IGNORECASE),
+)
+_ESTABLISHED_CONN_PATTERNS = (
+    re.compile(r"\bestablished\s+(?:tcp\s+|udp\s+|network\s+)?connection\b", re.IGNORECASE),
+    re.compile(r"\bactive\s+(?:tcp\s+|network\s+)?connection\b", re.IGNORECASE),
+    re.compile(r"\bconnection\s+was\s+established\b", re.IGNORECASE),
+)
+_DIRECTIONAL_TRAFFIC_PATTERNS = (
+    re.compile(r"\boutbound\s+(?:external\s+)?(?:connection|traffic|beaconing|communication|exfiltration)\b", re.IGNORECASE),
+    re.compile(r"\bdata\s+exfiltration\s+to\b", re.IGNORECASE),
+    re.compile(r"\bexfiltrat(?:ed|ing)\s+data\s+to\b", re.IGNORECASE),
+)
+_SPECIFIC_PID_RE = re.compile(r"\bpid\s*[:=#]?\s*(\d+)\b", re.IGNORECASE)
+_SPECIFIC_PROC_ACTION_RE = re.compile(
+    r"\b(nc|netcat|ncat|bash|sh|zsh|dash|python3?|curl|wget|powershell|cmd\.exe|sshd|socat)\b\s+(?:is\s+|was\s+)?(?:listening|running|executing|connected|bound|spawned)\b",
+    re.IGNORECASE,
+)
+_FAILURE_COUNT_CLAIM_RE = re.compile(
+    r"\b(\d+)\s+(?:failed|login|auth(?:entication)?|password)\s+(?:attempts?|failures?|events?|logins?)\b|\bfailure[_\s]+count\s*(?:of|is|=|:)\s*(\d+)\b",
+    re.IGNORECASE,
+)
+_PORT_CLAIM_RE = re.compile(r"\bport\s+(\d{1,5})\b", re.IGNORECASE)
+
+
+def _has_affirmative_match(patterns: Tuple[re.Pattern, ...], text: str) -> Optional[str]:
+    """Return the matched substring if any pattern matches without immediate preceding negation."""
+    for pat in patterns:
+        for match in pat.finditer(text):
+            prefix = text[max(0, match.start() - 32):match.start()]
+            if not _NEGATION_RE.search(prefix):
+                return match.group(0)
+    return None
+
+
+def _classify_ip(raw_ip: Any) -> str:
+    """Classify an IP string as 'unspecified', 'loopback', 'private', 'public', or 'invalid'."""
+    if raw_ip is None:
+        return "unspecified"
+    cleaned = str(raw_ip).strip().lower()
+    if cleaned in _UNSPECIFIED_IPS:
+        return "unspecified"
+    if cleaned == "localhost":
+        return "loopback"
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return "invalid"
+    if addr.is_unspecified:
+        return "unspecified"
+    if addr.is_loopback:
+        return "loopback"
+    if addr.is_private or addr.is_link_local:
+        return "private"
+    return "public"
+
+
+def _parse_int_port(val: Any) -> Optional[int]:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        p = int(val)
+        return p if 0 <= p <= 65535 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def validate_claim_semantics(
+    claim: Any,
+    evidence_list: List[Dict[str, Any]],
+) -> Tuple[bool, Optional[str], List[str], str]:
+    """
+    Deterministically check whether a claim's factual assertions are contradicted by
+    its referenced supporting evidence fields.
+
+    Returns (is_consistent, reason_code, contradictory_event_ids, explanation).
+    Does NOT declare a claim VERIFIED; it only catches semantic contradictions so an
+    LLM cannot mark unsupported/contradictory claims as VERIFIED or PARTIALLY_VERIFIED.
+    """
+    claim_ev_ids = [
+        str(eid) for eid in (getattr(claim, "supporting_evidence", None) or (claim.get("supporting_evidence") if isinstance(claim, dict) else []) or [])
+        if eid
+    ]
+    if not claim_ev_ids:
+        return True, None, [], ""
+
+    ev_by_id = {
+        str(ev.get("detection_event_id")): ev
+        for ev in (evidence_list or [])
+        if isinstance(ev, dict) and ev.get("detection_event_id")
+    }
+    ref_events: List[Tuple[str, Dict[str, Any]]] = [
+        (eid, ev_by_id[eid]) for eid in claim_ev_ids if eid in ev_by_id
+    ]
+    if not ref_events:
+        return True, None, [], ""
+
+    statement = str(getattr(claim, "statement", None) or (claim.get("statement") if isinstance(claim, dict) else "") or "")
+    reasoning = str(getattr(claim, "reasoning_summary", None) or (claim.get("reasoning_summary") if isinstance(claim, dict) else "") or "")
+    combined_text = f"{statement} {reasoning}".strip()
+    if not combined_text:
+        return True, None, [], ""
+
+    # Classify socket / network facts across referenced events
+    socket_events: List[Tuple[str, Dict[str, Any]]] = []
+    has_observed_remote_peer = False
+    has_active_conn_state = False
+    has_non_loopback_ip = False
+    all_listen_only = True
+    all_missing_process = True
+    observed_failure_counts: Set[int] = set()
+    observed_ports: Set[int] = set()
+    has_any_port_field = False
+
+    for eid, ev in ref_events:
+        inner = ev.get("evidence") if isinstance(ev.get("evidence"), dict) else {}
+        ev_type = str(ev.get("event_type") or "").lower()
+        det_type = str(ev.get("detection_type") or "").lower()
+        state = str(inner.get("state") or "").strip().upper()
+        is_socket = bool(state) or "socket" in ev_type or det_type == "suspicious_network_connection"
+
+        pid_val = inner.get("pid")
+        if pid_val is None:
+            pid_val = inner.get("process_id")
+        pname = str(inner.get("process_name") or inner.get("image") or "").strip().lower()
+        if pid_val is not None or (pname and pname not in ("unknown", "unavailable", "none", "null")):
+            all_missing_process = False
+
+        if isinstance(inner.get("failure_count"), int) and not isinstance(inner.get("failure_count"), bool):
+            observed_failure_counts.add(inner["failure_count"])
+
+        for pk in ("local_port", "remote_port", "port", "destination_port", "source_port"):
+            if pk in inner:
+                has_any_port_field = True
+                pval = _parse_int_port(inner.get(pk))
+                if pval is not None and pval > 0:
+                    observed_ports.add(pval)
+
+        if is_socket:
+            socket_events.append((eid, inner))
+            if state != "LISTEN":
+                all_listen_only = False
+            if state in _ACTIVE_SOCKET_STATES:
+                has_active_conn_state = True
+            local_cls = _classify_ip(inner.get("local_ip"))
+            remote_cls = _classify_ip(inner.get("remote_ip"))
+            remote_port = _parse_int_port(inner.get("remote_port"))
+            if remote_cls not in ("unspecified", "invalid") and (remote_port is not None and remote_port > 0):
+                has_observed_remote_peer = True
+            if local_cls in ("private", "public") or remote_cls in ("private", "public"):
+                has_non_loopback_ip = True
+        else:
+            src_cls = _classify_ip(ev.get("source_ip") or inner.get("source_ip") or inner.get("remote_ip"))
+            if src_cls in ("private", "public"):
+                has_non_loopback_ip = True
+
+    ref_ids = dedup_preserve_order([eid for eid, _ in ref_events])
+    socket_ids = dedup_preserve_order([eid for eid, _ in socket_events])
+
+    # Predicate A: Socket / Network semantics
+    if socket_events:
+        ext_match = _has_affirmative_match(_EXTERNAL_CONN_PATTERNS, combined_text)
+        if ext_match and all_listen_only and not has_observed_remote_peer:
+            return (
+                False,
+                "EXTERNAL_OR_ESTABLISHED_CONNECTION_ON_LISTEN_SOCKET",
+                socket_ids,
+                f"Claim asserts '{ext_match}' but supporting socket evidence is LISTEN-only with no observed remote peer.",
+            )
+        if ext_match and not has_non_loopback_ip:
+            return (
+                False,
+                "EXTERNAL_CLAIM_ON_LOOPBACK_ONLY_EVIDENCE",
+                socket_ids,
+                f"Claim asserts '{ext_match}' but supporting evidence contains only loopback or unspecified IP addresses.",
+            )
+
+        est_match = _has_affirmative_match(_ESTABLISHED_CONN_PATTERNS, combined_text)
+        if est_match and all_listen_only and not has_active_conn_state:
+            return (
+                False,
+                "ESTABLISHED_CONNECTION_ON_LISTEN_SOCKET",
+                socket_ids,
+                f"Claim asserts '{est_match}' but supporting socket evidence is strictly in LISTEN state.",
+            )
+
+        dir_match = _has_affirmative_match(_DIRECTIONAL_TRAFFIC_PATTERNS, combined_text)
+        if dir_match and all_listen_only and not has_observed_remote_peer:
+            return (
+                False,
+                "DIRECTIONAL_TRAFFIC_ON_LISTEN_SOCKET",
+                socket_ids,
+                f"Claim asserts '{dir_match}' but supporting socket evidence is LISTEN-only with no remote peer.",
+            )
+
+    # Predicate B: Process attribution when pid and process_name are both unavailable
+    if all_missing_process:
+        for pid_m in _SPECIFIC_PID_RE.finditer(combined_text):
+            prefix = combined_text[max(0, pid_m.start() - 32):pid_m.start()]
+            if not _NEGATION_RE.search(prefix):
+                return (
+                    False,
+                    "UNSUPPORTED_PROCESS_ATTRIBUTION",
+                    ref_ids,
+                    f"Claim asserts PID {pid_m.group(1)} but process attribution (pid/process_name) is unavailable in supporting evidence.",
+                )
+        for proc_m in _SPECIFIC_PROC_ACTION_RE.finditer(combined_text):
+            prefix = combined_text[max(0, proc_m.start() - 32):proc_m.start()]
+            if not _NEGATION_RE.search(prefix):
+                return (
+                    False,
+                    "UNSUPPORTED_PROCESS_ATTRIBUTION",
+                    ref_ids,
+                    f"Claim attributes activity to process '{proc_m.group(1)}' but process attribution is unavailable in supporting evidence.",
+                )
+
+    # Predicate C1: Explicit failure count mismatch against structured failure_count
+    if observed_failure_counts:
+        for cnt_m in _FAILURE_COUNT_CLAIM_RE.finditer(combined_text):
+            raw_num = cnt_m.group(1) or cnt_m.group(2)
+            if not raw_num:
+                continue
+            prefix = combined_text[max(0, cnt_m.start() - 32):cnt_m.start()]
+            if _NEGATION_RE.search(prefix):
+                continue
+            claimed_count = int(raw_num)
+            if claimed_count not in observed_failure_counts and claimed_count != len(ref_events):
+                return (
+                    False,
+                    "CONTRADICTED_EVENT_COUNT",
+                    ref_ids,
+                    f"Claim asserts {claimed_count} failures, which conflicts with observed failure_count={sorted(observed_failure_counts)}.",
+                )
+
+    # Predicate C2: Explicit port number mismatch when port fields are populated
+    if has_any_port_field and observed_ports:
+        for port_m in _PORT_CLAIM_RE.finditer(combined_text):
+            prefix = combined_text[max(0, port_m.start() - 32):port_m.start()]
+            if _NEGATION_RE.search(prefix):
+                continue
+            claimed_port = int(port_m.group(1))
+            if claimed_port > 0 and claimed_port not in observed_ports:
+                return (
+                    False,
+                    "CONTRADICTED_PORT_NUMBER",
+                    ref_ids,
+                    f"Claim references port {claimed_port}, which conflicts with observed port(s) {sorted(observed_ports)}.",
+                )
+
+    return True, None, [], ""

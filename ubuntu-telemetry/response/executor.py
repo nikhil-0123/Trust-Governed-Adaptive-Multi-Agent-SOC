@@ -59,6 +59,8 @@ class LinuxResponseExecutor:
             return self.restore_host(parameters)
         elif norm_type == "DISABLE_ACCOUNT":
             return self.disable_account(parameters)
+        elif norm_type == "ENABLE_ACCOUNT":
+            return self.enable_account(parameters)
         else:
             raise ValueError(f"Unsupported Linux mitigation command: {command_type}")
 
@@ -332,4 +334,40 @@ class LinuxResponseExecutor:
             "target_user": username,
             "disabled": success,
             "output": (res.stdout if success else res.stderr).strip()
+        }
+
+    def enable_account(self, parameters: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Unlocks a previously disabled user account on Linux using usermod -U (W20).
+        Always honors simulation_mode and protected-account allowlists.
+        """
+        raw_user = parameters.get("username") or parameters.get("target_account_id")
+        if not raw_user:
+            raise ValueError("Target 'username' is required for ENABLE_ACCOUNT")
+
+        username = str(raw_user).strip()
+        if not re.match(r"^[a-zA-Z0-9_\-\.]+$", username):
+            raise ValueError(f"Invalid username format: {username}")
+
+        if username.lower() in PROTECTED_LINUX_ACCOUNTS:
+            raise PermissionError(f"Account '{username}' is protected and cannot be modified.")
+
+        simulate = self.simulation_mode or bool(parameters.get("simulate", False))
+        cmd = ["usermod", "-U", username]
+
+        if simulate:
+            return {
+                "action": "ENABLE_ACCOUNT",
+                "target_user": username,
+                "simulated": True,
+                "command": " ".join(cmd),
+            }
+
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        success = res.returncode == 0
+        return {
+            "action": "ENABLE_ACCOUNT",
+            "target_user": username,
+            "enabled": success,
+            "output": (res.stdout if success else res.stderr).strip(),
         }

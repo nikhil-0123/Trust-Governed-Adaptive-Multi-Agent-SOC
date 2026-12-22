@@ -227,3 +227,64 @@ class TestReasoningProvider(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_w9h1_mock_synthesis_grounded_for_single_network_listener(self):
+        import json
+
+        provider = MockLLMProvider()
+        user_payload = {
+            "incident_id": "inc-net-1",
+            "candidate_claims": [
+                {
+                    "claim_id": "claim_1_det12345",
+                    "incident_id": "inc-net-1",
+                    "claim_type": "ANOMALY_DETECTION",
+                    "statement": "Correlated security detection suspicious_network_connection identified on ubuntu-vm.",
+                    "supporting_evidence": ["det12345"],
+                    "mitre_techniques": [],
+                    "confidence": 0.85,
+                    "status": "CANDIDATE",
+                }
+            ],
+            "verification_results": [
+                {
+                    "claim_id": "claim_1_det12345",
+                    "verification_status": "VERIFIED",
+                    "supporting_evidence": ["det12345"],
+                }
+            ],
+            "evidence": [
+                {
+                    "detection_event_id": "det12345",
+                    "detection_type": "suspicious_network_connection",
+                    "detector_name": "linux_suspicious_network_rule",
+                    "severity": "HIGH",
+                    "evidence": {
+                        "source": "net_proc",
+                        "channel": "net_proc",
+                        "state": "LISTEN",
+                        "local_port": 4444,
+                        "pid": None,
+                        "process_visibility": "unavailable_permission_denied",
+                        "visibility": "socket_snapshot",
+                    },
+                }
+            ],
+            "authoritative_mitre_context": [],
+        }
+        res = provider.generate("You are the Synthesis Agent.", json.dumps(user_payload), "mock-model", 30)
+        self.assertEqual(res.provider, "mock")
+        parsed = json.loads(res.content)
+        desc = parsed["uncertainty"]["description"].lower()
+        ev_sum = parsed["evidence_summary"].lower()
+        factors = parsed["uncertainty"]["factors"]
+
+        self.assertNotIn("secondary persistence", desc)
+        self.assertNotIn("beaconing", desc)
+        self.assertNotIn("host and network collectors", ev_sum)
+        self.assertIn("single source (net_proc)", ev_sum)
+        self.assertIn("mock_reasoning_provider_non_authoritative", factors)
+        self.assertIn("single_source_telemetry_only", factors)
+        self.assertIn("mitre_context_unmapped", factors)
+        self.assertIn("process_attribution_incomplete", factors)
+        self.assertIn("socket_snapshot_no_packet_content", factors)

@@ -295,6 +295,69 @@ class ReasoningWorker(threading.Thread):
             "endpoint_account": endpoint_account
         }
 
+        # W26-B/C: Retrieve advisory Threat Intelligence, Threat Memory, and Threat Graph
+        # context BEFORE reasoning (fail-safe; never authorizes containment).
+        try:
+            from app.threat_intel import get_persisted_incident_ioc_matches
+            ti_ctx = get_persisted_incident_ioc_matches(conn, incident_id)
+            if ti_ctx:
+                incident_context["threat_intel_matches"] = ti_ctx[:10]
+        except Exception as exc:
+            logger.debug(f"Pre-reasoning threat intel context skipped for {incident_id}: {exc}")
+        try:
+            from app.threat_memory import retrieve_similar_memories
+            mem_hits = retrieve_similar_memories(
+                conn,
+                query_text=f"{hostname} {source_ip} {username} {inc_row['max_severity']}",
+                exclude_incident_id=incident_id,
+                top_k=3,
+            )
+            if mem_hits:
+                incident_context["threat_memory_context"] = mem_hits
+        except Exception as exc:
+            logger.debug(f"Pre-reasoning threat memory context skipped for {incident_id}: {exc}")
+        try:
+            from app.threat_graph import build_incident_threat_graph
+            g_ctx = build_incident_threat_graph(conn, incident_id)
+            incident_context["threat_graph_context"] = {
+                "engine": g_ctx.get("engine"),
+                "stats": g_ctx.get("stats"),
+                "advisory_only": True,
+            }
+        except Exception as exc:
+            logger.debug(f"Pre-reasoning threat graph context skipped for {incident_id}: {exc}")
+        # W29-B: Automatic hybrid rule+ML detection context before reasoning
+        try:
+            from app.ml_shadow import fuse_rule_and_ml_detection
+            hyb_rows = conn.execute(
+                """
+                SELECT e.detection_event_id, e.detection_type, e.os
+                FROM incident_evidence ie
+                JOIN events e ON ie.detection_event_id = e.detection_event_id
+                WHERE ie.incident_id = ? LIMIT 25
+                """,
+                (incident_id,),
+            ).fetchall()
+            fused_list = []
+            for hr in hyb_rows:
+                eid = str(hr["detection_event_id"])
+                ml_r = conn.execute(
+                    "SELECT model_id, model_version, model_score, predicted_anomaly, "
+                    "feature_schema_version, qualification_state, lifecycle_state "
+                    "FROM ml_shadow_scores WHERE detection_event_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (eid,),
+                ).fetchone()
+                fused_list.append(
+                    fuse_rule_and_ml_detection(
+                        {"detection_event_id": eid, "detection_type": hr["detection_type"], "os": hr["os"]},
+                        dict(ml_r) if ml_r else None,
+                    )
+                )
+            if fused_list:
+                incident_context["hybrid_detections"] = fused_list
+        except Exception as exc:
+            logger.debug(f"Pre-reasoning hybrid ML context skipped for {incident_id}: {exc}")
+
         # 4. Bounded Evidence Retrieval
         cursor = conn.execute(f"""
             SELECT e.detection_event_id, e.data 
@@ -467,7 +530,56 @@ class ReasoningWorker(threading.Thread):
                 UPDATE analysis_state SET status = 'COMPLETED', updated_at = ? 
                 WHERE incident_id = ? AND assessment_id = ?
             """, (now_iso, incident_id, assessment_id))
-            
+
+            # W18/W21: Trust-gated admission of verified reasoning into Threat Memory (f12).
+            # Never admits mock fallback, contradicted, or low-trust outputs; never authorizes response.
+            try:
+                from app.threat_memory import admit_threat_memory
+                prov_str = str(final_analysis.model_provenance or "")
+                is_fallback = "fallback" in prov_str.lower()
+                if not is_fallback:
+                    t_score = float(assessment_snapshot.get("trust_score") or 0.0) if isinstance(assessment_snapshot, dict) else 0.0
+                    v_results = list(getattr(final_analysis, "verification_results", []) or [])
+                    v_statuses = [str(getattr(v, "verification_status", "") or "").upper() for v in v_results]
+                    top_status = "VERIFIED" if (v_statuses and all(s == "VERIFIED" for s in v_statuses)) else (
+                        "PARTIALLY_VERIFIED" if ("VERIFIED" in v_statuses or "PARTIALLY_VERIFIED" in v_statuses) else "UNVERIFIED"
+                    )
+                    det_types = sorted({
+                        str(e.get("detection_type") or "")
+                        for e in (evidence_list or [])
+                        if isinstance(e, dict) and e.get("detection_type")
+                    })
+                    mitre_ids = sorted({
+                        str(m.get("technique_id") or "")
+                        for m in (auth_mitre or [])
+                        if isinstance(m, dict) and m.get("technique_id")
+                    })
+                    verified_claims_payload = [
+                        c.model_dump() if hasattr(c, "model_dump") else c
+                        for c in (getattr(final_analysis, "verified_claims", []) or [])
+                    ]
+                    admit_threat_memory(
+                        conn,
+                        source_incident_id=incident_id,
+                        summary=str(getattr(final_analysis, "executive_summary", "") or getattr(final_analysis, "summary", "") or ""),
+                        detection_types=det_types,
+                        mitre_techniques=mitre_ids,
+                        verified_claims=verified_claims_payload,
+                        trust_score=t_score,
+                        verification_status=top_status,
+                        provenance={"analysis_id": final_analysis.analysis_id, "model_provenance": prov_str},
+                    )
+            except Exception as tm_exc:
+                logger.warning(f"Threat memory admission skipped for {incident_id}: {tm_exc}")
+
+            # W27-B: Persist versioned post-verification reassessment snapshot
+            # (conservative gate keeps evidence_quality_v1 authoritative until calibrated).
+            try:
+                from app.assessment import AssessmentEngine
+                AssessmentEngine().reassess_post_verification(conn, incident_id, final_analysis.analysis_id)
+            except Exception as pv_exc:
+                logger.debug(f"Post-verification reassessment skipped for {incident_id}: {pv_exc}")
+
             conn.commit()
         except sqlite3.IntegrityError as e:
             conn.rollback()

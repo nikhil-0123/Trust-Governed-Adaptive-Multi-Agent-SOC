@@ -22,9 +22,103 @@ export function MitrePage({
   const [error, setError] = useState(null);
   const [selectedTechnique, setSelectedTechnique] = useState(null);
   const [filterQuery, setFilterQuery] = useState('');
+  const [tiState, setTiState] = useState({ loading: false, iocs: [], error: null, statusMsg: null });
+  const [memState, setMemState] = useState({ loading: false, entries: [], error: null });
+  const [stixInput, setStixInput] = useState('');
+  const [isTiBusy, setIsTiBusy] = useState(false);
   const abortRef = useRef(null);
   const techniqueDialogRef = useRef(null);
   const techniqueCloseBtnRef = useRef(null);
+
+  const loadThreatIntel = useCallback(async () => {
+    setTiState((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const res = await api.getThreatIntelIocs({ limit: 100 });
+      setTiState((prev) => ({
+        ...prev,
+        loading: false,
+        iocs: Array.isArray(res?.iocs) ? res.iocs : [],
+        error: null,
+      }));
+    } catch (err) {
+      setTiState((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.message || 'Unable to load threat intelligence IOCs.',
+      }));
+    }
+  }, []);
+
+  const loadThreatMemory = useCallback(async () => {
+    setMemState((prev) => ({ ...prev, loading: true, error: null }));
+    try {
+      const res = await api.getThreatMemory({ status: 'ACTIVE', limit: 50 });
+      setMemState({ loading: false, entries: Array.isArray(res?.entries) ? res.entries : [], error: null });
+    } catch (err) {
+      setMemState({ loading: false, entries: [], error: err?.message || 'Unable to load threat memory.' });
+    }
+  }, []);
+
+  const handleInvalidateMemory = async (memoryId) => {
+    try {
+      await api.invalidateThreatMemory(memoryId, 'analyst_dashboard_invalidation');
+      await loadThreatMemory();
+    } catch (err) {
+      setMemState((prev) => ({ ...prev, error: err?.message || 'Failed to invalidate memory entry.' }));
+    }
+  };
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      loadThreatIntel();
+      loadThreatMemory();
+    }, 0);
+    return () => clearTimeout(t);
+  }, [loadThreatIntel, loadThreatMemory]);
+
+  const handleImportStix = async () => {
+    setIsTiBusy(true);
+    setTiState((prev) => ({ ...prev, statusMsg: null, error: null }));
+    try {
+      const parsed = JSON.parse(stixInput);
+      const res = await api.ingestThreatIntelStixBundle(parsed, 'dashboard_stix_import');
+      setStixInput('');
+      setTiState((prev) => ({
+        ...prev,
+        statusMsg: `Imported ${res?.ingested ?? 0} IOC(s), skipped ${res?.skipped ?? 0}.`,
+      }));
+      await loadThreatIntel();
+    } catch (err) {
+      setTiState((prev) => ({
+        ...prev,
+        error: err?.message || 'Failed to parse or ingest STIX 2.1 bundle.',
+      }));
+    } finally {
+      setIsTiBusy(false);
+    }
+  };
+
+  const handleRefreshTaxii = async () => {
+    setIsTiBusy(true);
+    setTiState((prev) => ({ ...prev, statusMsg: null, error: null }));
+    try {
+      const res = await api.refreshThreatIntelFeed();
+      setTiState((prev) => ({
+        ...prev,
+        statusMsg: res?.status === 'UNCONFIGURED'
+          ? 'TAXII feed unconfigured (set TAXII_COLLECTION_URL on backend).'
+          : `TAXII refresh: ${res?.status || 'OK'} (${res?.ingested ?? 0} ingested, ${res?.skipped ?? 0} skipped).`,
+      }));
+      await loadThreatIntel();
+    } catch (err) {
+      setTiState((prev) => ({
+        ...prev,
+        error: err?.message || 'TAXII refresh failed.',
+      }));
+    } finally {
+      setIsTiBusy(false);
+    }
+  };
 
   useModalFocusTrap({
     isOpen: Boolean(selectedTechnique),
@@ -238,6 +332,157 @@ export function MitrePage({
           </div>
         </div>
       )}
+
+      {/* Threat Intelligence Management Panel (W16) */}
+      <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-soc-textMain">Threat Intelligence IOC Store (Advisory Only)</h2>
+            <p className="text-xs text-soc-textMuted font-mono">
+              STIX 2.1 local import &amp; optional TAXII 2.1 feed refresh. Matches never override governance.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isTiBusy}
+              onClick={handleRefreshTaxii}
+              className="px-3 py-1.5 rounded-lg bg-soc-panel hover:bg-soc-border border border-soc-border text-xs font-mono text-cyan-400 disabled:opacity-50"
+            >
+              Refresh TAXII Feed
+            </button>
+            <button
+              type="button"
+              disabled={tiState.loading}
+              onClick={loadThreatIntel}
+              className="px-3 py-1.5 rounded-lg bg-soc-panel hover:bg-soc-border border border-soc-border text-xs font-mono text-soc-textMain disabled:opacity-50"
+            >
+              Reload IOCs
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          <div className="space-y-2">
+            <label htmlFor="stix-bundle-input" className="text-[11px] font-mono uppercase text-soc-textMuted block">
+              Import STIX 2.1 Bundle (JSON)
+            </label>
+            <textarea
+              id="stix-bundle-input"
+              rows={4}
+              value={stixInput}
+              onChange={(e) => setStixInput(e.target.value)}
+              placeholder='{"type":"bundle","id":"bundle--...","objects":[...]}'
+              className="w-full rounded-lg bg-soc-panel border border-soc-border p-2.5 text-xs font-mono text-soc-textMain focus:outline-none focus:border-cyan-500"
+            />
+            <button
+              type="button"
+              disabled={isTiBusy || !stixInput.trim()}
+              onClick={handleImportStix}
+              className="w-full px-3 py-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600/30 border border-cyan-500/40 text-xs font-mono text-cyan-300 disabled:opacity-50"
+            >
+              Ingest STIX Bundle
+            </button>
+          </div>
+
+          <div className="lg:col-span-2 space-y-2">
+            {tiState.statusMsg && (
+              <div className="px-3 py-2 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs font-mono text-emerald-300">
+                {tiState.statusMsg}
+              </div>
+            )}
+            {tiState.error && (
+              <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-300">
+                {tiState.error}
+              </div>
+            )}
+            {tiState.loading ? (
+              <LoadingSkeleton count={2} type="table" />
+            ) : tiState.iocs.length === 0 ? (
+              <EmptyState
+                title="No IOCs Stored"
+                description="Import a local STIX 2.1 bundle or configure TAXII_COLLECTION_URL on the backend."
+              />
+            ) : (
+              <div className="max-h-56 overflow-y-auto border border-soc-border rounded-lg">
+                <table className="w-full text-left text-xs font-mono">
+                  <thead className="bg-soc-panel text-soc-textMuted border-b border-soc-border">
+                    <tr>
+                      <th className="px-3 py-2">Type</th>
+                      <th className="px-3 py-2">Indicator</th>
+                      <th className="px-3 py-2">Source</th>
+                      <th className="px-3 py-2">Conf</th>
+                      <th className="px-3 py-2">Expiry</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-soc-border">
+                    {tiState.iocs.map((ioc) => (
+                      <tr key={ioc.ioc_id}>
+                        <td className="px-3 py-1.5 text-amber-400 uppercase">{ioc.ioc_type}</td>
+                        <td className="px-3 py-1.5 text-soc-textMain break-all">{ioc.ioc_value}</td>
+                        <td className="px-3 py-1.5 text-soc-textSecondary">{ioc.source}</td>
+                        <td className="px-3 py-1.5 tabular-nums text-soc-textMain">{Math.round((ioc.confidence ?? 0) * 100)}%</td>
+                        <td className="px-3 py-1.5 text-soc-textMuted">{ioc.expires_at || 'None'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* W28: Trust-Validated Threat Memory (f12) Management Panel */}
+      <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-soc-textMain">Trust-Validated Threat Memory (f12)</h2>
+            <p className="text-xs text-soc-textMuted font-mono">
+              Active verified historical entries (advisory only; never authorizes containment).
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={memState.loading}
+            onClick={loadThreatMemory}
+            className="px-3 py-1.5 rounded-lg bg-soc-panel hover:bg-soc-border border border-soc-border text-xs font-mono text-soc-textMain disabled:opacity-50"
+          >
+            Reload Memory
+          </button>
+        </div>
+        {memState.error && (
+          <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs font-mono text-rose-300">
+            {memState.error}
+          </div>
+        )}
+        {memState.loading ? (
+          <LoadingSkeleton count={2} type="table" />
+        ) : memState.entries.length === 0 ? (
+          <EmptyState
+            title="No Active Memory Entries"
+            description="Verified, high-trust incident summaries are admitted automatically after reasoning."
+          />
+        ) : (
+          <div className="max-h-56 overflow-y-auto space-y-2 text-xs font-mono">
+            {memState.entries.map((entry) => (
+              <div key={entry.memory_id} className="p-3 rounded-lg bg-soc-panel border border-soc-border flex flex-wrap items-center justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="text-cyan-400">v{entry.version} • {entry.source_incident_id} • Trust {Math.round((entry.trust_score ?? 0) * 100)}%</div>
+                  <div className="text-soc-textMain font-sans truncate">{entry.summary}</div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleInvalidateMemory(entry.memory_id)}
+                  className="px-2.5 py-1 rounded border border-rose-500/40 bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 text-[11px] shrink-0"
+                >
+                  Invalidate
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

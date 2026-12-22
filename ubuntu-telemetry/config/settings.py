@@ -106,6 +106,16 @@ class Settings:
         # Central SOC Transport
         self.soc_api_url = os.getenv("SOC_API_URL", "http://127.0.0.1:8000/api/v1/detection-events")
         self.soc_transition_api_url = os.getenv("SOC_TRANSITION_API_URL", "http://127.0.0.1:8000/api/v1/events/transition")
+        self.soc_ml_observations_api_url = os.getenv(
+            "SOC_ML_OBSERVATIONS_API_URL", "http://127.0.0.1:8000/api/v1/ml/observations"
+        )
+        self.ubuntu_ml_transport_enabled = (
+            os.getenv("UBUNTU_ML_TRANSPORT_ENABLED", "false").strip().lower() == "true"
+        )
+        self.ubuntu_ml_outbox_max_pending = max(
+            1, int(os.getenv("UBUNTU_ML_OUTBOX_MAX_PENDING", "5000"))
+        )
+        self._ml_outbox_db_path = os.getenv("UBUNTU_ML_OUTBOX_DB_PATH")
         self.soc_api_token = (
             os.getenv("SOC_ENDPOINT_API_TOKEN", "").strip()
             or os.getenv("SOC_API_TOKEN", "dev-token-123")
@@ -144,6 +154,14 @@ class Settings:
     @outbox_db_path.setter
     def outbox_db_path(self, value: str):
         self._outbox_db_path = value
+
+    @property
+    def ml_outbox_db_path(self) -> str:
+        return self._ml_outbox_db_path or os.path.join(self.data_dir, "ml_outbox.db")
+
+    @ml_outbox_db_path.setter
+    def ml_outbox_db_path(self, value: str):
+        self._ml_outbox_db_path = value
 
     @property
     def normalized_export_dir(self) -> str:

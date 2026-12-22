@@ -10,6 +10,7 @@ from collectors.process_collector import ProcessMonitorCollector
 from collectors.network_collector import NetworkMonitorCollector
 from normalizer.ubuntu_event_normalizer import UbuntuEventNormalizer
 from detection.detector import DetectionEngine
+from detection.native_features import UbuntuNativeFeatureExtractor
 from output.builder import DetectionEventBuilder
 from output.writer import DetectionEventWriter, NormalizedObservationExporter
 from transport.outbox import Outbox, OutboxFullError, OutboxPayloadConflictError, TransitionOutbox
@@ -18,6 +19,13 @@ from transport.delivery import DeliveryManager
 from transport.filter import ImportantEventFilter
 from transport.worker import DeliveryWorker
 from transport.heartbeat import HeartbeatWorker
+from transport.ml_transport import (
+    UbuntuMLDeliveryManager,
+    UbuntuMLDeliveryWorker,
+    UbuntuMLOutbox,
+    UbuntuMLTransportClient,
+    build_ubuntu_ml_observation_payload,
+)
 
 class UbuntuDetectionPipeline:
     """
@@ -115,6 +123,48 @@ class UbuntuDetectionPipeline:
             transition_client=self.transition_client,
         )
         self.delivery_worker = DeliveryWorker(self.delivery_manager, self.logger, poll_interval=1.0)
+
+        # Isolated optional Ubuntu native ML observation pipeline (disabled by default; never blocks detection)
+        self.ml_extractor: Optional[UbuntuNativeFeatureExtractor] = None
+        self.ml_outbox: Optional[UbuntuMLOutbox] = None
+        self.ml_delivery_manager: Optional[UbuntuMLDeliveryManager] = None
+        self.ml_delivery_worker: Optional[UbuntuMLDeliveryWorker] = None
+
+        # Endpoint-Local Native ML Inference (independent of central ML vector transport)
+        from detection.local_ml_engine import UbuntuLocalMLEngine
+        self.local_ml_engine = UbuntuLocalMLEngine(
+            shadow_log_path=Path(config.output_dir) / "ml_local_shadow.jsonl" if hasattr(config, "output_dir") else None,
+            logger=self.logger,
+        )
+        self._local_ml_extractor: Optional[UbuntuNativeFeatureExtractor] = (
+            UbuntuNativeFeatureExtractor() if self.local_ml_engine.has_models else None
+        )
+        if getattr(config, "ubuntu_ml_transport_enabled", False):
+            self.ml_extractor = UbuntuNativeFeatureExtractor()
+            self.ml_outbox = UbuntuMLOutbox(
+                config.ml_outbox_db_path,
+                self.logger,
+                max_pending=int(getattr(config, "ubuntu_ml_outbox_max_pending", 5000)),
+            )
+            ml_token = getattr(config, "soc_agent_api_token", "") or ""
+            if ml_token:
+                try:
+                    ml_client = UbuntuMLTransportClient(
+                        config.soc_ml_observations_api_url,
+                        self.identity.agent_id,
+                        ml_token,
+                        environment=config.environment,
+                        logger=self.logger,
+                    )
+                    self.ml_delivery_manager = UbuntuMLDeliveryManager(
+                        self.ml_outbox, ml_client, logger=self.logger
+                    )
+                    self.ml_delivery_worker = UbuntuMLDeliveryWorker(
+                        self.ml_delivery_manager, poll_interval=5.0, logger=self.logger
+                    )
+                except Exception as mle:
+                    self.logger.warning(f"Failed to initialize UbuntuMLTransportClient: {mle}")
+
         capabilities = ["AuthLog_SSH"]
         if self.process_collector is not None:
             capabilities.append("Proc_ProcessMonitor")
@@ -156,7 +206,25 @@ class UbuntuDetectionPipeline:
             self.network_collector.initialize()
         self._drain_pending_transitions()
         self.delivery_worker.start()
+        if self.ml_delivery_worker is not None:
+            self.ml_delivery_worker.start()
         self.heartbeat_worker.start()
+
+    def _emit_ml_observation(self, event_doc: dict, *, observation_kind: str, rule_triggered: bool = False, rule_detection_types=None) -> None:
+        """Best-effort isolated enqueue of an Ubuntu native ML vector; never interrupts detection."""
+        if self.ml_extractor is None or self.ml_outbox is None:
+            return
+        try:
+            vec = self.ml_extractor.process_event(event_doc)
+            payload = build_ubuntu_ml_observation_payload(
+                vec,
+                observation_kind=observation_kind,
+                rule_triggered=rule_triggered,
+                rule_detection_types=rule_detection_types,
+            )
+            self.ml_outbox.enqueue(payload)
+        except Exception as exc:
+            self.logger.debug(f"Ubuntu ML observation skipped ({observation_kind}): {exc}")
 
     def _process_channel_records(self, raw_events, collector, normalizer_fn):
         """Processes a single channel's batch fail-closed before advancing its checkpoint."""
@@ -179,8 +247,26 @@ class UbuntuDetectionPipeline:
                 if getattr(self, "normalized_exporter", None) is not None:
                     self.normalized_exporter.export_observation(normalized_event)
 
-                # 2. Local Detection
+                # 2. Local Detection (+ Endpoint-Local ML shadow/hybrid inference)
                 results = self.engine.process_event(normalized_event)
+                det_types = [r.detection_type for r in results if getattr(r, "detection_type", None)]
+                if getattr(self, "local_ml_engine", None) is not None and self.local_ml_engine.has_models and getattr(self, "_local_ml_extractor", None) is not None:
+                    try:
+                        vec_local = self._local_ml_extractor.process_event(normalized_event)
+                        self.local_ml_engine.evaluate_observation(
+                            source_event_id=str(normalized_event.get("event_id") or ""),
+                            feature_dict=vec_local.to_ordered_feature_dict(),
+                            rule_triggered=bool(det_types),
+                            rule_detection_types=det_types,
+                        )
+                    except Exception as lml_exc:
+                        self.logger.debug(f"Local Ubuntu ML inference skipped on {record_id}: {lml_exc}")
+                self._emit_ml_observation(
+                    normalized_event,
+                    observation_kind="routine_source",
+                    rule_triggered=bool(det_types),
+                    rule_detection_types=det_types,
+                )
 
                 # 3. Build, Write & Durably Enqueue
                 for result in results:
@@ -188,6 +274,12 @@ class UbuntuDetectionPipeline:
                     if detection_event:
                         self.writer.write(detection_event)
                         event_dict = dataclasses.asdict(detection_event)
+                        self._emit_ml_observation(
+                            event_dict,
+                            observation_kind="derived_detection",
+                            rule_triggered=True,
+                            rule_detection_types=[event_dict.get("detection_type")] if event_dict.get("detection_type") else [],
+                        )
                         if ImportantEventFilter.should_forward(event_dict):
                             try:
                                 if not self.outbox.add_event(event_dict, fail_on_full=True):
@@ -250,5 +342,7 @@ class UbuntuDetectionPipeline:
             pass
         if getattr(self, "normalized_exporter", None) is not None:
             self.normalized_exporter.finalize_metadata()
+        if self.ml_delivery_worker is not None:
+            self.ml_delivery_worker.stop()
         self.delivery_worker.stop()
         self.heartbeat_worker.stop()

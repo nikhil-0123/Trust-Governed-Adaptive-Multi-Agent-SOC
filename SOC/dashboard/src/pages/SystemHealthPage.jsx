@@ -46,6 +46,9 @@ export function SystemHealthPage({
     registry: { status: 'UNAVAILABLE', configured: false, modelCount: null, activeCount: null, detail: 'Loading...' },
     drift: { status: 'UNAVAILABLE', baselineStatus: 'UNAVAILABLE', conceptDriftStatus: 'UNAVAILABLE', detail: 'Loading...' },
     conflicts: { status: 'UNAVAILABLE', count: null, detail: 'Loading...' },
+    manager: { status: 'UNAVAILABLE', workerCount: 0, healthyCount: 0, workers: {}, detail: 'Loading...' },
+    storage: { status: 'UNAVAILABLE', backend: 'sqlite', embeddingKind: 'unknown', detail: 'Loading...' },
+    graph: { status: 'UNAVAILABLE', engine: 'unknown', incidents: 0, nodes: 0, edges: 0 },
   });
   const [isLoading, setIsLoading] = useState(true);
   const abortRef = useRef(null);
@@ -57,11 +60,14 @@ export function SystemHealthPage({
     setIsLoading(true);
 
     try {
-      const [policyRes, registryRes, driftRes, conflictsRes] = await Promise.allSettled([
+      const [policyRes, registryRes, driftRes, conflictsRes, managerRes, storageRes, graphRes] = await Promise.allSettled([
         api.getGovernancePolicy({ signal: controller.signal }),
         api.getMlRegistryModels({ signal: controller.signal }),
         api.getMlDriftSummary({ osName: 'windows' }, { signal: controller.signal }),
         api.getConflicts({ signal: controller.signal }),
+        api.getManagerHealth({ signal: controller.signal }),
+        api.getStorageInfo({ signal: controller.signal }),
+        api.getThreatGraphSummary(25, { signal: controller.signal }),
       ]);
 
       if (controller.signal.aborted) return;
@@ -90,11 +96,46 @@ export function SystemHealthPage({
             }
           : { status: classifyApiErrorState(conflictsRes.reason), count: null, detail: conflictsRes.reason?.message || 'Conflicts query unavailable.' };
 
+      const nextManager =
+        managerRes.status === 'fulfilled'
+          ? {
+              status: managerRes.value?.status === 'HEALTHY' ? 'HEALTHY' : managerRes.value?.status === 'DEGRADED' ? 'DEGRADED' : 'UNAVAILABLE',
+              workerCount: managerRes.value?.worker_count ?? 0,
+              healthyCount: managerRes.value?.healthy_count ?? 0,
+              workers: managerRes.value?.workers || {},
+              detail: `${managerRes.value?.healthy_count ?? 0}/${managerRes.value?.worker_count ?? 0} orchestrated workers running.`,
+            }
+          : { status: classifyApiErrorState(managerRes.reason), workerCount: 0, healthyCount: 0, workers: {}, detail: managerRes.reason?.message || 'SOC Manager health unavailable.' };
+
+      const nextStorage =
+        storageRes.status === 'fulfilled'
+          ? {
+              status: 'HEALTHY',
+              backend: storageRes.value?.storage?.active_runtime_backend || 'sqlite',
+              embeddingKind: storageRes.value?.embeddings?.active_embedding_kind || 'hashed_token_l2_fallback',
+              detail: `Configured: ${storageRes.value?.storage?.configured_backend || 'sqlite'} • pgvector DDL ready`,
+            }
+          : { status: 'UNAVAILABLE', backend: 'unknown', embeddingKind: 'unknown', detail: 'Storage info unavailable.' };
+
+      const nextGraph =
+        graphRes.status === 'fulfilled'
+          ? {
+              status: 'HEALTHY',
+              engine: graphRes.value?.engine || 'unknown',
+              incidents: graphRes.value?.incidents_covered ?? 0,
+              nodes: graphRes.value?.unique_node_count ?? 0,
+              edges: graphRes.value?.total_edge_count ?? 0,
+            }
+          : { status: 'UNAVAILABLE', engine: 'unknown', incidents: 0, nodes: 0, edges: 0 };
+
       setDiagnostics({
         policy: nextPolicy,
         registry: nextRegistry,
         drift: nextDrift,
         conflicts: nextConflicts,
+        manager: nextManager,
+        storage: nextStorage,
+        graph: nextGraph,
       });
     } finally {
       if (!controller.signal.aborted) {
@@ -244,7 +285,9 @@ export function SystemHealthPage({
               </div>
               <div className="flex justify-between gap-2">
                 <span className="text-soc-textMuted">Ubuntu Pipeline:</span>
-                <span className="text-amber-400">ON HOLD</span>
+                <span className="text-soc-textMain">
+                  {fleet ? `${fleet.ubuntuCount ?? 0} registered` : 'Unavailable'}
+                </span>
               </div>
             </div>
             <p className="text-[11px] text-soc-textMuted leading-relaxed">{endpointHealth.detail}</p>
@@ -363,6 +406,41 @@ export function SystemHealthPage({
             <p className="text-[11px] text-soc-textMuted leading-relaxed">
               {diagnostics.drift.detail} Full drift &amp; reliability diagnostics are available in AI &amp; ML.
             </p>
+          </div>
+
+          {/* 7. SOC Manager Worker Orchestration */}
+          <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-3 md:col-span-2 lg:col-span-3">
+            <SectionHeader
+              title="SOC Manager Worker Orchestration"
+              icon={Server}
+              actions={<StatusBadge status={diagnostics.manager.status} domainMap={HEALTH_DOMAIN_MAP} />}
+            />
+            <p className="text-[11px] text-soc-textMuted leading-relaxed">{diagnostics.manager.detail}</p>
+            {Object.keys(diagnostics.manager.workers || {}).length > 0 ? (
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 text-xs font-mono">
+                {Object.entries(diagnostics.manager.workers).map(([wName, wInfo]) => (
+                  <div key={wName} className="p-2.5 rounded-lg bg-soc-panel border border-soc-border flex flex-col gap-1">
+                    <span className="text-soc-textMain truncate">{wName}</span>
+                    <span className={wInfo?.status === 'RUNNING' ? 'text-emerald-400 text-[10px]' : 'text-amber-400 text-[10px]'}>
+                      {wInfo?.status || 'UNKNOWN'}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs font-mono text-soc-textMuted">No worker telemetry returned by /api/v1/manager/health.</p>
+            )}
+            <div className="pt-3 border-t border-soc-border grid grid-cols-1 md:grid-cols-2 gap-3 text-xs font-mono">
+              <div className="p-2.5 rounded-lg bg-soc-panel border border-soc-border">
+                <div className="text-soc-textMuted text-[10px] uppercase">Storage &amp; Embeddings</div>
+                <div className="text-soc-textMain">{diagnostics.storage.backend} • {diagnostics.storage.embeddingKind}</div>
+                <div className="text-[10px] text-soc-textMuted">{diagnostics.storage.detail}</div>
+              </div>
+              <div className="p-2.5 rounded-lg bg-soc-panel border border-soc-border">
+                <div className="text-soc-textMuted text-[10px] uppercase">Threat Graph ({diagnostics.graph.engine})</div>
+                <div className="text-soc-textMain">{diagnostics.graph.incidents} incidents • {diagnostics.graph.nodes} nodes • {diagnostics.graph.edges} edges</div>
+              </div>
+            </div>
           </div>
         </div>
       )}

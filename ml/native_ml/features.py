@@ -54,12 +54,17 @@ validate_native_feature_types_and_invariants = _win_mod.validate_native_feature_
 redact_sensitive_cli = _win_mod.redact_sensitive_cli
 
 UBUNTU_NATIVE_SCHEMA_VERSION: str = _ubu_mod.UBUNTU_NATIVE_SCHEMA_VERSION
+UBUNTU_NATIVE_EXTRACTOR_VERSION: str = _ubu_mod.UBUNTU_NATIVE_EXTRACTOR_VERSION
+DEFAULT_UBUNTU_NATIVE_EXTRACTOR_REVISION: str = _ubu_mod.DEFAULT_UBUNTU_NATIVE_EXTRACTOR_REVISION
 UBUNTU_NATIVE_CONTEXT_COLUMNS: Tuple[str, ...] = _ubu_mod.UBUNTU_NATIVE_CONTEXT_COLUMNS
 UBUNTU_NATIVE_FEATURE_COLUMNS: Tuple[str, ...] = _ubu_mod.UBUNTU_NATIVE_FEATURE_COLUMNS
 UBUNTU_NATIVE_AVAILABILITY_COLUMNS: Tuple[str, ...] = _ubu_mod.UBUNTU_NATIVE_AVAILABILITY_COLUMNS
 UBUNTU_NATIVE_MODEL_INPUT_COLUMNS: Tuple[str, ...] = _ubu_mod.UBUNTU_NATIVE_MODEL_INPUT_COLUMNS
 UbuntuNativeFeatureVector = _ubu_mod.UbuntuNativeFeatureVector
 UbuntuNativeFeatureExtractor = _ubu_mod.UbuntuNativeFeatureExtractor
+build_ubuntu_native_extractor_revision = _ubu_mod.build_ubuntu_native_extractor_revision
+compute_ubuntu_observation_id = _ubu_mod.compute_ubuntu_observation_id
+validate_ubuntu_native_feature_types_and_invariants = _ubu_mod.validate_ubuntu_native_feature_types_and_invariants
 redact_linux_cmdline = _ubu_mod.redact_linux_cmdline
 
 
@@ -84,10 +89,10 @@ def create_native_extractor(os_name: str, **kwargs: Any):
 
 
 def get_extractor_revision(os_name: str) -> Optional[str]:
-    """Return canonical extractor revision digest for 'windows', or None where deferred."""
+    """Return canonical extractor revision digest for 'windows' or 'ubuntu'."""
     norm = os_name.strip().lower()
     if norm == "windows":
         return DEFAULT_WINDOWS_NATIVE_EXTRACTOR_REVISION
     if norm in ("ubuntu", "linux"):
-        return None
+        return DEFAULT_UBUNTU_NATIVE_EXTRACTOR_REVISION
     raise ValueError(f"Unsupported native ML OS '{os_name}'; expected 'windows' or 'ubuntu'")

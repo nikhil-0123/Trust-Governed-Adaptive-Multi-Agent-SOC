@@ -333,6 +333,7 @@ class AssessmentEngine:
             beta_c = float(fn_config["mitre_context_uplift_beta"]) if "mitre_context_uplift_beta" in fn_config else None
             risk_score = None
             available_risk_factors: Dict[str, float] = {}
+            fallback_risk_factors: Dict[str, float] = {}
             effective_risk_weights: Dict[str, float] = {}
             risk_num = None
             risk_den = 0.0
@@ -361,7 +362,12 @@ class AssessmentEngine:
 
             if formula_version == "severity_anchored_v2":
                 beta_c = float(fn_config["mitre_context_uplift_beta"])
-                available_risk_factors = {"S": s_val, "C": c_raw}
+                available_risk_factors = {"S": s_val}
+                fallback_risk_factors: Dict[str, float] = {}
+                if c_val is not None:
+                    available_risk_factors["C"] = c_val
+                else:
+                    fallback_risk_factors["C"] = 0.0
                 effective_risk_weights = {
                     "S": 1.0,
                     "beta_C": beta_c,
@@ -373,6 +379,7 @@ class AssessmentEngine:
             else:
                 # Historical linear_weighted_v1 compatibility path
                 beta_c = None
+                fallback_risk_factors = {}
                 available_risk_factors = {"S": s_val}
                 if c_val is not None:
                     available_risk_factors["C"] = c_val
@@ -429,6 +436,89 @@ class AssessmentEngine:
             },
         }
 
+        # Attach advisory adaptive detector reliability provenance (W11) without mutating
+        # evidence_quality_v1 scores while governance_mode is 'advisory' or samples are cold-start.
+        try:
+            from app.adaptive_trust import evaluate_incident_detector_reliability
+
+            adaptive_reliability: Dict[str, Any] = evaluate_incident_detector_reliability(conn, incident_id)
+        except Exception as rel_err:
+            adaptive_reliability = {
+                "status": "UNAVAILABLE",
+                "reason": str(rel_err),
+                "governance_mode": "advisory",
+            }
+
+        # W16/W17: Attach advisory Threat Intelligence context & full T=f(E,V,R,H) / Risk=f(S,A,I,C)
+        # shadow-model breakdown without mutating authoritative evidence_quality_v1 / severity_anchored_v2 scores.
+        ti_matches: List[Dict[str, Any]] = []
+        try:
+            from app.threat_intel import get_persisted_incident_ioc_matches
+            ti_matches = get_persisted_incident_ioc_matches(conn, incident_id)
+        except Exception:
+            ti_matches = []
+
+        # Factor V (Evidence Verification) from latest persisted analysis (non-circular read)
+        v_val: Optional[float] = None
+        try:
+            an_row = conn.execute(
+                "SELECT verification_results, verified_claims, rejected_claims FROM analyses WHERE incident_id = ? ORDER BY created_at DESC LIMIT 1",
+                (incident_id,),
+            ).fetchone()
+            if an_row is not None:
+                v_list = json.loads(an_row["verification_results"]) if isinstance(an_row["verification_results"], str) else []
+                if isinstance(v_list, list) and v_list:
+                    verified_n = sum(1 for item in v_list if isinstance(item, dict) and item.get("verification_status") == "VERIFIED")
+                    v_val = verified_n / float(len(v_list))
+        except Exception:
+            v_val = None
+
+        # Factor R (Detector Reliability) from adaptive reliability when non-cold-start
+        r_val: Optional[float] = None
+        if isinstance(adaptive_reliability, dict):
+            raw_r = adaptive_reliability.get("effective_reliability")
+            if isinstance(raw_r, (int, float)) and adaptive_reliability.get("status") not in ("COLD_START", "UNAVAILABLE"):
+                r_val = max(0.0, min(1.0, float(raw_r)))
+
+        # Factor H (Historical Consistency) from validated Threat Memory (W18)
+        h_val: Optional[float] = None
+        try:
+            from app.threat_memory import compute_historical_consistency_score
+            h_val = compute_historical_consistency_score(conn, incident_id)
+        except Exception:
+            h_val = None
+
+        # Factor A (Asset Criticality) — only populated when explicitly configured on endpoint
+        a_val: Optional[float] = None
+        # Factor I (Potential Impact) — derived deterministically from highest matched advisory IOC confidence when present
+        i_val: Optional[float] = None
+        if ti_matches:
+            i_val = max(0.0, min(1.0, max(float(m.get("confidence", 0.0)) for m in ti_matches)))
+
+        def _renorm_advisory(factors_map: Dict[str, Optional[float]], weights_map: Dict[str, float]) -> Dict[str, Any]:
+            obs = {k: float(v) for k, v in factors_map.items() if v is not None}
+            miss = [k for k, v in factors_map.items() if v is None]
+            w_sum = sum(float(weights_map.get(k, 0.0)) for k in obs)
+            score_val = (sum(float(weights_map.get(k, 0.0)) * val for k, val in obs.items()) / w_sum) if w_sum > 0 else None
+            return {
+                "formula_version": "full_evrh_saic_advisory_v1",
+                "advisory_only": True,
+                "calibrated": False,
+                "observed_factors": obs,
+                "missing_factors": miss,
+                "configured_weights": weights_map,
+                "renormalized_score": round(score_val, 6) if score_val is not None else None,
+            }
+
+        full_trust_advisory = _renorm_advisory(
+            {"E": e_val, "V": v_val, "R": r_val, "H": h_val},
+            {"E": 0.30, "V": 0.30, "R": 0.20, "H": 0.20},
+        )
+        full_risk_advisory = _renorm_advisory(
+            {"S": s_val, "A": a_val, "I": i_val, "C": c_val},
+            {"S": 0.30, "A": 0.25, "I": 0.25, "C": 0.20},
+        )
+
         trust_explanation = {
             "trust_formula_version": trust_formula_version,
             "input_policy_revision": input_policy_revision,
@@ -451,11 +541,53 @@ class AssessmentEngine:
             "numerator": trust_num,
             "denominator": trust_den,
             "final_trust_score": trust_score,
+            "adaptive_reliability": adaptive_reliability,
+            "full_model_advisory": full_trust_advisory,
             "limitations": [
                 "evidence_volume_does_not_imply_independent_corroboration",
                 "probabilities_not_empirically_calibrated",
             ],
         }
+
+        # W29-B: Automatic non-double-counting hybrid rule+ML detection summary
+        hybrid_summary: Dict[str, Any] = {"fused_count": 0, "modes": {}, "advisory_only": True}
+        try:
+            from app.ml_shadow import fuse_rule_and_ml_detection
+            ev_h_rows = conn.execute(
+                """
+                SELECT e.detection_event_id, e.detection_type, e.os
+                FROM incident_evidence ie
+                JOIN events e ON ie.detection_event_id = e.detection_event_id
+                WHERE ie.incident_id = ?
+                """,
+                (incident_id,),
+            ).fetchall()
+            modes_count: Dict[str, int] = {}
+            any_promoted = False
+            for ehr in ev_h_rows:
+                eid = str(ehr["detection_event_id"])
+                ml_r = conn.execute(
+                    "SELECT model_id, model_version, model_score, predicted_anomaly, "
+                    "feature_schema_version, qualification_state, lifecycle_state "
+                    "FROM ml_shadow_scores WHERE detection_event_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (eid,),
+                ).fetchone()
+                fused = fuse_rule_and_ml_detection(
+                    {"detection_event_id": eid, "detection_type": ehr["detection_type"], "os": ehr["os"]},
+                    dict(ml_r) if ml_r else None,
+                )
+                m = str(fused["combined_mode"])
+                modes_count[m] = modes_count.get(m, 0) + 1
+                if m == "HYBRID_ADVISORY":
+                    any_promoted = True
+            hybrid_summary = {
+                "fused_count": len(ev_h_rows),
+                "modes": modes_count,
+                "advisory_only": not any_promoted,
+                "double_counting_prevented": True,
+            }
+        except Exception:
+            pass
 
         risk_explanation = {
             "formula_version": formula_version,
@@ -464,13 +596,24 @@ class AssessmentEngine:
             "C_effective": 0.0 if c_val is None else c_val,
             "mitre_availability": "AVAILABLE" if distinct_c_count > 0 else "UNAVAILABLE",
             "mitre_context_uplift_beta": beta_c,
+            "configured_factors": list(risk_factors_config.keys()),
+            "observed_factors": list(available_risk_factors.keys()),
             "available_factors": list(available_risk_factors.keys()),
             "excluded_factors": ["A", "I"] + (["C"] if c_val is None else []),
+            "fallback_factors": fallback_risk_factors,
             "configured_weights": risk_factors_config,
             "effective_weights": effective_risk_weights,
             "numerator": risk_num,
             "denominator": risk_den,
             "final_risk_score": risk_score,
+            "threat_intel_context": {
+                "advisory_only": True,
+                "overrides_governance": False,
+                "match_count": len(ti_matches),
+                "sources": sorted({str(m.get("source") or "") for m in ti_matches if m.get("source")}),
+            },
+            "hybrid_detection_summary": hybrid_summary,
+            "full_model_advisory": full_risk_advisory,
         }
 
         # --- PERSISTENCE ---
@@ -506,3 +649,120 @@ class AssessmentEngine:
         )
 
         return status
+
+    def reassess_post_verification(
+        self,
+        conn: Any,
+        incident_id: str,
+        analysis_id: str,
+    ) -> Dict[str, Any]:
+        """
+        W26-A: Post-verification reassessment lifecycle.
+        Computes a versioned POST_VERIFICATION advisory snapshot incorporating
+        Factor V (verified claim ratio), R (detector reliability), and H (Threat Memory).
+        Only promotes the full model to authoritative governance input when
+        `TGAM_FULL_ASSESSMENT_MODEL_ENABLED=true` AND calibration evidence exists.
+        """
+        import os
+
+        promote_flag = os.getenv("TGAM_FULL_ASSESSMENT_MODEL_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+        row = conn.execute(
+            "SELECT assessment_id, trust_score, risk_score, trust_explanation, risk_explanation "
+            "FROM assessments WHERE incident_id = ? ORDER BY created_at DESC LIMIT 1",
+            (incident_id,),
+        ).fetchone()
+        if not row:
+            return {"status": "NO_PRELIMINARY_ASSESSMENT", "incident_id": incident_id, "governance_authoritative": False}
+
+        trust_exp = json.loads(row["trust_explanation"]) if isinstance(row["trust_explanation"], str) else {}
+        risk_exp = json.loads(row["risk_explanation"]) if isinstance(row["risk_explanation"], str) else {}
+        an_row = conn.execute(
+            "SELECT analysis_output FROM analyses WHERE analysis_id = ?",
+            (analysis_id,),
+        ).fetchone()
+        v_score = None
+        if an_row and an_row["analysis_output"]:
+            try:
+                ao = json.loads(an_row["analysis_output"])
+                vr = ao.get("verification_results") or []
+                if isinstance(vr, list) and vr:
+                    verified_n = sum(1 for item in vr if isinstance(item, dict) and item.get("verification_status") == "VERIFIED")
+                    v_score = round(verified_n / float(len(vr)), 6)
+            except Exception:
+                v_score = None
+
+        adv = dict(trust_exp.get("full_model_advisory") or {})
+        obs = dict(adv.get("observed_factors") or {})
+        if v_score is not None:
+            obs["V"] = v_score
+        weights = dict(adv.get("configured_weights") or {"E": 0.30, "V": 0.30, "R": 0.20, "H": 0.20})
+        w_sum = sum(float(weights.get(k, 0.0)) for k in obs)
+        full_trust = round(sum(float(weights.get(k, 0.0)) * float(v) for k, v in obs.items()) / w_sum, 6) if w_sum > 0 else None
+        calibrated = bool(adv.get("calibrated", False))
+        gov_authoritative = bool(promote_flag and calibrated and full_trust is not None)
+
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS post_verification_assessments (
+                pv_id TEXT PRIMARY KEY,
+                incident_id TEXT NOT NULL,
+                preliminary_assessment_id TEXT NOT NULL,
+                analysis_id TEXT NOT NULL,
+                preliminary_trust_score REAL,
+                preliminary_risk_score REAL,
+                factor_v_verified_ratio REAL,
+                full_model_trust_score REAL,
+                observed_factors_json TEXT NOT NULL,
+                calibrated INTEGER NOT NULL DEFAULT 0,
+                governance_authoritative INTEGER NOT NULL DEFAULT 0,
+                authoritative_source TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        pv_id = str(uuid.uuid4())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """
+            INSERT INTO post_verification_assessments (
+                pv_id, incident_id, preliminary_assessment_id, analysis_id,
+                preliminary_trust_score, preliminary_risk_score, factor_v_verified_ratio,
+                full_model_trust_score, observed_factors_json, calibrated,
+                governance_authoritative, authoritative_source, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                pv_id,
+                incident_id,
+                row["assessment_id"],
+                analysis_id,
+                float(row["trust_score"]) if row["trust_score"] is not None else None,
+                float(row["risk_score"]) if row["risk_score"] is not None else None,
+                v_score,
+                full_trust,
+                json.dumps(obs),
+                1 if calibrated else 0,
+                1 if gov_authoritative else 0,
+                "full_evrh_saic_v1" if gov_authoritative else "evidence_quality_v1",
+                now_iso,
+            ),
+        )
+
+        return {
+            "pv_id": pv_id,
+            "stage": "POST_VERIFICATION",
+            "incident_id": incident_id,
+            "preliminary_assessment_id": row["assessment_id"],
+            "analysis_id": analysis_id,
+            "preliminary_trust_score": float(row["trust_score"]) if row["trust_score"] is not None else None,
+            "preliminary_risk_score": float(row["risk_score"]) if row["risk_score"] is not None else None,
+            "factor_V_verified_ratio": v_score,
+            "full_model_trust_score": full_trust,
+            "observed_factors": obs,
+            "calibrated": calibrated,
+            "promotion_flag_enabled": promote_flag,
+            "governance_authoritative": gov_authoritative,
+            "authoritative_source": "full_evrh_saic_v1" if gov_authoritative else "evidence_quality_v1",
+            "risk_formula_version": risk_exp.get("formula_version"),
+            "created_at": now_iso,
+        }

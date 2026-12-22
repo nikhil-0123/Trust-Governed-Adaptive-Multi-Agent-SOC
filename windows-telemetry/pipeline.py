@@ -227,6 +227,20 @@ class WindowsDetectionPipeline:
         if self.ml_transport_enabled:
             self._init_ml_transport()
 
+        # Endpoint-Local Native ML Inference (independent of central ML vector transport)
+        from pathlib import Path
+        from detection.local_ml_engine import WindowsLocalMLEngine
+        self.local_ml_engine = WindowsLocalMLEngine(
+            shadow_log_path=Path(config.data_dir) / "ml_local_shadow.jsonl",
+            logger=self.logger,
+        )
+        self.logger.info("Endpoint local ML status: %s", self.local_ml_engine.status_summary())
+        self._local_ml_extractor: Optional[WindowsNativeFeatureExtractor] = (
+            self.native_feature_extractor
+            if self.native_feature_extractor is not None
+            else (WindowsNativeFeatureExtractor() if self.local_ml_engine.has_models else None)
+        )
+
     def _init_ml_transport(self) -> None:
         raw_agent_token = getattr(config, "soc_agent_api_token", "") or ""
         try:
@@ -688,6 +702,20 @@ class WindowsDetectionPipeline:
                                         f"event_id={ce.event_id}, conflict_id={ce.conflict_id}, "
                                         f"existing_hash={ce.existing_hash}, incoming_hash={ce.incoming_hash}"
                                     )
+
+                # Endpoint-local ML shadow/hybrid inference (does NOT require central vector transport)
+                if getattr(self, "local_ml_engine", None) is not None and self.local_ml_engine.has_models and getattr(self, "_local_ml_extractor", None) is not None:
+                    try:
+                        det_types_local = [d["detection_type"] for d in built_detections if d.get("detection_type")]
+                        vec_local = self._local_ml_extractor.process_event(normalized_event)
+                        self.local_ml_engine.evaluate_observation(
+                            source_event_id=str(normalized_event.get("event_id") or ""),
+                            feature_dict=vec_local.to_ordered_feature_dict() if hasattr(vec_local, "to_ordered_feature_dict") else dict(getattr(vec_local, "feature_values", {}) or {}),
+                            rule_triggered=bool(det_types_local),
+                            rule_detection_types=det_types_local,
+                        )
+                    except Exception as lml_exc:
+                        self.logger.debug(f"Local Windows ML inference skipped on {record_id}: {lml_exc}")
 
                 if self.ml_transport_enabled:
                     det_types = [d["detection_type"] for d in built_detections if d.get("detection_type")]

@@ -505,6 +505,14 @@ class LinuxSSHBruteForceRule(_BoundedSlidingWindowAuthRule):
         )
         # Preserve legacy .name attribute accessed by DetectionEngine logging.
         self.name = self.detector_name
+        # Bounded pairing state to coalesce one OpenSSH Invalid user + its companion
+        # Failed password record within the same (user, source_ip, process, pid, port) session.
+        self._session_pair_state: "OrderedDict[Tuple[Any, Any, str, int, int], Dict[str, Any]]" = OrderedDict()
+        self.metrics["paired_ssh_invalid_user_suppressions"] = 0
+
+    def reset_state(self) -> None:
+        super().reset_state()
+        self._session_pair_state.clear()
 
     def get_rules_digest(self) -> str:
         sig = {
@@ -512,17 +520,124 @@ class LinuxSSHBruteForceRule(_BoundedSlidingWindowAuthRule):
             "detection_type": "brute_force",
             "event_subtypes": ["ssh_login_failure", "ssh_invalid_user"],
             "failure_threshold": int(self.failure_threshold),
+            "pair_invalid_user_with_first_failure": True,
             "process": "sshd",
+            "process_names": ["sshd", "sshd-session"],
             "window_seconds": int(self.window_seconds),
         }
         return _compute_canonical_digest(sig)
 
+    def _evict_stale_session_pairs(self, watermark: datetime) -> None:
+        cutoff = watermark - timedelta(seconds=self.window_seconds)
+        stale_keys = []
+        for skey, info in self._session_pair_state.items():
+            ref_t = info.get("last_time")
+            if ref_t is None or ref_t < cutoff:
+                stale_keys.append(skey)
+        for skey in stale_keys:
+            self._session_pair_state.pop(skey, None)
+        while len(self._session_pair_state) > self.max_state_keys:
+            self._session_pair_state.popitem(last=False)
+
+    def _coalesce_session_pair(
+        self,
+        username: str,
+        source_ip: Any,
+        proc_name: str,
+        pid: Any,
+        port: Any,
+        subtype: str,
+        normalized_event: Dict[str, Any],
+    ) -> bool:
+        """
+        Returns True if this event is the companion record of an already-counted
+        OpenSSH invalid-user authentication attempt within the same session.
+        """
+        if subtype not in ("ssh_invalid_user", "ssh_login_failure"):
+            return False
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            return False
+        if isinstance(port, bool) or not isinstance(port, int):
+            return False
+
+        try:
+            current_time = _parse_utc_timestamp(normalized_event.get("timestamp"))
+        except ValueError:
+            return False
+
+        wall_now = _normalize_utc_datetime(self._clock())
+        if current_time > wall_now + timedelta(seconds=self.max_future_skew_seconds):
+            return False
+        if self._max_observed_event_time is not None:
+            lateness_cutoff = self._max_observed_event_time - timedelta(seconds=self.max_lateness_seconds)
+            if current_time < lateness_cutoff:
+                return False
+
+        event_id = normalized_event.get("event_id")
+        if event_id and event_id in self._seen_event_ids:
+            return False
+
+        watermark = current_time if (self._max_observed_event_time is None or current_time > self._max_observed_event_time) else self._max_observed_event_time
+        self._evict_stale_session_pairs(watermark)
+
+        skey = (username, source_ip, proc_name, pid, port)
+        info = self._session_pair_state.get(skey)
+        if info is None:
+            info = {
+                "invalid_user_time": None,
+                "invalid_user_event_id": None,
+                "first_failure_time": None,
+                "first_failure_event_id": None,
+                "paired": False,
+                "last_time": current_time,
+            }
+            self._session_pair_state[skey] = info
+        else:
+            self._session_pair_state.move_to_end(skey)
+            info["last_time"] = max(info["last_time"], current_time)
+
+        if subtype == "ssh_login_failure":
+            if (
+                not info["paired"]
+                and info["invalid_user_time"] is not None
+                and 0.0 <= (current_time - info["invalid_user_time"]).total_seconds() <= self.window_seconds
+            ):
+                info["paired"] = True
+                info["first_failure_time"] = current_time
+                info["first_failure_event_id"] = event_id
+                self._record_seen_event_id(event_id, current_time)
+                self.metrics["paired_ssh_invalid_user_suppressions"] += 1
+                return True
+            if info["first_failure_time"] is None:
+                info["first_failure_time"] = current_time
+                info["first_failure_event_id"] = event_id
+            return False
+
+        # subtype == "ssh_invalid_user"
+        if (
+            not info["paired"]
+            and info["first_failure_time"] is not None
+            and abs((current_time - info["first_failure_time"]).total_seconds()) <= self.window_seconds
+        ):
+            info["paired"] = True
+            info["invalid_user_time"] = current_time
+            info["invalid_user_event_id"] = event_id
+            self._record_seen_event_id(event_id, current_time)
+            self.metrics["paired_ssh_invalid_user_suppressions"] += 1
+            return True
+        if info["invalid_user_time"] is None:
+            info["invalid_user_time"] = current_time
+            info["invalid_user_event_id"] = event_id
+        return False
+
     def evaluate(self, normalized_event: Dict[str, Any]) -> Optional[DetectionResult]:
         self.metrics["evaluations"] += 1
         evidence = normalized_event.get("evidence", {})
+        proc_name = str(evidence.get("process") or "").strip().lower()
+        subtype = str(evidence.get("event_subtype") or "")
 
-        is_ssh = evidence.get("process") == "sshd" or "ssh" in str(evidence.get("event_subtype", ""))
-        is_failure = evidence.get("auth_status") == "failed" or evidence.get("event_subtype") in (
+        is_ssh = proc_name in ("sshd", "sshd-session") or "ssh" in subtype
+        is_failure = evidence.get("auth_status") == "failed" or subtype in (
             "ssh_login_failure",
             "ssh_invalid_user",
         )
@@ -534,6 +649,17 @@ class LinuxSSHBruteForceRule(_BoundedSlidingWindowAuthRule):
             return None
 
         source_ip = normalized_event.get("source_ip")
+        if self._coalesce_session_pair(
+            username=username,
+            source_ip=source_ip,
+            proc_name=proc_name,
+            pid=evidence.get("pid"),
+            port=evidence.get("port"),
+            subtype=subtype,
+            normalized_event=normalized_event,
+        ):
+            return None
+
         group_key = (username, source_ip)
         triggered = self._evaluate_sliding_window(group_key, normalized_event)
         if not triggered:

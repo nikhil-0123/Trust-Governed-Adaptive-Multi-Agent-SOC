@@ -80,14 +80,26 @@ class MitreWorker(threading.Thread):
                 WHERE detection_event_id = ?
             """, (final_status, now, event_id))
             
-            # Step 9 Handoff
+            # Step 9 Handoff + W16 advisory Threat Intelligence matching
             cursor = conn.execute("SELECT incident_id FROM incident_evidence WHERE detection_event_id = ?", (event_id,))
             inc_row = cursor.fetchone()
             if inc_row:
+                inc_id = inc_row["incident_id"]
+                try:
+                    import json as _json
+                    from app.threat_intel import record_incident_ioc_matches
+                    ev_row = conn.execute("SELECT data FROM events WHERE detection_event_id = ?", (event_id,)).fetchone()
+                    if ev_row and ev_row["data"]:
+                        ev_payload = _json.loads(ev_row["data"]) if isinstance(ev_row["data"], str) else {}
+                        if isinstance(ev_payload, dict):
+                            record_incident_ioc_matches(conn, inc_id, event_id, ev_payload)
+                except Exception as ti_exc:
+                    logger.warning(f"Advisory threat-intel match skipped for event {event_id}: {ti_exc}")
+
                 conn.execute("""
                     INSERT OR REPLACE INTO assessment_state (incident_id, status, attempts, updated_at)
                     VALUES (?, 'PENDING', 0, ?)
-                """, (inc_row["incident_id"], now))
+                """, (inc_id, now))
             
             conn.commit()
             

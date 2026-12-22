@@ -316,17 +316,17 @@ class SynthesisAgent:
             rejected_claims = parse_claims(parsed.get("rejected_claims", []))
             unsupported_claims = parse_claims(parsed.get("unsupported_claims", []))
 
-            # Enforce verification state alignment: never let Synthesis upgrade UNVERIFIED/CONTRADICTED/INSUFFICIENT claims
-            if status_by_claim_id:
+            # Enforce verification state alignment: never let Synthesis upgrade rejected/UNVERIFIED/CONTRADICTED/INSUFFICIENT claims
+            if status_by_claim_id or rejected_ids:
                 aligned_verified = []
                 unsupported_ids = {c.claim_id for c in unsupported_claims}
                 for c in verified_claims:
                     st = status_by_claim_id.get(c.claim_id)
-                    if st in ("VERIFIED", "PARTIALLY_VERIFIED"):
+                    if c.claim_id not in rejected_ids and st in ("VERIFIED", "PARTIALLY_VERIFIED"):
                         aligned_verified.append(c)
                     else:
-                        c.status = st or "UNSUPPORTED"
-                        if c.claim_id not in unsupported_ids:
+                        c.status = st or ("REJECTED" if c.claim_id in rejected_ids else "UNSUPPORTED")
+                        if c.claim_id not in rejected_ids and c.claim_id not in unsupported_ids:
                             unsupported_claims.append(c)
                             unsupported_ids.add(c.claim_id)
                 verified_claims = aligned_verified

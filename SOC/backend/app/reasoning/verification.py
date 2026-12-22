@@ -21,7 +21,7 @@ from app.reasoning.context_budget import (
     estimate_tokens,
     wrap_untrusted_telemetry,
 )
-from app.reasoning.validation_guards import dedup_preserve_order
+from app.reasoning.validation_guards import dedup_preserve_order, validate_claim_semantics
 
 class VerificationInput(BaseModel):
     """
@@ -267,6 +267,29 @@ class VerificationAgent:
                     "INSUFFICIENT_EVIDENCE",
                     "CONTRADICTED status requires identifiable contradictory_evidence.",
                     list(set(input_data.claim.supporting_evidence) & supplied_ids),
+                )
+
+        # Deterministic semantic evidence validation (W9-H.3):
+        # Prevent LLM from marking claims VERIFIED/PARTIALLY_VERIFIED when factual assertions
+        # (external/established connection, direction, process/PID, counts, ports) contradict
+        # the actual supporting evidence fields.
+        if status in ("VERIFIED", "PARTIALLY_VERIFIED"):
+            sem_ok, sem_code, sem_contra_ids, sem_reason = validate_claim_semantics(
+                input_data.claim,
+                input_data.evidence,
+            )
+            if not sem_ok:
+                self.last_call_metadata["semantic_validation_override"] = True
+                self.last_call_metadata["semantic_validation_reason_code"] = sem_code
+                self.last_call_metadata["llm_original_status"] = status
+                return VerificationResult(
+                    claim_id=input_data.claim.claim_id,
+                    verification_status="CONTRADICTED",
+                    verification_reason=f"Deterministic semantic check rejected {status} ({sem_code}): {sem_reason}",
+                    supporting_evidence=[],
+                    contradictory_evidence=dedup_preserve_order(sem_contra_ids),
+                    confidence=0.0,
+                    verifier_agent_id="verification-agent",
                 )
 
         # Build valid final result using reasoning_models

@@ -223,28 +223,29 @@ class TestUbuntuPhaseD(unittest.TestCase):
 
     def test_crash_after_outbox_insert_before_checkpoint_save_is_idempotent(self):
         self._write_ssh_bruteforce_log(5)
-        pipeline = UbuntuDetectionPipeline(self.logger, execution_mode="TEST")
-        pipeline.initialize()
+        with patch("transport.client.TransportClient.send_event", return_value=(False, False, "Connection refused")):
+            pipeline = UbuntuDetectionPipeline(self.logger, execution_mode="TEST")
+            pipeline.initialize()
 
-        with patch.object(pipeline.collector, "update_checkpoint", side_effect=RuntimeError("crash before checkpoint save")):
-            with self.assertRaises(RuntimeError):
-                pipeline.process_batch()
+            with patch.object(pipeline.collector, "update_checkpoint", side_effect=RuntimeError("crash before checkpoint save")):
+                with self.assertRaises(RuntimeError):
+                    pipeline.process_batch()
 
-        # Event already landed in outbox, checkpoint still 0
-        pending_before = pipeline.outbox.get_pending_events()
-        self.assertEqual(len(pending_before), 1)
-        det_id = pending_before[0]["detection_event_id"]
-        self.assertEqual(pipeline.collector.checkpoint_manager.load_checkpoint()["last_record_id"], 0)
-        pipeline.shutdown()
+            # Event already landed in outbox, checkpoint still 0
+            pending_before = pipeline.outbox.get_pending_events()
+            self.assertEqual(len(pending_before), 1)
+            det_id = pending_before[0]["detection_event_id"]
+            self.assertEqual(pipeline.collector.checkpoint_manager.load_checkpoint()["last_record_id"], 0)
+            pipeline.shutdown()
 
-        # Restart replays raw log from 0 -> identical v2 ID & payload_hash -> idempotent outbox -> checkpoint advances
-        pipeline2 = UbuntuDetectionPipeline(self.logger, execution_mode="TEST")
-        pipeline2.initialize()
-        pipeline2.process_batch()
-        self.assertEqual(len(pipeline2.outbox.get_pending_events()), 1)
-        self.assertIsNone(pipeline2.outbox.get_conflict(det_id))
-        self.assertEqual(pipeline2.collector.checkpoint_manager.load_checkpoint()["last_record_id"], 5)
-        pipeline2.shutdown()
+            # Restart replays raw log from 0 -> identical v2 ID & payload_hash -> idempotent outbox -> checkpoint advances
+            pipeline2 = UbuntuDetectionPipeline(self.logger, execution_mode="TEST")
+            pipeline2.initialize()
+            pipeline2.process_batch()
+            self.assertEqual(len(pipeline2.outbox.get_pending_events()), 1)
+            self.assertIsNone(pipeline2.outbox.get_conflict(det_id))
+            self.assertEqual(pipeline2.collector.checkpoint_manager.load_checkpoint()["last_record_id"], 5)
+            pipeline2.shutdown()
 
     def test_crash_during_rotation_before_transition_drain_and_before_http_ack(self):
         # 1. Seed initial read
@@ -286,10 +287,11 @@ class TestUbuntuPhaseD(unittest.TestCase):
         mock_ev_client = MagicMock()
         dm = DeliveryManager(outbox, mock_ev_client, self.logger, transition_outbox=t_outbox, transition_client=mock_t_client)
 
-        dm.process_outbox()
+        dm.process_outbox(now=1000.0)
         self.assertEqual(len(t_outbox.get_pending_transitions()), 1)
 
-        dm.process_outbox()
+        # Retry after persisted transient backoff elapses
+        dm.process_outbox(now=1010.0)
         self.assertEqual(len(t_outbox.get_pending_transitions()), 0)
 
     def test_crash_after_soc_ingest_before_mark_delivered_replays_idempotently(self):

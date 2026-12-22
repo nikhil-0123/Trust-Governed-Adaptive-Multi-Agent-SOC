@@ -53,8 +53,10 @@ export function EndpointsPage({
 
   const [deleteConfirm, setDeleteConfirm] = useState(null);
   const [isDeletingEndpoints, setIsDeletingEndpoints] = useState(false);
+  const [endpointStats, setEndpointStats] = useState({ loading: false, data: null, error: null });
 
   const cmdAbortRef = useRef(null);
+  const statsAbortRef = useRef(null);
   const inFlightDeleteRef = useRef(false);
   const refreshFleetBtnRef = useRef(null);
   const historyDialogRef = useRef(null);
@@ -102,6 +104,32 @@ export function EndpointsPage({
     () => safeEndpoints.find((ep) => ep.agent_id === selectedAgentId) || filteredEndpoints[0] || null,
     [safeEndpoints, filteredEndpoints, selectedAgentId]
   );
+
+  useEffect(() => {
+    const targetId = selectedEndpoint?.agent_id;
+    if (!targetId) return undefined;
+    if (statsAbortRef.current) statsAbortRef.current.abort();
+    const controller = new AbortController();
+    statsAbortRef.current = controller;
+    const timer = setTimeout(() => {
+      setEndpointStats({ loading: true, data: null, error: null });
+      api.getEndpointStats(targetId, { signal: controller.signal })
+        .then((data) => {
+          if (!controller.signal.aborted) {
+            setEndpointStats({ loading: false, data, error: null });
+          }
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && err?.name !== 'AbortError') {
+            setEndpointStats({ loading: false, data: null, error: err?.message || 'Stats unavailable' });
+          }
+        });
+    }, 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [selectedEndpoint?.agent_id]);
 
   const toggleSort = (field) => {
     if (sortField === field) {
@@ -363,7 +391,7 @@ export function EndpointsPage({
         <MetricCard
           title="Registered Agents"
           value={fleetSummary ? fleetSummary.total : null}
-          subtitle={fleetSummary ? `${fleetSummary.windowsCount} Windows • ${fleetSummary.ubuntuCount} Ubuntu (HOLD)` : 'Endpoint list unavailable'}
+          subtitle={fleetSummary ? `${fleetSummary.windowsCount} Windows • ${fleetSummary.ubuntuCount} Ubuntu` : 'Endpoint list unavailable'}
           icon={Radio}
           color="cyan"
         />
@@ -406,7 +434,7 @@ export function EndpointsPage({
             options: [
               { value: 'ALL', label: 'All OS' },
               { value: 'WINDOWS', label: 'Windows' },
-              { value: 'UBUNTU', label: 'Ubuntu / Linux (HOLD)' },
+              { value: 'UBUNTU', label: 'Ubuntu / Linux' },
               { value: 'OTHER', label: 'Other OS' },
             ],
           },
@@ -493,7 +521,21 @@ export function EndpointsPage({
                   </div>
                   <div className="flex justify-between gap-2">
                     <span className="text-soc-textMuted">Per-Agent Evidence:</span>
-                    <span className="text-soc-textMuted">Unavailable</span>
+                    <span className="text-soc-textMain tabular-nums">
+                      {endpointStats.loading
+                        ? 'Loading...'
+                        : endpointStats.error
+                          ? 'Unavailable'
+                          : endpointStats.data
+                            ? `${endpointStats.data.event_count ?? 0} events / ${endpointStats.data.incident_count ?? 0} incidents`
+                            : 'Unavailable'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span className="text-soc-textMuted">Agent Version:</span>
+                    <span className="text-soc-textMain">
+                      {endpointStats.data?.agent_version || selectedEndpoint.agent_version || 'Unavailable'}
+                    </span>
                   </div>
                 </div>
 

@@ -658,6 +658,151 @@ class TestUbuntuWP00RuleHardening(unittest.TestCase):
             self.assertLessEqual(actual_total, 6)
         self.assertEqual(sudo_rule._total_retained_events, 6)
 
+    def test_19_openssh_invalid_user_and_failed_password_same_attempt_counted_once(self):
+        # Real OpenSSH sequence: one login attempt emits both Invalid user and Failed password
+        # from the same (process, pid, username, source_ip, port).
+        ssh_rule = LinuxSSHBruteForceRule(failure_threshold=5, window_seconds=60, clock=_fixed_clock())
+
+        def make_ssh_attempt_pair(attempt_idx: int, pid: int, port: int, offset: int, user: str = "w9-test-nonexistent", proc: str = "sshd-session"):
+            ts = (BASE_TIME + timedelta(seconds=offset)).isoformat()
+            inv = {
+                "event_id": f"evt-inv-{attempt_idx}",
+                "timestamp": ts,
+                "agent_id": "test-agent-ubuntu",
+                "hostname": "test-ubuntu",
+                "os": "Linux",
+                "username": user,
+                "source_ip": "127.0.0.1",
+                "severity": "medium",
+                "evidence": {
+                    "process": proc,
+                    "pid": pid,
+                    "auth_status": "failed",
+                    "event_subtype": "ssh_invalid_user",
+                    "port": port,
+                },
+            }
+            fail = {
+                "event_id": f"evt-fail-{attempt_idx}",
+                "timestamp": ts,
+                "agent_id": "test-agent-ubuntu",
+                "hostname": "test-ubuntu",
+                "os": "Linux",
+                "username": user,
+                "source_ip": "127.0.0.1",
+                "severity": "medium",
+                "evidence": {
+                    "process": proc,
+                    "pid": pid,
+                    "auth_status": "failed",
+                    "event_subtype": "ssh_login_failure",
+                    "port": port,
+                },
+            }
+            return inv, fail
+
+        # 3 attempts => 6 raw log lines, must NOT trigger threshold=5 (only 3 attempts)
+        for idx in range(3):
+            inv, fail = make_ssh_attempt_pair(idx, pid=7040 + idx, port=43864 + idx, offset=idx * 2)
+            self.assertIsNone(ssh_rule.evaluate(inv))
+            self.assertIsNone(ssh_rule.evaluate(fail))
+
+        # 4th attempt => 8 raw log lines, still below threshold=5
+        inv4, fail4 = make_ssh_attempt_pair(3, pid=7043, port=43867, offset=8)
+        self.assertIsNone(ssh_rule.evaluate(inv4))
+        self.assertIsNone(ssh_rule.evaluate(fail4))
+
+        # 5th attempt => triggers brute_force with failure_count=5
+        inv5, fail5 = make_ssh_attempt_pair(4, pid=7044, port=43868, offset=10)
+        res_inv5 = ssh_rule.evaluate(inv5)
+        self.assertIsNotNone(res_inv5)
+        self.assertEqual(res_inv5.evidence["failure_count"], 5)
+        # Companion Failed password for the 5th attempt must NOT double-count to 6
+        self.assertIsNone(ssh_rule.evaluate(fail5))
+
+    def test_20_distinct_password_failures_same_session_and_standalone_invalid_user(self):
+        # Multiple distinct password failures inside the SAME SSH session (same pid & port)
+        # MUST each count toward the threshold.
+        ssh_rule = LinuxSSHBruteForceRule(failure_threshold=5, window_seconds=60, clock=_fixed_clock())
+        base_ev = lambda idx, subtype, offset, pid=8000, port=50000: {
+            "event_id": f"sess-{idx}",
+            "timestamp": (BASE_TIME + timedelta(seconds=offset)).isoformat(),
+            "agent_id": "test-agent-ubuntu",
+            "hostname": "test-ubuntu",
+            "os": "Linux",
+            "username": "ghost",
+            "source_ip": "192.0.2.9",
+            "severity": "medium",
+            "evidence": {
+                "process": "sshd-session",
+                "pid": pid,
+                "auth_status": "failed",
+                "event_subtype": subtype,
+                "port": port,
+            },
+        }
+        # 1 Invalid user + 4 Failed password in same session = 4 attempts (Invalid user paired with first Failed password)
+        self.assertIsNone(ssh_rule.evaluate(base_ev(0, "ssh_invalid_user", 0)))
+        self.assertIsNone(ssh_rule.evaluate(base_ev(1, "ssh_login_failure", 1)))
+        self.assertIsNone(ssh_rule.evaluate(base_ev(2, "ssh_login_failure", 5)))
+        self.assertIsNone(ssh_rule.evaluate(base_ev(3, "ssh_login_failure", 9)))
+        self.assertIsNone(ssh_rule.evaluate(base_ev(4, "ssh_login_failure", 13)))
+        # 5th attempt (distinct Failed password in same session) MUST trigger
+        res = ssh_rule.evaluate(base_ev(5, "ssh_login_failure", 17))
+        self.assertIsNotNone(res)
+        self.assertEqual(res.evidence["failure_count"], 5)
+
+        # Standalone invalid-user events across sessions (no Failed password line) still count once each
+        ssh_rule2 = LinuxSSHBruteForceRule(failure_threshold=3, window_seconds=60, clock=_fixed_clock())
+        self.assertIsNone(ssh_rule2.evaluate(base_ev(10, "ssh_invalid_user", 0, pid=9001, port=41001)))
+        self.assertIsNone(ssh_rule2.evaluate(base_ev(11, "ssh_invalid_user", 2, pid=9002, port=41002)))
+        res2 = ssh_rule2.evaluate(base_ev(12, "ssh_invalid_user", 4, pid=9003, port=41003))
+        self.assertIsNotNone(res2)
+        self.assertEqual(res2.evidence["failure_count"], 3)
+
+    def test_21_openssh_pair_out_of_order_counted_once(self):
+        # If Failed password arrives before Invalid user for the same attempt, still count once.
+        ssh_rule = LinuxSSHBruteForceRule(failure_threshold=2, window_seconds=60, clock=_fixed_clock())
+        ts_early = (BASE_TIME + timedelta(seconds=1)).isoformat()
+        ts_late = (BASE_TIME + timedelta(seconds=2)).isoformat()
+        fail_ev = {
+            "event_id": "ooo-fail-1",
+            "timestamp": ts_late,
+            "agent_id": "test-agent-ubuntu",
+            "hostname": "test-ubuntu",
+            "os": "Linux",
+            "username": "nobody2",
+            "source_ip": "127.0.0.1",
+            "severity": "medium",
+            "evidence": {
+                "process": "sshd-session",
+                "pid": 7777,
+                "auth_status": "failed",
+                "event_subtype": "ssh_login_failure",
+                "port": 44444,
+            },
+        }
+        inv_ev = {
+            "event_id": "ooo-inv-1",
+            "timestamp": ts_early,
+            "agent_id": "test-agent-ubuntu",
+            "hostname": "test-ubuntu",
+            "os": "Linux",
+            "username": "nobody2",
+            "source_ip": "127.0.0.1",
+            "severity": "medium",
+            "evidence": {
+                "process": "sshd-session",
+                "pid": 7777,
+                "auth_status": "failed",
+                "event_subtype": "ssh_invalid_user",
+                "port": 44444,
+            },
+        }
+        self.assertIsNone(ssh_rule.evaluate(fail_ev))
+        # Out-of-order companion Invalid user must NOT push count from 1 to 2
+        self.assertIsNone(ssh_rule.evaluate(inv_ev))
+
 
 if __name__ == "__main__":
     unittest.main()

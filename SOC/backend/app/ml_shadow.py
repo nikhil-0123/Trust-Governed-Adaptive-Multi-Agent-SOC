@@ -71,6 +71,34 @@ _FAMILY_REQUIRED_FEATURES: Dict[str, Tuple[str, ...]] = {
     "other": ("win_prior_detections_15m",),
 }
 
+_UBUNTU_FAMILY_REQUIRED_FEATURES: Dict[str, Tuple[str, ...]] = {
+    "ssh_auth": (
+        "ubu_ssh_fail_1m",
+        "ubu_ssh_fail_5m",
+        "ubu_ssh_fail_15m",
+        "ubu_ssh_fail_rate_1m",
+        "ubu_ssh_fail_rate_5m",
+        "ubu_ssh_succ_5m",
+        "ubu_ssh_succ_15m",
+        "ubu_distinct_src_ip_15m",
+        "ubu_distinct_users_15m",
+        "ubu_prior_detections_15m",
+    ),
+    "sudo": ("ubu_sudo_fail_5m", "ubu_sudo_exec_15m", "ubu_prior_detections_15m"),
+    "proc": ("ubu_proc_exec_5m", "ubu_new_proc_15m", "ubu_prior_detections_15m"),
+    "net_socket": ("ubu_outbound_conn_5m", "ubu_distinct_remote_ip_15m", "ubu_prior_detections_15m"),
+    "detection": ("ubu_prior_detections_15m",),
+    "other": ("ubu_prior_detections_15m",),
+}
+
+
+def get_family_required_features(os_name: str, event_family: str) -> Tuple[str, ...]:
+    """Return OS-specific required feature columns for coverage gating."""
+    os_key = _normalize_os_key(os_name)
+    if os_key == "ubuntu":
+        return _UBUNTU_FAMILY_REQUIRED_FEATURES.get(event_family, ("ubu_prior_detections_15m",))
+    return _FAMILY_REQUIRED_FEATURES.get(event_family, ("win_prior_detections_15m",))
+
 
 def parse_vector_enabled_agents(raw: Optional[str] = None) -> FrozenSet[str]:
     """
@@ -213,6 +241,26 @@ class ShadowMLScorer:
         self.models_by_os = {"windows": [], "ubuntu": []}
         self.load_errors.clear()
         self._init_extractors_and_models()
+
+    def get_model_eligibility_summary(self) -> Dict[str, Any]:
+        """Return structured OS-separated model eligibility and shadow-mode status summary."""
+        families: Dict[str, List[Dict[str, Any]]] = {"windows": [], "ubuntu": []}
+        for os_key in ("windows", "ubuntu"):
+            for loaded in self.models_by_os.get(os_key, []):
+                families[os_key].append({
+                    "model_id": getattr(loaded, "model_id", None),
+                    "model_version": getattr(loaded, "model_version", None),
+                    "model_type": getattr(loaded, "model_type", None),
+                    "feature_schema": getattr(loaded, "feature_schema", None),
+                    "lifecycle_state": getattr(loaded, "lifecycle_state", None),
+                    "execution_mode": self.mode,
+                    "authoritative_decisions_allowed": False,
+                })
+        return {
+            "mode": self.mode,
+            "families": families,
+            "load_errors": list(self.load_errors),
+        }
 
     def score_event_row(self, conn: sqlite3.Connection, detection_event_id: str) -> str:
         """
@@ -2020,3 +2068,83 @@ def compute_soc_drift_summary(
         }
     )
     return summary
+
+
+def evaluate_hybrid_rule_ml_eligibility(
+    *,
+    os_name: str,
+    model_family: str,
+    qualification_status: str,
+    lifecycle_state: str,
+    shadow_only: bool = True,
+) -> Dict[str, Any]:
+    """
+    W27-E: Strict runtime guard for hybrid rule-plus-ML integration.
+    Prevents cross-OS contamination, unqualified promotion, and evidence double-counting.
+    """
+    norm_os = str(os_name or "").strip().lower()
+    norm_family = str(model_family or "").strip().lower()
+    norm_qual = str(qualification_status or "").strip().upper()
+    norm_state = str(lifecycle_state or "").strip().upper()
+
+    if norm_os and norm_family and norm_os not in norm_family:
+        return {
+            "eligible_for_authoritative_hybrid": False,
+            "mode": "SHADOW_ONLY",
+            "reason": f"cross_os_family_mismatch:{norm_os}!={norm_family}",
+            "double_counting_prevented": True,
+        }
+    qualified = norm_qual == "QUALIFIED" and norm_state in ("QUALIFIED", "APPROVED", "ACTIVE") and not shadow_only
+    return {
+        "eligible_for_authoritative_hybrid": qualified,
+        "mode": "HYBRID_ADVISORY" if qualified else "SHADOW_ONLY",
+        "reason": "qualified_model_eligible" if qualified else f"model_not_promoted:{norm_qual}/{norm_state}",
+        "double_counting_prevented": True,
+    }
+
+
+def fuse_rule_and_ml_detection(
+    rule_event: Dict[str, Any],
+    ml_score_row: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """
+    W28: Non-double-counting fusion of a rule detection with an optional ML score.
+    Never promotes unqualified or shadow-only ML scores to authoritative alerts.
+    """
+    rule_det_id = str(rule_event.get("detection_event_id") or "")
+    rule_type = str(rule_event.get("detection_type") or "")
+    os_name = str(rule_event.get("os") or "")
+    if not ml_score_row:
+        return {
+            "detection_event_id": rule_det_id,
+            "detection_type": rule_type,
+            "combined_mode": "RULE_ONLY",
+            "primary_source": "rule_engine",
+            "ml_corroboration": None,
+            "double_counting_prevented": True,
+        }
+
+    elig = evaluate_hybrid_rule_ml_eligibility(
+        os_name=os_name,
+        model_family=str(ml_score_row.get("feature_schema_version") or ""),
+        qualification_status=str(ml_score_row.get("qualification_state") or ""),
+        lifecycle_state=str(ml_score_row.get("lifecycle_state") or ""),
+        shadow_only=str(ml_score_row.get("lifecycle_state") or "").upper() != "ACTIVE",
+    )
+    return {
+        "detection_event_id": rule_det_id,
+        "detection_type": rule_type,
+        "combined_mode": elig["mode"] if elig["eligible_for_authoritative_hybrid"] else "SHADOW_ANNOTATED",
+        "primary_source": "rule_engine",
+        "ml_corroboration": {
+            "model_id": ml_score_row.get("model_id"),
+            "model_version": ml_score_row.get("model_version"),
+            "model_score": ml_score_row.get("model_score"),
+            "predicted_anomaly": bool(ml_score_row.get("predicted_anomaly", False)),
+            "qualification_state": ml_score_row.get("qualification_state"),
+            "lifecycle_state": ml_score_row.get("lifecycle_state"),
+            "advisory_only": not elig["eligible_for_authoritative_hybrid"],
+        },
+        "eligibility": elig,
+        "double_counting_prevented": True,
+    }

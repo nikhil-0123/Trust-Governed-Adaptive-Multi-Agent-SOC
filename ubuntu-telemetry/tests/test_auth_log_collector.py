@@ -35,7 +35,11 @@ class TestAuthLogCollector(unittest.TestCase):
         self.assertIn("T20:30:00", legacy_res)
 
     def test_missing_file_returns_empty_gracefully(self):
-        collector = AuthLogCollector(log_path=os.path.join(self.test_dir, "nonexistent.log"), logger=self.logger)
+        collector = AuthLogCollector(
+            log_path=os.path.join(self.test_dir, "nonexistent.log"),
+            logger=self.logger,
+            enable_journald_fallback=False,
+        )
         collector.initialize()
         events = collector.collect_once()
         self.assertEqual(events, [])
@@ -91,7 +95,32 @@ class TestAuthLogCollector(unittest.TestCase):
         self.assertEqual(ev["auth_status"], "failed")
         self.assertEqual(ev["username"], "guest")
         self.assertEqual(ev["source_ip"], "172.16.0.40")
+        self.assertEqual(ev["port"], 50000)
         self.assertEqual(ev["event_subtype"], "ssh_invalid_user")
+
+    def test_parse_sshd_session_invalid_user_and_failed_password_pair(self):
+        lines = (
+            "2026-10-11T21:10:00+00:00 ubuntu-node sshd-session[7040]: Invalid user w9-test-nonexistent from 127.0.0.1 port 43864\n"
+            "2026-10-11T21:10:01+00:00 ubuntu-node sshd-session[7040]: Failed password for invalid user w9-test-nonexistent from 127.0.0.1 port 43864 ssh2\n"
+        )
+        with open(self.log_path, "w", encoding="utf-8") as f:
+            f.write(lines)
+
+        collector = AuthLogCollector(log_path=self.log_path, logger=self.logger)
+        collector.initialize()
+        events = collector.collect_once()
+
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["process"], "sshd-session")
+        self.assertEqual(events[0]["pid"], 7040)
+        self.assertEqual(events[0]["event_subtype"], "ssh_invalid_user")
+        self.assertEqual(events[0]["port"], 43864)
+        self.assertEqual(events[0]["username"], "w9-test-nonexistent")
+        self.assertEqual(events[1]["process"], "sshd-session")
+        self.assertEqual(events[1]["pid"], 7040)
+        self.assertEqual(events[1]["event_subtype"], "ssh_login_failure")
+        self.assertEqual(events[1]["port"], 43864)
+        self.assertEqual(events[1]["username"], "w9-test-nonexistent")
 
     def test_parse_sudo_events(self):
         lines = (

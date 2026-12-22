@@ -9,10 +9,16 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Callable
 
 from config.settings import config
+from response.contract import (
+    W4_ENDPOINT_CAPABILITY,
+    build_verification_record,
+    validate_governed_command_envelope,
+)
 from response.executor import LinuxResponseExecutor
 
 DEFAULT_LINUX_CAPABILITIES = [
     "AuthLog_SSH",
+    W4_ENDPOINT_CAPABILITY,
     "BLOCK_SOURCE", "KILL_PROCESS", "ISOLATE_HOST", "DISABLE_ACCOUNT"
 ]
 
@@ -87,7 +93,7 @@ class HeartbeatWorker(threading.Thread):
             "hostname": socket.gethostname(),
             "os": self.os_type,
             "ip_address": self._get_local_ip(),
-            "agent_version": "1.0.0",
+            "agent_version": config.version,
             "capabilities": self.capabilities
         }
         data = json.dumps(payload).encode("utf-8")
@@ -151,12 +157,20 @@ class HeartbeatWorker(threading.Thread):
                     "status": "RUNNING",
                     "agent_id": self.agent_id,
                     "capabilities": self.capabilities,
-                    "agent_version": "1.0.0"
+                    "agent_version": config.version
                 }
             elif cmd_type in (
                 "BLOCK_SOURCE", "BLOCK_SOURCE_IP", "UNBLOCK_SOURCE",
-                "KILL_PROCESS", "ISOLATE_HOST", "RESTORE_HOST", "DISABLE_ACCOUNT"
+                "KILL_PROCESS", "ISOLATE_HOST", "RESTORE_HOST", "DISABLE_ACCOUNT", "ENABLE_ACCOUNT"
             ):
+                if cmd.get("envelope") is not None:
+                    validated, env_err = validate_governed_command_envelope(
+                        cmd,
+                        local_agent_id=self.agent_id,
+                        local_execution_mode=getattr(config, "execution_mode", "DEMONSTRATION"),
+                    )
+                    if env_err is not None or validated is None:
+                        raise PermissionError(f"Governed command envelope rejected: {env_err}")
                 raw_params = cmd.get("parameters") or {}
                 if isinstance(raw_params, str):
                     try:
@@ -168,10 +182,42 @@ class HeartbeatWorker(threading.Thread):
                 result = self.executor.execute(cmd_type, raw_params)
                 if result.get("simulated") is True:
                     status = "SIMULATED"
+                    result["verification"] = build_verification_record(
+                        command_id=cmd_id,
+                        action_type=cmd_type,
+                        status="SIMULATED",
+                        simulated=True,
+                        details={"reason": "simulation_mode_enforced"},
+                    )
                 elif "error" in result or not any(
-                    result.get(key) is True for key in ("applied", "removed", "terminated", "restored", "disabled")
+                    result.get(key) is True for key in ("applied", "removed", "terminated", "restored", "disabled", "enabled")
                 ):
                     status = "FAILED"
+                    result["verification"] = build_verification_record(
+                        command_id=cmd_id,
+                        action_type=cmd_type,
+                        status="FAILED",
+                        simulated=False,
+                        details={"error": result.get("error")},
+                    )
+                else:
+                    # W28: Run actual read-only state verification via UbuntuResponseVerifier
+                    try:
+                        from response.verifier import UbuntuResponseVerifier
+                        verifier_out = UbuntuResponseVerifier.from_default_inspectors().verify(
+                            cmd_type, raw_params, result
+                        )
+                    except Exception as ver_exc:
+                        verifier_out = {"verification_status": "VERIFICATION_FAILED", "reason": str(ver_exc)}
+                    v_status = str(verifier_out.get("verification_status") or "VERIFICATION_FAILED").upper()
+                    status = "EXECUTED" if v_status == "PASSED" else "VERIFICATION_FAILED"
+                    result["verification"] = build_verification_record(
+                        command_id=cmd_id,
+                        action_type=cmd_type,
+                        status=v_status,
+                        simulated=False,
+                        details=verifier_out,
+                    )
             else:
                 status = "REJECTED"
                 result = {"error": f"Unknown command type: {cmd_type}"}
