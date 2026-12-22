@@ -1,6 +1,7 @@
 import logging
 import dataclasses
 import os
+from pathlib import Path
 from typing import Optional
 
 from config.settings import config
@@ -133,9 +134,10 @@ class UbuntuDetectionPipeline:
         # Endpoint-Local Native ML Inference (independent of central ML vector transport)
         from detection.local_ml_engine import UbuntuLocalMLEngine
         self.local_ml_engine = UbuntuLocalMLEngine(
-            shadow_log_path=Path(config.output_dir) / "ml_local_shadow.jsonl" if hasattr(config, "output_dir") else None,
+            shadow_log_path=Path(config.data_dir) / "ml_local_shadow.jsonl",
             logger=self.logger,
         )
+        self.logger.info("Endpoint local ML status: %s", self.local_ml_engine.status_summary())
         self._local_ml_extractor: Optional[UbuntuNativeFeatureExtractor] = (
             UbuntuNativeFeatureExtractor() if self.local_ml_engine.has_models else None
         )

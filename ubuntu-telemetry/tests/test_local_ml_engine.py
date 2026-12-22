@@ -174,3 +174,111 @@ def test_ubuntu_local_ml_ubj_and_joblib_xgboost(tmp_path):
     assert rec_jl["models"][0]["artifact_format"] == "joblib"
     assert rec_jl["emit_ml_detection_event"] is False
 
+
+def test_ubuntu_pipeline_shadow_logging_uses_data_dir_and_logs_dual_models(tmp_path, monkeypatch, caplog):
+    import logging
+    from pathlib import Path
+    import xgboost as xgb
+    from config.settings import config
+    from detection.native_features import UBUNTU_NATIVE_MODEL_INPUT_COLUMNS
+    from pipeline import UbuntuDetectionPipeline
+
+    cols = list(UBUNTU_NATIVE_MODEL_INPUT_COLUMNS)
+    X_if = np.zeros((10, len(cols)), dtype=np.float64)
+    X_if[5:, 0] = 1.0
+    if_clf = IsolationForest(n_estimators=5, random_state=42)
+    if_clf.fit(X_if)
+    if_path = tmp_path / "ubu_if.joblib"
+    joblib.dump(if_clf, if_path)
+    if_sha = hashlib.sha256(if_path.read_bytes()).hexdigest()
+    if_m = tmp_path / "if_manifest.json"
+    if_m.write_text(
+        json.dumps(
+            {
+                "model_id": "ubu_if_pipe",
+                "model_version": "2.0.0",
+                "model_type": "isolation_forest",
+                "feature_schema": EXPECTED_UBUNTU_SCHEMA,
+                "feature_columns": cols,
+                "model_file": "ubu_if.joblib",
+                "artifact_hash": if_sha,
+                "lifecycle_state": "EXPERIMENTAL",
+                "permitted_execution_mode": "shadow",
+                "threshold_policy": {"threshold_id": "iforest_q98_tie_aware", "threshold_value": -10.0, "threshold_comparison": ">="},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    X_xgb = np.zeros((12, len(cols)), dtype=np.float64)
+    X_xgb[6:, 0] = 2.0
+    y_xgb = np.array([0] * 6 + [1] * 6, dtype=np.int32)
+    xgb_clf = xgb.XGBClassifier(n_estimators=4, max_depth=2, missing=np.nan, eval_metric="logloss", random_state=42, n_jobs=1)
+    xgb_clf.fit(X_xgb, y_xgb)
+    xgb_path = tmp_path / "ubu_xgb.ubj"
+    xgb_path.write_bytes(bytes(xgb_clf.get_booster().save_raw(raw_format="ubj")))
+    xgb_sha = hashlib.sha256(xgb_path.read_bytes()).hexdigest()
+    xgb_m = tmp_path / "xgb_manifest.json"
+    xgb_m.write_text(
+        json.dumps(
+            {
+                "model_id": "ubu_xgb_pipe",
+                "model_version": "1.0.0",
+                "model_type": "xgboost",
+                "feature_schema": EXPECTED_UBUNTU_SCHEMA,
+                "feature_columns": cols,
+                "model_file": "ubu_xgb.ubj",
+                "artifact_hash": xgb_sha,
+                "lifecycle_state": "EXPERIMENTAL",
+                "permitted_execution_mode": "shadow",
+                "threshold_policy": {"threshold_id": "val_f1_opt_fpr_constrained", "threshold_value": 0.5, "threshold_comparison": ">="},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    target_data_dir = tmp_path / "nested_ubuntu_mode_dir"
+    monkeypatch.setattr(config, "data_dir", str(target_data_dir))
+    monkeypatch.setattr(config, "detection_output_dir", str(target_data_dir / "detections"))
+    monkeypatch.setattr(config, "checkpoint_dir", str(target_data_dir / "state"))
+    monkeypatch.setattr(config, "outbox_db_path", str(target_data_dir / "outbox.db"))
+    monkeypatch.setenv("UBUNTU_LOCAL_IFOREST_MANIFEST", str(if_m))
+    monkeypatch.setenv("UBUNTU_LOCAL_XGB_MANIFEST", str(xgb_m))
+
+    test_logger = logging.getLogger("test_ubuntu_pipeline_shadow")
+    caplog.set_level(logging.INFO, logger="test_ubuntu_pipeline_shadow")
+    pipe = UbuntuDetectionPipeline(logger=test_logger)
+    try:
+        expected_shadow = target_data_dir / "ml_local_shadow.jsonl"
+        assert pipe.local_ml_engine.shadow_log_path == expected_shadow
+        assert pipe.local_ml_engine.iforest_status == "LOADED_SHADOW_ONLY"
+        assert pipe.local_ml_engine.xgb_status == "LOADED_SHADOW_ONLY"
+        assert any("Endpoint local ML status:" in r.message and "ml_local_shadow.jsonl" in r.message for r in caplog.records)
+
+        class _DummyCollector:
+            channel = "auth.log"
+            current_epoch = 1
+            def update_checkpoint(self, record_id, byte_offset):
+                pass
+
+        raw_ev = {
+            "record_id": 1,
+            "byte_offset": 100,
+            "channel": "auth.log",
+            "epoch": 1,
+            "timestamp": "2026-12-22T10:00:00Z",
+            "hostname": "ubu-vm-1",
+            "raw_message": "Dec 22 10:00:00 ubu-vm-1 sshd[123]: Accepted publickey for vboxuser from 10.0.2.2 port 55555 ssh2",
+        }
+        pipe._process_channel_records([raw_ev], _DummyCollector(), pipe.normalizer.normalize)
+
+        assert expected_shadow.is_file()
+        lines = [json.loads(l) for l in expected_shadow.read_text(encoding="utf-8").splitlines() if l.strip()]
+        assert len(lines) == 1
+        assert lines[0]["combined_mode"] == "SHADOW_ANNOTATED"
+        assert lines[0]["emit_ml_detection_event"] is False
+        assert lines[0]["double_counting_prevented"] is True
+        assert {m["slot"] for m in lines[0]["models"]} == {"isolation_forest", "xgboost"}
+    finally:
+        pipe.shutdown()
+
