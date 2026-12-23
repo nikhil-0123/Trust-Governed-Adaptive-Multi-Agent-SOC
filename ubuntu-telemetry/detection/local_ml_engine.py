@@ -363,7 +363,26 @@ class UbuntuLocalMLEngine:
         feature_dict: Dict[str, Any],
         rule_triggered: bool,
         rule_detection_types: List[str],
+        can_predict: bool = True,
+        data_quality_status: str = "CLEAN",
+        experimental_demo_enabled: bool = False,
     ) -> Dict[str, Any]:
+        if not can_predict:
+            return {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "source_event_id": source_event_id,
+                "rule_triggered": bool(rule_triggered),
+                "rule_detection_types": list(rule_detection_types),
+                "combined_mode": "RULE_ONLY",
+                "ml_skipped_reason": f"UNPREDICTABLE:{data_quality_status}",
+                "emit_ml_detection_event": False,
+                "emit_experimental_ml_demo_event": False,
+                "shadow_anomaly_observed": False,
+                "double_counting_prevented": True,
+                "ml_corroboration": None,
+                "models": [],
+            }
+
         model_results: List[Dict[str, Any]] = []
         for slot in (self.iforest_slot, self.xgb_slot):
             if slot is None:
@@ -375,19 +394,56 @@ class UbuntuLocalMLEngine:
 
         authoritative_ml_hits = [r for r in model_results if r["predicted_anomaly"] and not r["shadow_only"]]
         shadow_ml_hits = [r for r in model_results if r["predicted_anomaly"] and r["shadow_only"]]
+        has_authoritative_model = any(not r["shadow_only"] for r in model_results)
+        combined_mode = (
+            "HYBRID_AUTHORITATIVE"
+            if authoritative_ml_hits
+            else (
+                "HYBRID_NO_ANOMALY"
+                if (has_authoritative_model and rule_triggered)
+                else ("SHADOW_ANNOTATED" if model_results else "RULE_ONLY")
+            )
+        )
+        ml_corroboration = (
+            {
+                "combined_mode": combined_mode,
+                "authoritative": bool(authoritative_ml_hits),
+                "predicted_anomaly": bool(authoritative_ml_hits or shadow_ml_hits),
+                "double_counting_prevented": True,
+                "models": [
+                    {
+                        "model_id": r.get("model_id"),
+                        "model_version": r.get("model_version"),
+                        "model_type": r.get("model_type"),
+                        "artifact_hash": r.get("artifact_hash"),
+                        "feature_schema": r.get("feature_schema"),
+                        "score": r.get("score"),
+                        "threshold_value": r.get("threshold_value"),
+                        "predicted_anomaly": r.get("predicted_anomaly"),
+                        "validation_status": r.get("validation_status"),
+                        "lifecycle_state": r.get("lifecycle_state"),
+                        "shadow_only": r.get("shadow_only"),
+                    }
+                    for r in model_results
+                ],
+            }
+            if model_results
+            else None
+        )
+
         record = {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "source_event_id": source_event_id,
             "rule_triggered": bool(rule_triggered),
             "rule_detection_types": list(rule_detection_types),
-            "combined_mode": (
-                "HYBRID_AUTHORITATIVE"
-                if authoritative_ml_hits
-                else ("SHADOW_ANNOTATED" if model_results else "RULE_ONLY")
-            ),
+            "combined_mode": combined_mode,
             "emit_ml_detection_event": bool(authoritative_ml_hits and not rule_triggered),
+            "emit_experimental_ml_demo_event": bool(
+                experimental_demo_enabled and shadow_ml_hits and not authoritative_ml_hits and not rule_triggered
+            ),
             "shadow_anomaly_observed": bool(shadow_ml_hits),
             "double_counting_prevented": True,
+            "ml_corroboration": ml_corroboration,
             "models": model_results,
         }
         if self.shadow_log_path is not None and model_results:
@@ -398,3 +454,95 @@ class UbuntuLocalMLEngine:
             except OSError as exc:
                 self.logger.warning(f"Failed to append local Ubuntu shadow log: {exc}")
         return record
+
+
+def build_ubuntu_ml_detection_result(ml_eval: Dict[str, Any], source_event_id: str):
+    """Build a DetectionResult from qualified ML-only or isolated experimental-demo ML hits."""
+    from detection.models import DetectionResult
+
+    models = list(ml_eval.get("models") or [])
+    if ml_eval.get("emit_ml_detection_event"):
+        hits = [m for m in models if m.get("predicted_anomaly") and not m.get("shadow_only")]
+        if not hits:
+            return None
+        primary = hits[0]
+        raw_score = float(primary.get("score") or 0.0)
+        thr = float(primary.get("threshold_value") or 0.0)
+        if primary.get("model_type") == "xgboost":
+            conf = max(0.65, min(0.95, raw_score))
+        else:
+            conf = max(0.65, min(0.90, 0.70 + max(0.0, raw_score - thr)))
+        return DetectionResult(
+            detected=True,
+            detection_type="ubuntu_ml_anomaly",
+            confidence=round(conf, 4),
+            severity="MEDIUM",
+            detector_name="ubuntu_local_ml",
+            source_event_id=source_event_id,
+            detector_version=str(primary.get("model_version") or "1.0.0"),
+            model_artifact_digest=str(primary.get("artifact_hash") or ""),
+            thresholds={
+                "threshold_id": primary.get("threshold_id"),
+                "threshold_value": thr,
+                "threshold_comparison": primary.get("threshold_comparison"),
+            },
+            evidence={
+                "ml_detection": True,
+                "authoritative": True,
+                "experimental_ml_only": False,
+                "combined_mode": "HYBRID_ML_ONLY",
+                "model_id": primary.get("model_id"),
+                "model_version": primary.get("model_version"),
+                "model_type": primary.get("model_type"),
+                "artifact_hash": primary.get("artifact_hash"),
+                "feature_schema": primary.get("feature_schema"),
+                "feature_extractor_revision": primary.get("feature_extractor_revision"),
+                "score": raw_score,
+                "threshold_value": thr,
+                "validation_status": primary.get("validation_status"),
+                "lifecycle_state": primary.get("lifecycle_state"),
+                "shadow_only": False,
+                "models": hits,
+            },
+        )
+
+    if ml_eval.get("emit_experimental_ml_demo_event"):
+        hits = [m for m in models if m.get("predicted_anomaly") and m.get("shadow_only")]
+        if not hits:
+            return None
+        primary = hits[0]
+        return DetectionResult(
+            detected=True,
+            detection_type="ubuntu_experimental_ml_anomaly",
+            confidence=0.35,
+            severity="LOW",
+            detector_name="ubuntu_local_ml_experimental_demo",
+            source_event_id=source_event_id,
+            detector_version=str(primary.get("model_version") or "1.0.0"),
+            model_artifact_digest=str(primary.get("artifact_hash") or ""),
+            thresholds={
+                "threshold_id": primary.get("threshold_id"),
+                "threshold_value": primary.get("threshold_value"),
+                "threshold_comparison": primary.get("threshold_comparison"),
+            },
+            evidence={
+                "ml_detection": True,
+                "authoritative": False,
+                "experimental_ml_only": True,
+                "non_authoritative_reason": "experimental_shadow_model_demo",
+                "combined_mode": "EXPERIMENTAL_DEMO_ONLY",
+                "model_id": primary.get("model_id"),
+                "model_version": primary.get("model_version"),
+                "model_type": primary.get("model_type"),
+                "artifact_hash": primary.get("artifact_hash"),
+                "feature_schema": primary.get("feature_schema"),
+                "feature_extractor_revision": primary.get("feature_extractor_revision"),
+                "score": primary.get("score"),
+                "threshold_value": primary.get("threshold_value"),
+                "validation_status": primary.get("validation_status"),
+                "lifecycle_state": primary.get("lifecycle_state"),
+                "shadow_only": True,
+                "models": hits,
+            },
+        )
+    return None

@@ -24,6 +24,10 @@ INTENTIONALLY_UNMAPPED_DETECTION_TYPES: Set[str] = {
     "windows_process_network_correlation",
     "windows_dns_failure_burst",
     "windows_suspicious_process_relationship",
+    "windows_ml_anomaly",
+    "ubuntu_ml_anomaly",
+    "windows_experimental_ml_anomaly",
+    "ubuntu_experimental_ml_anomaly",
 }
 
 DISCOVERY_CATEGORY_TO_TECHNIQUE: Dict[str, str] = {

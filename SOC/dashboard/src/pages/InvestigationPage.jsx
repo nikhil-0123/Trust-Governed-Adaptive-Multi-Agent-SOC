@@ -65,6 +65,7 @@ export function InvestigationPage({
     threatIntel: { matches: [], advisory_only: true, overrides_governance: false },
     threatMemory: { matches: [], advisory_only: true, authorizes_response: false },
     threatGraph: { nodes: [], edges: [], stats: null, engine: null },
+    hybridStatus: { fused_detections: [] },
     errors: {},
   });
   const [isLoading, setIsLoading] = useState(false);
@@ -97,7 +98,7 @@ export function InvestigationPage({
     setFeedbackStatus(null);
 
     try {
-      const [evRes, entRes, mitRes, assRes, anRes, govRes, tiRes, memRes, graphRes] = await Promise.allSettled([
+      const [evRes, entRes, mitRes, assRes, anRes, govRes, tiRes, memRes, graphRes, hybRes] = await Promise.allSettled([
         api.getIncidentEvidence(incidentId, { signal: controller.signal }),
         api.getIncidentEntities(incidentId, { signal: controller.signal }),
         api.getIncidentMitre(incidentId, { signal: controller.signal }),
@@ -107,6 +108,7 @@ export function InvestigationPage({
         api.getIncidentThreatIntel(incidentId, { signal: controller.signal }),
         api.getIncidentThreatMemory(incidentId, 5, { signal: controller.signal }),
         api.getIncidentThreatGraph(incidentId, { signal: controller.signal }),
+        api.getIncidentHybridStatus(incidentId, { signal: controller.signal }),
       ]);
 
       if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
@@ -131,6 +133,7 @@ export function InvestigationPage({
         threatIntel: extract(tiRes, { matches: [], advisory_only: true, overrides_governance: false }, 'threatIntel'),
         threatMemory: extract(memRes, { matches: [], advisory_only: true, authorizes_response: false }, 'threatMemory'),
         threatGraph: extract(graphRes, { nodes: [], edges: [], stats: null, engine: null }, 'threatGraph'),
+        hybridStatus: extract(hybRes, { fused_detections: [] }, 'hybridStatus'),
         errors,
       });
 
@@ -326,6 +329,51 @@ export function InvestigationPage({
           {/* TAB 1: Evidence & Timeline */}
           {activeSubTab === 'evidence' && (
             <div className="space-y-6">
+              {Array.isArray(state.hybridStatus?.fused_detections) &&
+                state.hybridStatus.fused_detections.some((d) => d?.ml_corroboration || (d?.combined_mode && d.combined_mode !== 'RULE_ONLY')) && (
+                  <div className="bg-soc-card border border-soc-border rounded-xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-soc-textMain">
+                        Endpoint Hybrid Rule &amp; ML Provenance
+                      </h3>
+                      <span className="text-[11px] font-mono text-soc-textMuted">
+                        Observed rules and ML inference remain distinct (no double-counting)
+                      </span>
+                    </div>
+                    <div className="space-y-2">
+                      {state.hybridStatus.fused_detections
+                        .filter((d) => d?.ml_corroboration || (d?.combined_mode && d.combined_mode !== 'RULE_ONLY'))
+                        .map((d) => {
+                          const ml = d.ml_corroboration || {};
+                          const isExp = Boolean(ml.experimental_ml_only || d.combined_mode === 'EXPERIMENTAL_DEMO_ONLY');
+                          return (
+                            <div key={d.detection_event_id} className="p-2.5 rounded-lg border border-soc-border bg-soc-panel/60 text-xs flex flex-wrap items-center justify-between gap-2">
+                              <div className="font-mono text-soc-textMain">
+                                <span className="font-semibold">{d.detection_type}</span>
+                                {' · '}
+                                <span className="text-cyan-400">{d.combined_mode}</span>
+                                {ml.model_id ? ` · ${ml.model_id} v${ml.model_version || '?'}` : ''}
+                                {ml.feature_schema ? ` (${ml.feature_schema})` : ''}
+                              </div>
+                              <div className="flex items-center gap-2 font-mono text-[11px]">
+                                {ml.model_score !== undefined && ml.model_score !== null && (
+                                  <span className="text-soc-textMuted">score={Number(ml.model_score).toFixed(4)}</span>
+                                )}
+                                {ml.qualification_state && (
+                                  <span className="px-2 py-0.5 rounded border border-soc-border text-soc-textSecondary">
+                                    {ml.qualification_state} / {ml.lifecycle_state || 'UNKNOWN'}
+                                  </span>
+                                )}
+                                <span className={`px-2 py-0.5 rounded border ${isExp ? 'border-amber-500/50 text-amber-300 bg-amber-950/40' : ml.advisory_only ? 'border-slate-500/50 text-slate-300' : 'border-emerald-500/50 text-emerald-300'}`}>
+                                  {isExp ? 'EXPERIMENTAL / NON-AUTHORITATIVE' : ml.advisory_only ? 'ADVISORY / SHADOW' : 'QUALIFIED HYBRID'}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })}
+                    </div>
+                  </div>
+                )}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <MetricCard title="Raw Detections" value={correlation.totalEvents} subtitle="Ordered by event timestamp" color="cyan" />
                 <MetricCard title="Source Event Groups" value={correlation.uniqueSourceGroups} subtitle="Grouped by (agent_id, source_event_id)" color="emerald" />

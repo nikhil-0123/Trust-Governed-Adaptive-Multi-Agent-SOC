@@ -156,6 +156,7 @@ class AssessmentEngine:
         missing_confidence_event_ids: List[str] = []
         invalid_confidence_events: List[Dict[str, Any]] = []
         parsed_events_meta: List[Dict[str, Any]] = []
+        experimental_ml_excluded_count = 0
 
         for row in event_rows:
             ev_id = str(row["detection_event_id"])
@@ -170,11 +171,18 @@ class AssessmentEngine:
                 parsed_events_meta.append({"detection_event_id": ev_id, "source_ids": set(), "confidence": None})
                 continue
 
+            ev_inner = data.get("evidence")
+            if isinstance(ev_inner, dict) and (
+                ev_inner.get("experimental_ml_only") is True or ev_inner.get("authoritative") is False
+            ):
+                experimental_ml_excluded_count += 1
+                raw_detection_count = max(0, raw_detection_count - 1)
+                continue
+
             source_ids = set()
             src_id = data.get("source_event_id")
             if isinstance(src_id, str) and src_id.strip():
                 source_ids.add(src_id.strip())
-            ev_inner = data.get("evidence")
             if isinstance(ev_inner, dict):
                 anc_id = ev_inner.get("anchor_event_id")
                 if isinstance(anc_id, str) and anc_id.strip():
@@ -300,7 +308,11 @@ class AssessmentEngine:
 
         missingness_reasons: List[str] = []
         if event_count == 0:
-            missingness_reasons.append("NO_ELIGIBLE_PRIMARY_EVIDENCE")
+            missingness_reasons.append(
+                "EXPERIMENTAL_ML_NON_AUTHORITATIVE_ONLY"
+                if experimental_ml_excluded_count > 0
+                else "NO_ELIGIBLE_PRIMARY_EVIDENCE"
+            )
         if missing_confidence_event_ids:
             missingness_reasons.append("MISSING_DETECTOR_CONFIDENCE")
         if invalid_confidence_events:
@@ -555,7 +567,7 @@ class AssessmentEngine:
             from app.ml_shadow import fuse_rule_and_ml_detection
             ev_h_rows = conn.execute(
                 """
-                SELECT e.detection_event_id, e.detection_type, e.os
+                SELECT e.detection_event_id, e.detection_type, e.os, e.data
                 FROM incident_evidence ie
                 JOIN events e ON ie.detection_event_id = e.detection_event_id
                 WHERE ie.incident_id = ?
@@ -572,8 +584,13 @@ class AssessmentEngine:
                     "FROM ml_shadow_scores WHERE detection_event_id = ? ORDER BY created_at DESC LIMIT 1",
                     (eid,),
                 ).fetchone()
+                ev_payload = {}
+                try:
+                    ev_payload = json.loads(ehr["data"]).get("evidence") or {}
+                except Exception:
+                    ev_payload = {}
                 fused = fuse_rule_and_ml_detection(
-                    {"detection_event_id": eid, "detection_type": ehr["detection_type"], "os": ehr["os"]},
+                    {"detection_event_id": eid, "detection_type": ehr["detection_type"], "os": ehr["os"], "evidence": ev_payload},
                     dict(ml_r) if ml_r else None,
                 )
                 m = str(fused["combined_mode"])

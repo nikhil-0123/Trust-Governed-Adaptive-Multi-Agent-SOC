@@ -112,6 +112,10 @@ class Settings:
         self.ubuntu_ml_transport_enabled = (
             os.getenv("UBUNTU_ML_TRANSPORT_ENABLED", "false").strip().lower() == "true"
         )
+        self.experimental_ml_demo_enabled = (
+            os.getenv("UBUNTU_EXPERIMENTAL_ML_DEMO_ENABLED", "false").strip().lower() == "true"
+            and self.execution_mode in {"DEMONSTRATION", "SIMULATION", "TEST"}
+        )
         self.ubuntu_ml_outbox_max_pending = max(
             1, int(os.getenv("UBUNTU_ML_OUTBOX_MAX_PENDING", "5000"))
         )

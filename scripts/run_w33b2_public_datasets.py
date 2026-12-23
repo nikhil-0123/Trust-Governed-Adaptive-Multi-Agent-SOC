@@ -364,21 +364,35 @@ def train_public_windows_xgboost(
 
     n_pos = int(np.sum(y_train == 1))
     n_neg = int(np.sum(y_train == 0))
+    # Subclass-balanced sample weights on training split only (never touching val/test)
+    # so minority attack subclasses (e.g., EoHT vs EoRS) are not drowned out.
+    sub_counts = Counter(str(r[5]) for r in train_rows)
+    n_classes = max(len(sub_counts), 1)
+    sample_weights = np.array(
+        [len(train_rows) / (n_classes * max(sub_counts[str(r[5])], 1)) for r in train_rows],
+        dtype=np.float64,
+    )
     clf = xgb.XGBClassifier(
         n_estimators=int(n_estimators),
         max_depth=int(max_depth),
         learning_rate=float(learning_rate),
-        scale_pos_weight=float(n_neg / max(n_pos, 1)),
         tree_method="hist",
         missing=np.nan,
         eval_metric="logloss",
         random_state=int(random_state),
         n_jobs=1,
     )
-    clf.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+    clf.fit(X_train, y_train, sample_weight=sample_weights, eval_set=[(X_val, y_val)], verbose=False)
 
     raw_val = clf.predict_proba(X_val)[:, 1]
     calibration = fit_platt_calibrator(y_val, raw_val, method="sigmoid")
+    # Monotonicity guard: never invert model ranking when validation slope is non-positive.
+    if float(calibration.get("coef", 0.0)) <= 0.0:
+        calibration = {
+            "method": "none",
+            "rejected_non_monotonic_sigmoid": True,
+            "rejected_coef": calibration.get("coef"),
+        }
     cal_val = apply_calibration(raw_val, calibration)
     thr_sel = _select_fpr_constrained_threshold(y_val, cal_val, target_max_fpr=0.05)
     op_thr = float(thr_sel["anomaly_threshold"])
@@ -798,21 +812,35 @@ def train_public_ubuntu_xgboost(
 
     n_pos = int(np.sum(y_train == 1))
     n_neg = int(np.sum(y_train == 0))
+    # Subclass-balanced sample weights on training split only (never touching val/test)
+    # so minority attack subclasses (e.g., EoHT vs EoRS) are not drowned out.
+    sub_counts = Counter(str(r[5]) for r in train_rows)
+    n_classes = max(len(sub_counts), 1)
+    sample_weights = np.array(
+        [len(train_rows) / (n_classes * max(sub_counts[str(r[5])], 1)) for r in train_rows],
+        dtype=np.float64,
+    )
     clf = xgb.XGBClassifier(
         n_estimators=int(n_estimators),
         max_depth=int(max_depth),
         learning_rate=float(learning_rate),
-        scale_pos_weight=float(n_neg / max(n_pos, 1)),
         tree_method="hist",
         missing=np.nan,
         eval_metric="logloss",
         random_state=int(random_state),
         n_jobs=1,
     )
-    clf.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
+    clf.fit(X_train, y_train, sample_weight=sample_weights, eval_set=[(X_val, y_val)], verbose=False)
 
     raw_val = clf.predict_proba(X_val)[:, 1]
     calibration = fit_platt_calibrator(y_val, raw_val, method="sigmoid")
+    # Monotonicity guard: never invert model ranking when validation slope is non-positive.
+    if float(calibration.get("coef", 0.0)) <= 0.0:
+        calibration = {
+            "method": "none",
+            "rejected_non_monotonic_sigmoid": True,
+            "rejected_coef": calibration.get("coef"),
+        }
     cal_val = apply_calibration(raw_val, calibration)
     thr_sel = _select_fpr_constrained_threshold(y_val, cal_val, target_max_fpr=0.05)
     op_thr = float(thr_sel["anomaly_threshold"])

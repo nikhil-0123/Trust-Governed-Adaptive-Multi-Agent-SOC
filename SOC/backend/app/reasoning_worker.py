@@ -331,7 +331,7 @@ class ReasoningWorker(threading.Thread):
             from app.ml_shadow import fuse_rule_and_ml_detection
             hyb_rows = conn.execute(
                 """
-                SELECT e.detection_event_id, e.detection_type, e.os
+                SELECT e.detection_event_id, e.detection_type, e.os, e.data
                 FROM incident_evidence ie
                 JOIN events e ON ie.detection_event_id = e.detection_event_id
                 WHERE ie.incident_id = ? LIMIT 25
@@ -347,9 +347,14 @@ class ReasoningWorker(threading.Thread):
                     "FROM ml_shadow_scores WHERE detection_event_id = ? ORDER BY created_at DESC LIMIT 1",
                     (eid,),
                 ).fetchone()
+                ev_payload = {}
+                try:
+                    ev_payload = json.loads(hr["data"]).get("evidence") or {}
+                except Exception:
+                    ev_payload = {}
                 fused_list.append(
                     fuse_rule_and_ml_detection(
-                        {"detection_event_id": eid, "detection_type": hr["detection_type"], "os": hr["os"]},
+                        {"detection_event_id": eid, "detection_type": hr["detection_type"], "os": hr["os"], "evidence": ev_payload},
                         dict(ml_r) if ml_r else None,
                     )
                 )

@@ -41,6 +41,10 @@ class Settings:
         if alias and alias.strip().upper() != self.execution_mode:
             raise ValueError("Conflicting EXECUTION_MODE and TGAM_EXECUTION_MODE")
         self.log_level = os.getenv("LOG_LEVEL", "INFO")
+        self.experimental_ml_demo_enabled = (
+            os.getenv("WINDOWS_EXPERIMENTAL_ML_DEMO_ENABLED", "false").strip().lower() == "true"
+            and self.execution_mode in {"DEMONSTRATION", "SIMULATION", "TEST"}
+        )
 
         # Step 2: Collector Configuration
         self.windows_security_log_name = os.getenv("WINDOWS_SECURITY_LOG_NAME", "Security")

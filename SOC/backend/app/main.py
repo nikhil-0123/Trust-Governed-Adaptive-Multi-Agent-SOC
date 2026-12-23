@@ -3576,7 +3576,7 @@ def get_incident_hybrid_status(
 
     rows = db.execute(
         """
-        SELECT e.detection_event_id, e.detection_type, e.os
+        SELECT e.detection_event_id, e.detection_type, e.os, e.data
         FROM incident_evidence ie
         JOIN events e ON ie.detection_event_id = e.detection_event_id
         WHERE ie.incident_id = ?
@@ -3596,9 +3596,14 @@ def get_incident_hybrid_status(
             """,
             (ev_id,),
         ).fetchone()
+        ev_payload = {}
+        try:
+            ev_payload = json.loads(r["data"]).get("evidence") or {}
+        except Exception:
+            ev_payload = {}
         fused.append(
             fuse_rule_and_ml_detection(
-                {"detection_event_id": ev_id, "detection_type": r["detection_type"], "os": r["os"]},
+                {"detection_event_id": ev_id, "detection_type": r["detection_type"], "os": r["os"], "evidence": ev_payload},
                 dict(ml_row) if ml_row else None,
             )
         )

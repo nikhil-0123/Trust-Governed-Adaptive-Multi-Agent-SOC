@@ -2108,13 +2108,52 @@ def fuse_rule_and_ml_detection(
     ml_score_row: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """
-    W28: Non-double-counting fusion of a rule detection with an optional ML score.
-    Never promotes unqualified or shadow-only ML scores to authoritative alerts.
+    W28/W36: Non-double-counting fusion of a rule detection with an optional ML score
+    or endpoint-local ML provenance (`evidence.ml_corroboration` / `evidence.ml_detection`).
+    Never promotes unqualified, experimental, or shadow-only ML scores to authoritative alerts.
     """
     rule_det_id = str(rule_event.get("detection_event_id") or "")
     rule_type = str(rule_event.get("detection_type") or "")
     os_name = str(rule_event.get("os") or "")
+    ev_dict = rule_event.get("evidence") if isinstance(rule_event.get("evidence"), dict) else {}
+
     if not ml_score_row:
+        if ev_dict.get("ml_detection") is True:
+            is_exp = bool(ev_dict.get("experimental_ml_only") is True or ev_dict.get("authoritative") is False)
+            return {
+                "detection_event_id": rule_det_id,
+                "detection_type": rule_type,
+                "combined_mode": "EXPERIMENTAL_DEMO_ONLY" if is_exp else "HYBRID_ML_ONLY",
+                "primary_source": "experimental_ml_demo" if is_exp else "endpoint_local_ml",
+                "ml_corroboration": {
+                    "model_id": ev_dict.get("model_id"),
+                    "model_version": ev_dict.get("model_version"),
+                    "model_score": ev_dict.get("score"),
+                    "threshold_value": ev_dict.get("threshold_value"),
+                    "predicted_anomaly": True,
+                    "qualification_state": ev_dict.get("validation_status"),
+                    "lifecycle_state": ev_dict.get("lifecycle_state"),
+                    "feature_schema": ev_dict.get("feature_schema"),
+                    "artifact_hash": ev_dict.get("artifact_hash"),
+                    "advisory_only": is_exp,
+                    "experimental_ml_only": is_exp,
+                },
+                "double_counting_prevented": True,
+            }
+        ep_corr = ev_dict.get("ml_corroboration")
+        if isinstance(ep_corr, dict):
+            is_auth = bool(ep_corr.get("authoritative"))
+            return {
+                "detection_event_id": rule_det_id,
+                "detection_type": rule_type,
+                "combined_mode": "HYBRID_ADVISORY" if is_auth else str(ep_corr.get("combined_mode") or "SHADOW_ANNOTATED"),
+                "primary_source": "rule_engine",
+                "ml_corroboration": {
+                    **ep_corr,
+                    "advisory_only": not is_auth,
+                },
+                "double_counting_prevented": True,
+            }
         return {
             "detection_event_id": rule_det_id,
             "detection_type": rule_type,

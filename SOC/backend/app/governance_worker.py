@@ -350,6 +350,37 @@ class GovernanceWorker(threading.Thread):
                 config_version=getattr(decision_obj, "config_version", "v1.0")
             )
 
+        # W36: Non-authoritative / experimental ML observations must never authorize containment
+        try:
+            ev_data_rows = conn.execute(
+                """
+                SELECT e.data
+                FROM incident_evidence ie
+                JOIN events e ON ie.detection_event_id = e.detection_event_id
+                WHERE ie.incident_id = ? AND COALESCE(ie.classification, 'PRIMARY_DETECTION') = 'PRIMARY_DETECTION'
+                """,
+                (incident_id,),
+            ).fetchall()
+            if ev_data_rows:
+                all_experimental = True
+                for er in ev_data_rows:
+                    ev_obj = (json.loads(er["data"]).get("evidence") or {}) if er["data"] else {}
+                    if not (isinstance(ev_obj, dict) and (ev_obj.get("experimental_ml_only") is True or ev_obj.get("authoritative") is False)):
+                        all_experimental = False
+                        break
+                if all_experimental:
+                    authorized_actions = []
+                    authorized_actions_digest = compute_payload_hash({"authorized_actions": authorized_actions})
+                    if decision_obj.decision in ("AUTO_APPROVE", "HUMAN_APPROVAL"):
+                        decision_obj = GovernanceDecision(
+                            decision="HOLD",
+                            reason="Experimental non-authoritative ML observation cannot authorize containment.",
+                            policy_version=getattr(decision_obj, "policy_version", "v1.0"),
+                            config_version=getattr(decision_obj, "config_version", "v1.0"),
+                        )
+        except Exception:
+            pass
+
         # Defense-in-depth: Never allow mock or fallback reasoning to authorize endpoint dispatch in PRODUCTION
         exec_mode = (os.getenv("EXECUTION_MODE") or os.getenv("SOC_EXECUTION_MODE") or "").strip().upper()
         prov = analysis_dict.get("reasoning_provenance") if isinstance(analysis_dict, dict) else None

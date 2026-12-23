@@ -649,6 +649,10 @@ export const api = {
     return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/threat-intel`, options);
   },
 
+  async getIncidentHybridStatus(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/hybrid-status`, options);
+  },
+
   async getManagerHealth(options = {}) {
     return await request('/api/v1/manager/health', options);
   },

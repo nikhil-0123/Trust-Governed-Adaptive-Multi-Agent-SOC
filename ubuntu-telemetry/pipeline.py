@@ -268,13 +268,27 @@ class UbuntuDetectionPipeline:
                 det_types = [r.detection_type for r in results if getattr(r, "detection_type", None)]
                 if getattr(self, "local_ml_engine", None) is not None and self.local_ml_engine.has_models and getattr(self, "_local_ml_extractor", None) is not None:
                     try:
+                        from detection.local_ml_engine import build_ubuntu_ml_detection_result
+
                         vec_local = self._local_ml_extractor.process_event(normalized_event)
-                        self.local_ml_engine.evaluate_observation(
-                            source_event_id=str(normalized_event.get("event_id") or ""),
+                        src_ev_id = str(normalized_event.get("event_id") or "")
+                        ml_eval = self.local_ml_engine.evaluate_observation(
+                            source_event_id=src_ev_id,
                             feature_dict=vec_local.to_ordered_feature_dict(),
                             rule_triggered=bool(det_types),
                             rule_detection_types=det_types,
+                            can_predict=bool(getattr(vec_local, "can_predict", True)),
+                            data_quality_status=str(getattr(vec_local, "data_quality_status", "CLEAN")),
+                            experimental_demo_enabled=bool(getattr(config, "experimental_ml_demo_enabled", False)),
                         )
+                        if results and ml_eval.get("ml_corroboration"):
+                            for r in results:
+                                if isinstance(r.evidence, dict):
+                                    r.evidence["ml_corroboration"] = ml_eval["ml_corroboration"]
+                        elif not results and (ml_eval.get("emit_ml_detection_event") or ml_eval.get("emit_experimental_ml_demo_event")):
+                            ml_det = build_ubuntu_ml_detection_result(ml_eval, src_ev_id)
+                            if ml_det is not None:
+                                results = [ml_det]
                     except Exception as lml_exc:
                         self.logger.debug(f"Local Ubuntu ML inference skipped on {record_id}: {lml_exc}")
                 self._emit_ml_observation(

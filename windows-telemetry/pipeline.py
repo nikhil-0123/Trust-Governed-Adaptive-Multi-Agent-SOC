@@ -681,6 +681,36 @@ class WindowsDetectionPipeline:
                             f"continuing authoritative processing: {e}"
                         )
 
+                # 2b. Endpoint-local ML inference (authoritative hybrid when qualified & ACTIVE,
+                # or isolated experimental demo when explicitly enabled, otherwise shadow-only)
+                ml_eval = None
+                if getattr(self, "local_ml_engine", None) is not None and self.local_ml_engine.has_models and getattr(self, "_local_ml_extractor", None) is not None:
+                    try:
+                        from detection.local_ml_engine import build_windows_ml_detection_result
+
+                        det_types_local = [r.detection_type for r in results if getattr(r, "detection_type", None)]
+                        vec_local = self._local_ml_extractor.process_event(normalized_event)
+                        src_ev_id = str(normalized_event.get("event_id") or "")
+                        ml_eval = self.local_ml_engine.evaluate_observation(
+                            source_event_id=src_ev_id,
+                            feature_dict=vec_local.to_ordered_feature_dict() if hasattr(vec_local, "to_ordered_feature_dict") else dict(getattr(vec_local, "feature_values", {}) or {}),
+                            rule_triggered=bool(det_types_local),
+                            rule_detection_types=det_types_local,
+                            can_predict=bool(getattr(vec_local, "can_predict", True)),
+                            data_quality_status=str(getattr(vec_local, "data_quality_status", "CLEAN")),
+                            experimental_demo_enabled=bool(getattr(config, "experimental_ml_demo_enabled", False)),
+                        )
+                        if results and ml_eval.get("ml_corroboration"):
+                            for r in results:
+                                if isinstance(r.evidence, dict):
+                                    r.evidence["ml_corroboration"] = ml_eval["ml_corroboration"]
+                        elif not results and (ml_eval.get("emit_ml_detection_event") or ml_eval.get("emit_experimental_ml_demo_event")):
+                            ml_det = build_windows_ml_detection_result(ml_eval, src_ev_id)
+                            if ml_det is not None:
+                                results = [ml_det]
+                    except Exception as lml_exc:
+                        self.logger.debug(f"Local Windows ML inference skipped on {record_id}: {lml_exc}")
+
                 # 3. Build & Write
                 built_detections: List[Dict[str, Any]] = []
                 for result in results:
@@ -702,20 +732,6 @@ class WindowsDetectionPipeline:
                                         f"event_id={ce.event_id}, conflict_id={ce.conflict_id}, "
                                         f"existing_hash={ce.existing_hash}, incoming_hash={ce.incoming_hash}"
                                     )
-
-                # Endpoint-local ML shadow/hybrid inference (does NOT require central vector transport)
-                if getattr(self, "local_ml_engine", None) is not None and self.local_ml_engine.has_models and getattr(self, "_local_ml_extractor", None) is not None:
-                    try:
-                        det_types_local = [d["detection_type"] for d in built_detections if d.get("detection_type")]
-                        vec_local = self._local_ml_extractor.process_event(normalized_event)
-                        self.local_ml_engine.evaluate_observation(
-                            source_event_id=str(normalized_event.get("event_id") or ""),
-                            feature_dict=vec_local.to_ordered_feature_dict() if hasattr(vec_local, "to_ordered_feature_dict") else dict(getattr(vec_local, "feature_values", {}) or {}),
-                            rule_triggered=bool(det_types_local),
-                            rule_detection_types=det_types_local,
-                        )
-                    except Exception as lml_exc:
-                        self.logger.debug(f"Local Windows ML inference skipped on {record_id}: {lml_exc}")
 
                 if self.ml_transport_enabled:
                     det_types = [d["detection_type"] for d in built_detections if d.get("detection_type")]

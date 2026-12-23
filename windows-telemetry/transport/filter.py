@@ -22,6 +22,10 @@ class ImportantEventFilter:
         except (ValueError, TypeError):
             confidence = 0.0
 
+        evidence = detection_event.get("evidence") or {}
+        if isinstance(evidence, dict) and evidence.get("experimental_ml_only") is True:
+            return bool(getattr(config, "experimental_ml_demo_enabled", False))
+
         if severity in ("high", "critical"):
             return True
 
