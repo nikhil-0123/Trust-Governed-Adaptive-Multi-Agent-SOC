@@ -10,8 +10,10 @@ demonstrations while enabling full PostgreSQL + pgvector runtime operation via:
 
 from __future__ import annotations
 
+import json
 import os
 import re
+from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 _INSERT_OR_IGNORE_RE = re.compile(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\b", re.IGNORECASE)
@@ -108,6 +110,14 @@ class CompatRow(dict):
         return super().__getitem__(key)
 
 
+def _coerce_compat_value(val: Any) -> Any:
+    if isinstance(val, (dict, list)):
+        return json.dumps(val)
+    if isinstance(val, datetime):
+        return val.isoformat()
+    return val
+
+
 class PostgresCompatCursor:
     """Thin DB-API cursor wrapper exposing sqlite3-compatible row access."""
 
@@ -122,12 +132,12 @@ class PostgresCompatCursor:
         row = self._cur.fetchone()
         if row is None:
             return None
-        return CompatRow(self._cols, row)
+        return CompatRow(self._cols, [_coerce_compat_value(v) for v in row])
 
     def fetchall(self) -> List[CompatRow]:
         if self._cur is None:
             return []
-        return [CompatRow(self._cols, r) for r in self._cur.fetchall()]
+        return [CompatRow(self._cols, [_coerce_compat_value(v) for v in r]) for r in self._cur.fetchall()]
 
     def close(self) -> None:
         if self._cur is not None:
@@ -149,11 +159,34 @@ class PostgresCompatConnection:
         translated, skip = translate_sqlite_to_postgres(sql)
         if skip:
             return PostgresCompatCursor(None, rowcount_override=0)
+        upper_cmd = translated.lstrip().split(None, 1)[0].upper() if translated.strip() else ""
+        in_tx = getattr(getattr(self._conn, "info", None), "transaction_status", 0) == 2
+        use_sp = in_tx and upper_cmd not in ("BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE")
+        sp_cur = None
+        if use_sp:
+            sp_cur = self._conn.cursor()
+            sp_cur.execute("SAVEPOINT _tgam_compat_sp")
         cur = self._conn.cursor()
-        if params is not None:
-            cur.execute(translated, tuple(params))
-        else:
-            cur.execute(translated)
+        try:
+            if params is not None:
+                cur.execute(translated, tuple(params))
+            else:
+                cur.execute(translated)
+        except Exception:
+            if use_sp and sp_cur is not None:
+                try:
+                    sp_cur.execute("ROLLBACK TO SAVEPOINT _tgam_compat_sp")
+                    sp_cur.execute("RELEASE SAVEPOINT _tgam_compat_sp")
+                except Exception:
+                    pass
+                finally:
+                    sp_cur.close()
+            raise
+        if use_sp and sp_cur is not None:
+            try:
+                sp_cur.execute("RELEASE SAVEPOINT _tgam_compat_sp")
+            finally:
+                sp_cur.close()
         return PostgresCompatCursor(cur)
 
     def executemany(self, sql: str, seq_of_params: Iterable[Sequence[Any]]) -> PostgresCompatCursor:
@@ -516,6 +549,135 @@ POSTGRES_MIGRATIONS: List[Tuple[str, str]] = [
         CREATE TRIGGER trg_governance_no_delete
             BEFORE DELETE ON governance_decisions
             FOR EACH ROW EXECUTE FUNCTION prevent_governance_mutation();
+        """,
+    ),
+    (
+        "006_remaining_operational_tables",
+        """
+        CREATE TABLE IF NOT EXISTS incident_anchors (
+            agent_id TEXT NOT NULL,
+            source_event_id TEXT NOT NULL,
+            incident_id TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (agent_id, source_event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_incident_anchors_lookup_pg
+            ON incident_anchors (agent_id, source_event_id);
+
+        CREATE TABLE IF NOT EXISTS threat_context_evidence (
+            context_id TEXT NOT NULL,
+            detection_event_id TEXT NOT NULL,
+            mapping_rule_id TEXT NOT NULL,
+            PRIMARY KEY (context_id, detection_event_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS channel_transitions (
+            transition_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            source_channel TEXT NOT NULL,
+            target_channel TEXT NOT NULL,
+            target_epoch INTEGER NOT NULL,
+            transition_type TEXT NOT NULL,
+            received_at TIMESTAMPTZ NOT NULL,
+            payload TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_channel_transitions_lookup_pg
+            ON channel_transitions (agent_id, source_channel, target_epoch);
+
+        CREATE TABLE IF NOT EXISTS epoch_allocation_ledger (
+            recovery_request_id TEXT PRIMARY KEY,
+            agent_id TEXT NOT NULL,
+            channel TEXT NOT NULL,
+            recovery_reason TEXT NOT NULL,
+            allocated_epoch INTEGER NOT NULL,
+            allocated_at TIMESTAMPTZ NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_epoch_alloc_agent_ch_pg
+            ON epoch_allocation_ledger (agent_id, channel);
+        """,
+    ),
+    (
+        "007_incident_evidence_classification",
+        """
+        ALTER TABLE incident_evidence
+            ADD COLUMN IF NOT EXISTS classification TEXT DEFAULT 'PRIMARY_DETECTION';
+        """,
+    ),
+    (
+        "008_incidents_updated_at",
+        """
+        ALTER TABLE incidents
+            ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+        """,
+    ),
+    (
+        "009_ml_shadow_scores",
+        """
+        CREATE TABLE IF NOT EXISTS ml_shadow_scores (
+            shadow_id TEXT PRIMARY KEY,
+            detection_event_id TEXT NOT NULL,
+            source_event_id TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            hostname TEXT NOT NULL,
+            os TEXT NOT NULL,
+            feature_schema_version TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            model_version TEXT NOT NULL,
+            model_type TEXT NOT NULL,
+            model_score DOUBLE PRECISION,
+            predicted_anomaly INTEGER NOT NULL DEFAULT 0,
+            threshold_id TEXT NOT NULL,
+            threshold_value DOUBLE PRECISION,
+            qualification_state TEXT NOT NULL,
+            lifecycle_state TEXT NOT NULL,
+            scoring_latency_ms DOUBLE PRECISION,
+            missing_feature_count INTEGER NOT NULL DEFAULT 0,
+            missing_features_json TEXT NOT NULL DEFAULT '[]',
+            feature_contributions_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'SCORED',
+            error_detail TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_ml_shadow_det_pg
+            ON ml_shadow_scores (detection_event_id, created_at);
+        """,
+    ),
+    (
+        "010_governance_state_columns",
+        """
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS decision_id TEXT;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS approved_by TEXT;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS approved_at TIMESTAMPTZ;
+        """,
+    ),
+    (
+        "011_governance_state_approval_status",
+        """
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS approval_status TEXT DEFAULT 'NOT_REQUIRED';
+        """,
+    ),
+    (
+        "012_governance_state_full_columns",
+        """
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS evidence_revision TEXT;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS policy_version TEXT;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS config_version TEXT;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS policy_fingerprint TEXT;
+        ALTER TABLE governance_state ADD COLUMN IF NOT EXISTS authorized_actions_digest TEXT;
+        """,
+    ),
+    (
+        "013_threat_memory_pg_compat",
+        """
+        ALTER TABLE threat_memory_entries ADD COLUMN IF NOT EXISTS embedding_json TEXT;
+        ALTER TABLE threat_memory_entries ALTER COLUMN embedding DROP NOT NULL;
+        ALTER TABLE threat_memory_entries ALTER COLUMN advisory_only DROP DEFAULT;
+        ALTER TABLE threat_memory_entries ALTER COLUMN advisory_only TYPE INTEGER USING CASE WHEN advisory_only THEN 1 ELSE 0 END;
+        ALTER TABLE threat_memory_entries ALTER COLUMN advisory_only SET DEFAULT 1;
+        ALTER TABLE threat_memory_entries ALTER COLUMN authorizes_response DROP DEFAULT;
+        ALTER TABLE threat_memory_entries ALTER COLUMN authorizes_response TYPE INTEGER USING CASE WHEN authorizes_response THEN 1 ELSE 0 END;
+        ALTER TABLE threat_memory_entries ALTER COLUMN authorizes_response SET DEFAULT 0;
         """,
     ),
 ]

@@ -51,9 +51,17 @@ def test_w30_compat_row_and_migrations_complete():
         "003_core_operational_tables",
         "004_worker_state_epoch_audit_ml_tables",
         "005_governance_audit_triggers",
+        "006_remaining_operational_tables",
+        "007_incident_evidence_classification",
+        "008_incidents_updated_at",
+        "009_ml_shadow_scores",
+        "010_governance_state_columns",
+        "011_governance_state_approval_status",
+        "012_governance_state_full_columns",
+        "013_threat_memory_pg_compat",
     ]
     info = get_storage_backend_info()
-    assert info["migration_count"] == 5
+    assert info["migration_count"] == len(POSTGRES_MIGRATIONS)
     assert info["pgvector_ddl_available"] is True
 
 

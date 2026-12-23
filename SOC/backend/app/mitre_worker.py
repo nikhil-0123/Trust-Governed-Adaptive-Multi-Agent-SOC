@@ -97,8 +97,9 @@ class MitreWorker(threading.Thread):
                     logger.warning(f"Advisory threat-intel match skipped for event {event_id}: {ti_exc}")
 
                 conn.execute("""
-                    INSERT OR REPLACE INTO assessment_state (incident_id, status, attempts, updated_at)
+                    INSERT INTO assessment_state (incident_id, status, attempts, updated_at)
                     VALUES (?, 'PENDING', 0, ?)
+                    ON CONFLICT(incident_id) DO UPDATE SET status = excluded.status, attempts = excluded.attempts, updated_at = excluded.updated_at
                 """, (inc_id, now))
             
             conn.commit()

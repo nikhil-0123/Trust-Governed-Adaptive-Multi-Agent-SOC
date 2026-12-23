@@ -362,8 +362,9 @@ class EvidenceFusionEngine:
             """, (incident_id, e_type, e_val))
             
         self.conn.execute("""
-            INSERT OR REPLACE INTO assessment_state (incident_id, status, attempts, updated_at)
+            INSERT INTO assessment_state (incident_id, status, attempts, updated_at)
             VALUES (?, 'PENDING', 0, ?)
+            ON CONFLICT(incident_id) DO UPDATE SET status = excluded.status, attempts = excluded.attempts, updated_at = excluded.updated_at
         """, (incident_id, now))
         return incident_id
 
@@ -423,7 +424,8 @@ class EvidenceFusionEngine:
             """, (incident_id, e_type, e_val))
             
         self.conn.execute("""
-            INSERT OR REPLACE INTO assessment_state (incident_id, status, attempts, updated_at)
+            INSERT INTO assessment_state (incident_id, status, attempts, updated_at)
             VALUES (?, 'PENDING', 0, ?)
+            ON CONFLICT(incident_id) DO UPDATE SET status = excluded.status, attempts = excluded.attempts, updated_at = excluded.updated_at
         """, (incident_id, now))
         return incident_id

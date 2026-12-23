@@ -318,6 +318,16 @@ def admit_threat_memory(
             now,
         ),
     )
+    try:
+        from app.db_compat import is_postgres_runtime_ready
+        if is_postgres_runtime_ready() and os.getenv("TGAM_USE_POSTGRES_PRIMARY", "false").strip().lower() in ("1", "true", "yes"):
+            vec_lit = "[" + ",".join(f"{float(x):.6f}" for x in embedding) + "]"
+            conn.execute(
+                "UPDATE threat_memory_entries SET embedding = ?::vector WHERE memory_id = ?",
+                (vec_lit, memory_id),
+            )
+    except Exception:
+        pass
     return True, {
         "admitted": True,
         "deduplicated": False,

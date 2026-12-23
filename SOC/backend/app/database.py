@@ -10,7 +10,7 @@ DB_PATH = os.getenv("SOC_DB_PATH", os.path.join(os.path.dirname(os.path.dirname(
 def open_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
     """Open a configured DB connection (SQLite3 WAL default; PostgreSQL opt-in via env)."""
     use_pg = os.getenv("TGAM_USE_POSTGRES_PRIMARY", "false").strip().lower() in ("1", "true", "yes")
-    if use_pg and db_path is None:
+    if use_pg and (db_path is None or db_path == DB_PATH):
         from app.db_compat import PostgresStorageAdapter, is_postgres_runtime_ready
         if is_postgres_runtime_ready():
             return PostgresStorageAdapter().connect()
