@@ -167,24 +167,38 @@ class UbuntuDetectionPipeline:
                 except Exception as mle:
                     self.logger.warning(f"Failed to initialize UbuntuMLTransportClient: {mle}")
 
-        capabilities = ["AuthLog_SSH"]
-        if self.process_collector is not None:
-            capabilities.append("Proc_ProcessMonitor")
-        if self.network_collector is not None:
-            capabilities.append("Proc_SocketMonitor")
-        capabilities.extend(["BLOCK_SOURCE", "KILL_PROCESS", "ISOLATE_HOST", "DISABLE_ACCOUNT"])
-
         self.heartbeat_worker = HeartbeatWorker(
             agent_id=self.identity.agent_id,
             os_type="linux",
             soc_api_url=config.soc_api_url,
             api_token=(getattr(config, "soc_agent_api_token", "") or config.soc_api_token),
             logger=self.logger,
-            capabilities=capabilities,
+            capabilities=[],
             heartbeat_interval=15.0,
             channel_health_provider=self.get_channel_health_summaries,
+            channel_epoch_provider=lambda: {self.collector.channel: self.collector.current_epoch},
+            strict_w4_envelope=True,
             simulation_mode=(self.execution_mode != "PRODUCTION"),
         )
+        self.refresh_capabilities()
+
+    def get_effective_capabilities(self) -> list:
+        capabilities = ["AuthLog_SSH"]
+        if self.process_collector is not None:
+            capabilities.append("Proc_ProcessMonitor")
+        if self.network_collector is not None:
+            capabilities.append("Proc_SocketMonitor")
+        capabilities.extend(["BLOCK_SOURCE", "KILL_PROCESS", "ISOLATE_HOST", "DISABLE_ACCOUNT"])
+        if getattr(getattr(self, "heartbeat_worker", None), "_w4_ready", False):
+            from response.contract import W4_ENDPOINT_CAPABILITY
+            capabilities.append(W4_ENDPOINT_CAPABILITY)
+        return capabilities
+
+    def refresh_capabilities(self) -> list:
+        effective = self.get_effective_capabilities()
+        if hasattr(self, "heartbeat_worker") and self.heartbeat_worker:
+            self.heartbeat_worker.update_capabilities(effective)
+        return effective
 
     def get_channel_health_summaries(self):
         summaries = [self.collector.get_health_status()]

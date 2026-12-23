@@ -5,7 +5,11 @@ import { MetricCard } from '../common/MetricCard';
 import { StatusBadge } from '../common/Badges';
 import { Timestamp } from '../common/Timestamp';
 import { ConfirmationDialog } from '../common/ConfirmationDialog';
-import { classifyDecisionState, extractRecommendationTarget, formatScorePercent } from '../../utils/governanceState';
+import {
+  classifyDecisionState,
+  formatScorePercent,
+  resolveGovernanceActionTargets,
+} from '../../utils/governanceState';
 
 export function GovernanceDecisionSection({
   activeIncident,
@@ -25,7 +29,9 @@ export function GovernanceDecisionSection({
   const state = classifyDecisionState(governanceStatus, decision);
   const trustScore = typeof assessment?.trust_score === 'number' ? assessment.trust_score : null;
   const riskScore = typeof assessment?.risk_score === 'number' ? assessment.risk_score : null;
-  const recs = Array.isArray(governanceStatus?.recommendations) ? governanceStatus.recommendations : [];
+  const actionTargets = resolveGovernanceActionTargets(governanceStatus);
+  const usingAuthoritativeBindings = Array.isArray(governanceStatus?.authorized_actions) && governanceStatus.authorized_actions.length > 0;
+  const allTargetsValid = actionTargets.length > 0 && actionTargets.every((t) => !t.isAmbiguousOrMissing);
   const decisionId = governanceStatus?.decision_id || decision?.decision_id || null;
   const evidenceRevision = governanceStatus?.evidence_revision || decision?.evidence_revision || null;
   const policyVersion = governanceStatus?.policy_version || decision?.policy_version || null;
@@ -164,18 +170,19 @@ export function GovernanceDecisionSection({
           </div>
         )}
 
-        {/* Frozen Proposed Recommendations */}
-        {recs.length > 0 && (
+        {/* Frozen Proposed / Authoritative Bound Actions */}
+        {actionTargets.length > 0 && (
           <div className="space-y-2">
             <div className="text-xs font-mono font-semibold text-soc-text-muted">
-              Frozen Proposed Actions (Recommendation metadata; backend revalidates immutable target bindings on approval):
+              {usingAuthoritativeBindings
+                ? 'Authoritative Bound Actions (Immutable backend target bindings; revalidated on approval):'
+                : 'Frozen Proposed Actions (Recommendation metadata only; backend authoritative binding missing):'}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {recs.map((rec, idx) => {
-                const targetInfo = extractRecommendationTarget(rec);
+              {actionTargets.map((targetInfo, idx) => {
                 const disableRecApprove = !state.isActionable || actionPending || targetInfo.isAmbiguousOrMissing;
                 return (
-                  <div key={targetInfo.recommendationId || idx} className="p-3.5 rounded-lg bg-soc-panel border border-soc-border flex items-start justify-between gap-3 text-xs font-mono">
+                  <div key={`${targetInfo.recommendationId || 'rec'}-${targetInfo.targetAgentId || idx}-${idx}`} className="p-3.5 rounded-lg bg-soc-panel border border-soc-border flex items-start justify-between gap-3 text-xs font-mono">
                     <div className="min-w-0 space-y-1">
                       <div className="font-bold text-soc-text-main">{targetInfo.actionType}</div>
                       <div className="text-[11px] text-soc-text-secondary break-all">
@@ -186,9 +193,19 @@ export function GovernanceDecisionSection({
                           Target Agent ID: {targetInfo.targetAgentId}
                         </div>
                       )}
+                      {targetInfo.targetResource && (
+                        <div className="text-[11px] text-soc-text-muted break-all">
+                          Target Key: {targetInfo.targetResource}
+                        </div>
+                      )}
                       {targetInfo.recommendationId && (
                         <div className="text-[11px] text-soc-text-muted break-all">
                           Recommendation ID: {targetInfo.recommendationId}
+                        </div>
+                      )}
+                      {targetInfo.actionFingerprint && (
+                        <div className="text-[11px] text-soc-text-muted break-all">
+                          Action Fingerprint: {targetInfo.actionFingerprint.slice(0, 16)}...
                         </div>
                       )}
                       {targetInfo.isAmbiguousOrMissing && (
@@ -246,30 +263,27 @@ export function GovernanceDecisionSection({
         </div>
 
         <div className="flex flex-wrap gap-3 pt-1">
-          {recs.length > 1 && (
+          {actionTargets.length > 1 && (
             <button
               type="button"
-              disabled={!state.isActionable || actionPending}
+              disabled={!state.isActionable || actionPending || !allTargetsValid}
               onClick={() => {
-                const summaryTargets = recs.map((r) => {
-                  const t = extractRecommendationTarget(r);
-                  return `${t.actionType} (${t.targetDisplay})`;
-                }).join(', ');
+                const summaryTargets = actionTargets.map((t) => `${t.actionType} (${t.targetDisplay})`).join(', ');
                 setConfirmState({
                   mode: 'approve',
                   isBulkApproval: true,
                   actionType: null,
-                  target: `ALL ${recs.length} proposed actions: ${summaryTargets}`
+                  target: `ALL ${actionTargets.length} proposed actions: ${summaryTargets}`
                 });
               }}
               className="soc-btn-approve px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-mono font-semibold flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--soc-focus)]"
             >
               <CheckCircle2 className="w-4 h-4" />
-              Approve All ({recs.length}) Proposed Actions
+              Approve All ({actionTargets.length}) Proposed Actions
             </button>
           )}
-          {recs.length === 1 && (() => {
-            const single = extractRecommendationTarget(recs[0]);
+          {actionTargets.length === 1 && (() => {
+            const single = actionTargets[0];
             return (
               <button
                 type="button"

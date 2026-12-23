@@ -210,7 +210,7 @@ from app.models import (
     DetectionEvent, Incident, IncidentEntity, ThreatContext,
     Assessment, Analysis, GovernanceDecision, ProvenanceHistory, AnalystOverrideRequest,
     EndpointHeartbeat, EndpointCommandCreate, EndpointCommand, EndpointCommandAckRequest, EndpointCommandExecuteAuthRequest, EndpointCommandResult, EndpointInfo, GovernanceRollbackRequest,
-    GovernanceApprovalRequest, GovernanceRejectionRequest, IncidentGovernanceStatus,
+    AuthorizedGovernanceAction, GovernanceApprovalRequest, GovernanceRejectionRequest, IncidentGovernanceStatus,
     GovernancePolicyResponse
 )
 from app import database
@@ -1191,7 +1191,10 @@ def get_incident_governance_status(
     token: str = Depends(verify_operator_or_admin_token),
     db: sqlite3.Connection = Depends(get_db)
 ):
-    inc = db.execute("SELECT incident_id, latest_analysis_id FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
+    inc = db.execute(
+        "SELECT incident_id, latest_assessment_id, latest_analysis_id FROM incidents WHERE incident_id = ?",
+        (incident_id,),
+    ).fetchone()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
 
@@ -1199,7 +1202,8 @@ def get_incident_governance_status(
     if not gs:
         raise HTTPException(status_code=404, detail="Governance state not found for incident")
 
-    from app.governance_binding import is_approval_expired
+    from app.canonical import compute_payload_hash
+    from app.governance_binding import compute_incident_evidence_revision, is_approval_expired
 
     decision = None
     reason = None
@@ -1207,9 +1211,15 @@ def get_incident_governance_status(
     gd_config_ver = None
     gd_ev_rev = None
     gd_expires = None
+    gd_input_snapshot = None
+    gd_actions_digest = None
     if gs["decision_id"]:
         gd = db.execute(
-            "SELECT decision, reason, policy_version, config_version, evidence_revision, expires_at FROM governance_decisions WHERE decision_id = ?",
+            """
+            SELECT decision, reason, policy_version, config_version, evidence_revision,
+                   expires_at, input_snapshot, authorized_actions_digest
+            FROM governance_decisions WHERE decision_id = ?
+            """,
             (gs["decision_id"],)
         ).fetchone()
         if gd:
@@ -1219,11 +1229,88 @@ def get_incident_governance_status(
             gd_config_ver = gd["config_version"]
             gd_ev_rev = gd["evidence_revision"]
             gd_expires = gd["expires_at"]
+            gd_input_snapshot = gd["input_snapshot"] if "input_snapshot" in gd.keys() else None
+            gd_actions_digest = gd["authorized_actions_digest"] if "authorized_actions_digest" in gd.keys() else None
 
     effective_expires = gs["expires_at"] if "expires_at" in gs.keys() and gs["expires_at"] else gd_expires
+    effective_ev_rev = gs["evidence_revision"] if "evidence_revision" in gs.keys() and gs["evidence_revision"] else gd_ev_rev
     effective_approval_status = gs["approval_status"]
     if effective_approval_status == "PENDING" and is_approval_expired(effective_expires, now_dt=_utc_now()):
         effective_approval_status = "EXPIRED"
+    elif effective_approval_status == "PENDING":
+        stale_pointer = (
+            (inc["latest_assessment_id"] and gs["assessment_id"] != inc["latest_assessment_id"])
+            or (inc["latest_analysis_id"] and gs["analysis_id"] != inc["latest_analysis_id"])
+        )
+        stale_evidence = bool(effective_ev_rev and compute_incident_evidence_revision(db, incident_id) != effective_ev_rev)
+        if stale_pointer or stale_evidence:
+            effective_approval_status = "SUPERSEDED"
+
+    # Extract frozen authoritative target bindings from governance_decisions.input_snapshot
+    authorized_actions: List[AuthorizedGovernanceAction] = []
+    gd_snap: Dict[str, Any] = {}
+    if gd_input_snapshot:
+        try:
+            parsed_snap = json.loads(gd_input_snapshot)
+            if isinstance(parsed_snap, dict):
+                gd_snap = parsed_snap
+        except Exception:
+            gd_snap = {}
+    expected_digest = (
+        gs["authorized_actions_digest"]
+        if "authorized_actions_digest" in gs.keys() and gs["authorized_actions_digest"]
+        else (gd_actions_digest or gd_snap.get("authorized_actions_digest"))
+    )
+    raw_bound_actions = gd_snap.get("authorized_actions")
+    exposed_digest: Optional[str] = None
+    if isinstance(raw_bound_actions, list):
+        digest_ok = True
+        if expected_digest is not None:
+            digest_ok = compute_payload_hash({"authorized_actions": raw_bound_actions}) == expected_digest
+        if digest_ok:
+            exposed_digest = expected_digest
+            for item in raw_bound_actions:
+                if not isinstance(item, dict):
+                    continue
+                rec_id = str(item.get("recommendation_id") or "").strip()
+                act_type = str(item.get("action_type") or "").strip().upper()
+                tgt_agent = str(item.get("target_agent_id") or "").strip()
+                tgt_key = str(item.get("target_key") or "").strip()
+                act_fp = str(item.get("action_fingerprint") or "").strip()
+                canon_params = item.get("canonical_params")
+                ch_epochs_raw = item.get("channel_epochs") if isinstance(item.get("channel_epochs"), list) else []
+                valid_target_key = bool(tgt_key) and tgt_key != "pid:|proc:" and not (tgt_key.endswith(":") and "|" not in tgt_key)
+                if not (
+                    rec_id
+                    and act_type
+                    and tgt_agent
+                    and valid_target_key
+                    and act_fp
+                    and isinstance(canon_params, dict)
+                ):
+                    continue
+                safe_epochs: List[int] = []
+                epochs_valid = True
+                for ep in ch_epochs_raw:
+                    if ep is None:
+                        continue
+                    if isinstance(ep, bool) or not isinstance(ep, int):
+                        epochs_valid = False
+                        break
+                    safe_epochs.append(ep)
+                if not epochs_valid:
+                    continue
+                authorized_actions.append(
+                    AuthorizedGovernanceAction(
+                        recommendation_id=rec_id,
+                        action_type=act_type,
+                        target_agent_id=tgt_agent,
+                        channel_epochs=safe_epochs,
+                        target_key=tgt_key,
+                        canonical_params=canon_params,
+                        action_fingerprint=act_fp,
+                    )
+                )
 
     # Recommendations from the governed analysis (never substitute a newer ungoverned analysis)
     recs = []
@@ -1269,6 +1356,8 @@ def get_incident_governance_status(
         policy_version=(gs["policy_version"] if "policy_version" in gs.keys() and gs["policy_version"] else gd_policy_ver),
         config_version=(gs["config_version"] if "config_version" in gs.keys() and gs["config_version"] else gd_config_ver),
         recommendations=recs,
+        authorized_actions=authorized_actions,
+        authorized_actions_digest=exposed_digest,
         dispatched_commands=cmds,
         updated_at=gs["updated_at"]
     )
@@ -1554,7 +1643,11 @@ def approve_governance_mitigation(
                 )
 
         if req.recommendation_id is not None:
-            matching_recs = [r for r in recommendations if isinstance(r, dict) and r.get("recommendation_id") == req.recommendation_id]
+            matching_recs = [
+                r
+                for idx, r in enumerate(recommendations)
+                if isinstance(r, dict) and str(r.get("recommendation_id") or f"rec-{idx + 1}") == req.recommendation_id
+            ]
             if not matching_recs:
                 db.rollback()
                 raise HTTPException(status_code=409, detail=f"recommendation_id '{req.recommendation_id}' not found in governed analysis")
@@ -1581,9 +1674,13 @@ def approve_governance_mitigation(
                     raise HTTPException(status_code=409, detail=f"Expected channel epoch {req.expected_channel_epoch} does not match incident evidence")
             if req.expected_target_key is not None and target_action is not None:
                 agent_for_key = req.target_agent_id or (targets["agent_ids"][0] if targets["agent_ids"] else "")
-                preview_params = build_endpoint_command_params(
-                    target_action, targets, "binding-check", incident_id, req.custom_params, target_agent_id=agent_for_key
-                )
+                try:
+                    preview_params = build_endpoint_command_params(
+                        target_action, targets, "binding-check", incident_id, req.custom_params, target_agent_id=agent_for_key
+                    )
+                except ValueError as err:
+                    db.rollback()
+                    raise HTTPException(status_code=409, detail=str(err)) from err
                 actual_key = extract_target_key(target_action, preview_params, agent_for_key)
                 if actual_key != req.expected_target_key:
                     db.rollback()
@@ -1594,9 +1691,13 @@ def approve_governance_mitigation(
         if req.custom_params is not None and target_action is not None:
             targets_now = get_incident_endpoint_targets(db, incident_id)
             agent_for_fp = req.target_agent_id or (targets_now["agent_ids"][0] if targets_now["agent_ids"] else "")
-            cand_params = build_endpoint_command_params(
-                target_action, targets_now, "binding-check", incident_id, req.custom_params, target_agent_id=agent_for_fp
-            )
+            try:
+                cand_params = build_endpoint_command_params(
+                    target_action, targets_now, "binding-check", incident_id, req.custom_params, target_agent_id=agent_for_fp
+                )
+            except ValueError as err:
+                db.rollback()
+                raise HTTPException(status_code=409, detail=str(err)) from err
             cand_key = extract_target_key(target_action, cand_params, agent_for_fp)
             cand_fp = compute_action_fingerprint(target_action, agent_for_fp, cand_key, cand_params)
             if cand_fp not in bound_fps:

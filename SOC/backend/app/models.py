@@ -266,6 +266,16 @@ class GovernanceRejectionRequest(BaseModel):
             raise ValueError("reason must not be blank")
         return cleaned
 
+class AuthorizedGovernanceAction(BaseModel):
+    recommendation_id: str
+    action_type: str
+    target_agent_id: str
+    channel_epochs: List[int] = Field(default_factory=list)
+    target_key: str
+    canonical_params: Dict[str, Any] = Field(default_factory=dict)
+    action_fingerprint: str
+
+
 class IncidentGovernanceStatus(BaseModel):
     incident_id: str
     decision_id: Optional[str] = None
@@ -277,6 +287,8 @@ class IncidentGovernanceStatus(BaseModel):
     policy_version: Optional[str] = None
     config_version: Optional[str] = None
     recommendations: List[Dict[str, Any]] = Field(default_factory=list)
+    authorized_actions: List[AuthorizedGovernanceAction] = Field(default_factory=list)
+    authorized_actions_digest: Optional[str] = None
     dispatched_commands: List[EndpointCommand] = Field(default_factory=list)
     updated_at: Optional[str] = None
 

@@ -386,6 +386,103 @@ export function extractRecommendationTarget(rec) {
   };
 }
 
+function hasNonEmptyTargetKeyValue(targetKey) {
+  if (typeof targetKey !== 'string') return false;
+  const trimmed = targetKey.trim();
+  if (!trimmed) return false;
+  if (trimmed === 'pid:|proc:') return false;
+  if (trimmed.endsWith(':') && !trimmed.includes('|')) return false;
+  return true;
+}
+
+export function extractAuthoritativeActionTarget(boundAction) {
+  if (!boundAction || typeof boundAction !== 'object') {
+    return {
+      actionType: 'UNKNOWN',
+      recommendationId: null,
+      targetAgentId: null,
+      targetHostname: null,
+      targetResource: null,
+      targetDisplay: 'Unavailable / Ambiguous Target',
+      parameters: {},
+      channelEpochs: [],
+      actionFingerprint: null,
+      hasSpecificTarget: false,
+      isAmbiguousOrMissing: true,
+      targetBindingSource: 'AUTHORITATIVE_BINDING',
+    };
+  }
+
+  const actionType = String(boundAction.action_type || '').trim().toUpperCase() || 'UNKNOWN';
+  const recommendationId = typeof boundAction.recommendation_id === 'string' && boundAction.recommendation_id.trim()
+    ? boundAction.recommendation_id.trim()
+    : null;
+  const targetAgentId = typeof boundAction.target_agent_id === 'string' && boundAction.target_agent_id.trim()
+    ? boundAction.target_agent_id.trim()
+    : null;
+  const targetKey = typeof boundAction.target_key === 'string' && boundAction.target_key.trim()
+    ? boundAction.target_key.trim()
+    : null;
+  const actionFingerprint = typeof boundAction.action_fingerprint === 'string' && boundAction.action_fingerprint.trim()
+    ? boundAction.action_fingerprint.trim()
+    : null;
+  const parameters = boundAction.canonical_params && typeof boundAction.canonical_params === 'object'
+    ? boundAction.canonical_params
+    : {};
+  const channelEpochs = Array.isArray(boundAction.channel_epochs) ? boundAction.channel_epochs : [];
+
+  const hasValidKey = hasNonEmptyTargetKeyValue(targetKey);
+  const hasSpecificTarget = Boolean(
+    actionType !== 'UNKNOWN'
+    && recommendationId
+    && targetAgentId
+    && hasValidKey
+    && actionFingerprint
+  );
+
+  let targetDisplay = 'Unavailable / Ambiguous Target';
+  if (hasSpecificTarget) {
+    if (targetKey.startsWith('ip:')) {
+      const ipVal = targetKey.slice(3);
+      targetDisplay = `${ipVal} on ${targetAgentId}`;
+    } else if (targetKey.startsWith('host:')) {
+      targetDisplay = targetAgentId;
+    } else if (targetKey.startsWith('acct:')) {
+      targetDisplay = `${targetKey.slice(5)} on ${targetAgentId}`;
+    } else {
+      targetDisplay = `${targetKey} on ${targetAgentId}`;
+    }
+  }
+
+  return {
+    actionType,
+    recommendationId,
+    targetAgentId,
+    targetHostname: null,
+    targetResource: targetKey,
+    targetDisplay,
+    parameters,
+    channelEpochs,
+    actionFingerprint,
+    hasSpecificTarget,
+    isAmbiguousOrMissing: !hasSpecificTarget,
+    targetBindingSource: 'AUTHORITATIVE_BINDING',
+  };
+}
+
+export function resolveGovernanceActionTargets(governanceStatus) {
+  const boundActions = Array.isArray(governanceStatus?.authorized_actions)
+    ? governanceStatus.authorized_actions
+    : [];
+  if (boundActions.length > 0) {
+    return boundActions.map((act) => extractAuthoritativeActionTarget(act));
+  }
+  const recs = Array.isArray(governanceStatus?.recommendations)
+    ? governanceStatus.recommendations
+    : [];
+  return recs.map((rec) => extractRecommendationTarget(rec));
+}
+
 export function buildGovernanceApprovalPayload({
   decisionId,
   action = null,
