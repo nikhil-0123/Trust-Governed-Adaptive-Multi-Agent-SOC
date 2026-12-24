@@ -66,6 +66,7 @@ export function InvestigationPage({
     threatMemory: { matches: [], advisory_only: true, authorizes_response: false },
     threatGraph: { nodes: [], edges: [], stats: null, engine: null },
     hybridStatus: { fused_detections: [] },
+    threatCategories: { categories: [], apt_correlation: null },
     errors: {},
   });
   const [isLoading, setIsLoading] = useState(false);
@@ -98,7 +99,7 @@ export function InvestigationPage({
     setFeedbackStatus(null);
 
     try {
-      const [evRes, entRes, mitRes, assRes, anRes, govRes, tiRes, memRes, graphRes, hybRes] = await Promise.allSettled([
+      const [evRes, entRes, mitRes, assRes, anRes, govRes, tiRes, memRes, graphRes, hybRes, catRes] = await Promise.allSettled([
         api.getIncidentEvidence(incidentId, { signal: controller.signal }),
         api.getIncidentEntities(incidentId, { signal: controller.signal }),
         api.getIncidentMitre(incidentId, { signal: controller.signal }),
@@ -109,6 +110,7 @@ export function InvestigationPage({
         api.getIncidentThreatMemory(incidentId, 5, { signal: controller.signal }),
         api.getIncidentThreatGraph(incidentId, { signal: controller.signal }),
         api.getIncidentHybridStatus(incidentId, { signal: controller.signal }),
+        api.getIncidentThreatCategories(incidentId, { signal: controller.signal }),
       ]);
 
       if (controller.signal.aborted || reqId !== latestRequestIdRef.current) return;
@@ -134,6 +136,7 @@ export function InvestigationPage({
         threatMemory: extract(memRes, { matches: [], advisory_only: true, authorizes_response: false }, 'threatMemory'),
         threatGraph: extract(graphRes, { nodes: [], edges: [], stats: null, engine: null }, 'threatGraph'),
         hybridStatus: extract(hybRes, { fused_detections: [] }, 'hybridStatus'),
+        threatCategories: extract(catRes, { categories: [], apt_correlation: null }, 'threatCategories'),
         errors,
       });
 
@@ -329,6 +332,34 @@ export function InvestigationPage({
           {/* TAB 1: Evidence & Timeline */}
           {activeSubTab === 'evidence' && (
             <div className="space-y-6">
+              {Array.isArray(state.threatCategories?.categories) && state.threatCategories.categories.length > 0 && (
+                <div className="bg-soc-card border border-soc-border rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-soc-textMain">
+                      Observed Threat Categories
+                    </h3>
+                    {state.threatCategories.apt_correlation?.apt_detected && (
+                      <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-rose-950/60 text-rose-300 border border-rose-700/60">
+                        APT MULTI-STAGE CORRELATION ({state.threatCategories.apt_correlation.distinct_stage_count} stages)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {state.threatCategories.categories.map((cat) => (
+                      <span
+                        key={cat.category}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-mono border ${
+                          cat.verified_detection_count > 0
+                            ? 'bg-cyan-950/40 text-cyan-300 border-cyan-700/50'
+                            : 'bg-amber-950/40 text-amber-300 border-amber-700/50'
+                        }`}
+                      >
+                        {cat.category} · {cat.verified_detection_count > 0 ? `${cat.verified_detection_count} verified` : `${cat.indicator_only_count} indicator-only`}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
               {Array.isArray(state.hybridStatus?.fused_detections) &&
                 state.hybridStatus.fused_detections.some((d) => d?.ml_corroboration || (d?.combined_mode && d.combined_mode !== 'RULE_ONLY')) && (
                   <div className="bg-soc-card border border-soc-border rounded-xl p-4 space-y-3">
@@ -402,7 +433,7 @@ export function InvestigationPage({
               <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-4">
                 <SectionHeader
                   title="Durable Evidence Timeline"
-                  subtitle="Sorted deterministically by original observation timestamp, then detection_event_id (not arrival order)."
+                  subtitle="Sorted by observation timestamp."
                   count={sortedEvidence.length}
                   icon={Clock}
                 />

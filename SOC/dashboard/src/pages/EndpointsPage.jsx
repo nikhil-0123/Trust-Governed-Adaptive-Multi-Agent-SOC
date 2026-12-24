@@ -327,7 +327,7 @@ export function EndpointsPage({
     <div className="space-y-6">
       <PageHeader
         title="Endpoint Management"
-        subtitle="Heartbeat-registered Windows and Ubuntu agents (reusing shared application polling; zero N+1 evidence fan-out)."
+        subtitle="Heartbeat-registered Windows and Ubuntu agents."
         actions={
           <div className="flex items-center gap-2">
             {offlineCount > 0 && (

@@ -24,7 +24,6 @@ import { LoadingSkeleton } from '../components/common/LoadingSkeleton';
 import { ErrorState } from '../components/common/ErrorState';
 import { EmptyState } from '../components/common/EmptyState';
 import { Timestamp } from '../components/common/Timestamp';
-import { ResponseSafetyNotice } from '../components/common/ArchitectureNotices';
 import { isAutoApprovedPolicy } from '../utils/governanceState';
 import {
   INCIDENT_WINDOW_LIMIT,
@@ -114,8 +113,6 @@ export function OverviewPage({
           ) : null
         }
       />
-
-      <ResponseSafetyNotice />
 
       {/* Operational Summary KPI Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">

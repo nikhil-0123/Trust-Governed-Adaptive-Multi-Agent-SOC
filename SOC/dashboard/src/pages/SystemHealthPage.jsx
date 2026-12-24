@@ -194,7 +194,7 @@ export function SystemHealthPage({
     <div className="space-y-6">
       <PageHeader
         title="System Health & Diagnostics"
-        subtitle="Independent service status aggregated via Promise.allSettled. Partial failures never mask missing telemetry."
+        subtitle="Live service diagnostics; partial failures never mask missing telemetry."
         badges={<StatusBadge status={overallPosture} domainMap={HEALTH_DOMAIN_MAP} />}
         actions={
           <div className="flex items-center gap-2">

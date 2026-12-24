@@ -653,6 +653,14 @@ export const api = {
     return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/hybrid-status`, options);
   },
 
+  async getThreatCategories(options = {}) {
+    return await request('/api/v1/threat-categories', options);
+  },
+
+  async getIncidentThreatCategories(incidentId, options = {}) {
+    return await request(`/api/v1/incidents/${encodeURIComponent(incidentId)}/threat-categories`, options);
+  },
+
   async getManagerHealth(options = {}) {
     return await request('/api/v1/manager/health', options);
   },

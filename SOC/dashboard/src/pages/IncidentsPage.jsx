@@ -189,7 +189,7 @@ export function IncidentsPage({
     <div className="space-y-5">
       <PageHeader
         title="Incident Queue"
-        subtitle="Client-side filtering and pagination over the bounded backend incident window (zero per-incident list fan-out)."
+        subtitle="Filter and paginate the active incident window."
         badges={
           <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-soc-panel text-soc-textSecondary border border-soc-border tabular-nums">
             {filteredIncidents.length} matching / {windowMeta.returnedCount} returned

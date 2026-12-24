@@ -24,11 +24,20 @@ export function MitrePage({
   const [filterQuery, setFilterQuery] = useState('');
   const [tiState, setTiState] = useState({ loading: false, iocs: [], error: null, statusMsg: null });
   const [memState, setMemState] = useState({ loading: false, entries: [], error: null });
+  const [catState, setCatState] = useState({ categories: [], error: null });
   const [stixInput, setStixInput] = useState('');
   const [isTiBusy, setIsTiBusy] = useState(false);
   const abortRef = useRef(null);
   const techniqueDialogRef = useRef(null);
   const techniqueCloseBtnRef = useRef(null);
+
+  useEffect(() => {
+    api.getThreatCategories().then((res) => {
+      setCatState({ categories: Array.isArray(res?.categories) ? res.categories : [], error: null });
+    }).catch((err) => {
+      setCatState({ categories: [], error: err?.message || 'Unavailable' });
+    });
+  }, []);
 
   const loadThreatIntel = useCallback(async () => {
     setTiState((prev) => ({ ...prev, loading: true, error: null }));
@@ -478,6 +487,38 @@ export function MitrePage({
                 >
                   Invalidate
                 </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 18 Approved Threat Categories Coverage Matrix */}
+      <div className="p-5 rounded-xl bg-soc-card border border-soc-border space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div>
+            <h3 className="text-sm font-semibold text-soc-textMain">18 Approved Cyber Threat Categories</h3>
+            <p className="text-xs text-soc-textMuted">Endpoint rules, ML shadow/hybrid provenance, multi-stage APT correlation, and AI/ML security guards.</p>
+          </div>
+          <span className="px-2 py-0.5 rounded text-[11px] font-mono bg-soc-panel border border-soc-border text-soc-textSecondary">
+            {catState.categories.length} categories
+          </span>
+        </div>
+        {catState.categories.length > 0 && (
+          <div className="max-h-72 overflow-y-auto space-y-1.5 text-xs">
+            {catState.categories.map((c) => (
+              <div key={c.id} className="p-2.5 rounded-lg bg-soc-panel border border-soc-border flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <span className="font-semibold text-soc-textMain">{c.id}. {c.category}</span>
+                  <span className="text-soc-textMuted ml-2 font-mono text-[11px]">[{(c.supported_os || []).join(', ')}]</span>
+                  <div className="text-[11px] text-soc-textMuted truncate">{c.limitations}</div>
+                </div>
+                <div className="flex items-center gap-2 font-mono text-[11px] shrink-0">
+                  <span className="text-cyan-400">{(c.mitre_techniques || []).join(', ') || 'AI/ML Guard'}</span>
+                  <span className={`px-2 py-0.5 rounded border ${c.status === 'IMPLEMENTED_TEST_VERIFIED' ? 'border-emerald-500/40 text-emerald-300' : 'border-amber-500/40 text-amber-300'}`}>
+                    {c.status}
+                  </span>
+                </div>
               </div>
             ))}
           </div>
