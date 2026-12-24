@@ -223,6 +223,15 @@ class ShadowMLScorer:
                 if permitted == "disabled":
                     continue
                 try:
+                    from app.ai_security import inspect_ml_data_poisoning
+                    dp_check = inspect_ml_data_poisoning(manifest_path=Path(rec["manifest_path"]))
+                    if dp_check.get("poisoning_indicator_detected"):
+                        anomalies = dp_check.get("anomalies") or []
+                        tag = " (SHA-256 mismatch)" if any(a.get("type") == "ARTIFACT_HASH_TAMPERED" for a in anomalies) else ""
+                        err_msg = f"model_poisoning_check_failed:{key}:{anomalies}{tag}"
+                        self.load_errors.append(err_msg)
+                        logger.warning(f"Shadow model skipped due to manifest/artifact integrity guard ({key}): {anomalies}")
+                        continue
                     loaded = registry.load_verified_model(
                         Path(rec["manifest_path"]),
                         expected_os=rec.get("os"),
@@ -1942,6 +1951,19 @@ def compute_soc_drift_summary(
             "limitation": "Conditional on analyst-selected adjudications; does not independently prove concept drift.",
         }
 
+    # 7b. Data poisoning / label-shift guard on qualified feedback vs baseline
+    from app.ai_security import inspect_ml_data_poisoning
+    fb_label_counts: Dict[str, int] = {}
+    for _fb in qualified_fb:
+        lbl = str(int(_fb["confirmed_label"]))
+        fb_label_counts[lbl] = fb_label_counts.get(lbl, 0) + 1
+    ref_label_counts = baseline_obj.get("label_counts") if isinstance(baseline_obj, dict) else None
+    data_poisoning_guard = inspect_ml_data_poisoning(
+        label_counts=fb_label_counts or None,
+        reference_label_counts=ref_label_counts if isinstance(ref_label_counts, dict) else None,
+        total_rows=qualified_feedback_count,
+    )
+
     # 8. Overall drift review policy & repeated-window deduplication
     w6c_reasons = list(summary.get("trigger_reasons") or [])
     if baseline_status in ("BASELINE_UNAVAILABLE", "BASELINE_INCOMPATIBLE") and not rows:
@@ -2054,6 +2076,7 @@ def compute_soc_drift_summary(
             "detector_alert_rates": alert_rates,
             "model_score_drift": model_score_drift,
             "concept_drift": concept_drift,
+            "data_poisoning_guard": data_poisoning_guard,
             "review_deduplication": {
                 "window_hash": window_hash,
                 "is_duplicate_window_evaluation": is_dup_window,

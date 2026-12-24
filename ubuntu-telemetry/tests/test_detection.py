@@ -532,8 +532,8 @@ class TestUbuntuWP00RuleHardening(unittest.TestCase):
         finally:
             settings_mod.config = orig_cfg
 
-        ssh_c, sudo_c, proc_c, net_c = engine_custom.rules
-        ssh_d, sudo_d, proc_d, net_d = engine_default.rules
+        ssh_c, sudo_c, proc_c, net_c = engine_custom.rules[:4]
+        ssh_d, sudo_d, proc_d, net_d = engine_default.rules[:4]
 
         # All 7 config attributes consumed by runtime detector instances
         for rule_c in (ssh_c, sudo_c):

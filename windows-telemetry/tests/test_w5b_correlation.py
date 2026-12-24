@@ -295,7 +295,7 @@ class TestW5BStatefulCorrelation(unittest.TestCase):
 
         # Engine integration + ImportantEventFilter check
         engine = DetectionEngine(self.logger, detector_version="1.1.0", ml_mode="disabled")
-        self.assertEqual(len(engine.rules), 15)
+        self.assertEqual(len(engine.rules), 22)
         self.assertTrue(ImportantEventFilter.should_forward({"severity": "high", "confidence": 0.85}))
         self.assertFalse(ImportantEventFilter.should_forward({"severity": "medium", "confidence": 0.78}))
 

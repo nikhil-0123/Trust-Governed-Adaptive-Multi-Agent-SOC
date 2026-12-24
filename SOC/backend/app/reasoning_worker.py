@@ -331,7 +331,7 @@ class ReasoningWorker(threading.Thread):
             from app.ml_shadow import fuse_rule_and_ml_detection
             hyb_rows = conn.execute(
                 """
-                SELECT e.detection_event_id, e.detection_type, e.os, e.data
+                SELECT e.detection_event_id, e.data
                 FROM incident_evidence ie
                 JOIN events e ON ie.detection_event_id = e.detection_event_id
                 WHERE ie.incident_id = ? LIMIT 25
@@ -347,14 +347,20 @@ class ReasoningWorker(threading.Thread):
                     "FROM ml_shadow_scores WHERE detection_event_id = ? ORDER BY created_at DESC LIMIT 1",
                     (eid,),
                 ).fetchone()
-                ev_payload = {}
+                ev_data: Dict[str, Any] = {}
                 try:
-                    ev_payload = json.loads(hr["data"]).get("evidence") or {}
+                    ev_data = json.loads(hr["data"]) if hr["data"] else {}
                 except Exception:
-                    ev_payload = {}
+                    ev_data = {}
+                ev_payload = ev_data.get("evidence") if isinstance(ev_data.get("evidence"), dict) else {}
                 fused_list.append(
                     fuse_rule_and_ml_detection(
-                        {"detection_event_id": eid, "detection_type": hr["detection_type"], "os": hr["os"], "evidence": ev_payload},
+                        {
+                            "detection_event_id": eid,
+                            "detection_type": ev_data.get("detection_type"),
+                            "os": ev_data.get("os"),
+                            "evidence": ev_payload,
+                        },
                         dict(ml_r) if ml_r else None,
                     )
                 )
@@ -410,6 +416,27 @@ class ReasoningWorker(threading.Thread):
             FROM threat_context WHERE incident_id = ?
         """, (incident_id,))
         auth_mitre = [dict(r) for r in cursor.fetchall()]
+
+        # W36+: Multi-stage APT correlation & indirect prompt-injection sanitization before LLM reasoning
+        try:
+            from app.apt_correlation import evaluate_apt_multi_stage_correlation
+            incident_context["apt_correlation"] = evaluate_apt_multi_stage_correlation(conn, incident_id)
+        except Exception as exc:
+            logger.debug(f"APT multi-stage correlation skipped for {incident_id}: {exc}")
+
+        try:
+            from app.ai_security import scan_incident_for_prompt_injection
+            pi_res = scan_incident_for_prompt_injection(evidence_list, incident_context.get("threat_intel_matches"))
+            evidence_list = pi_res["sanitized_evidence"]
+            if "threat_intel_matches" in incident_context:
+                incident_context["threat_intel_matches"] = pi_res["sanitized_threat_intel"]
+            incident_context["prompt_injection_guard"] = {
+                "prompt_injection_detected": pi_res["prompt_injection_detected"],
+                "finding_count": pi_res["finding_count"],
+                "findings": pi_res["findings"],
+            }
+        except Exception as exc:
+            logger.debug(f"Prompt injection scan skipped for {incident_id}: {exc}")
 
         # ==== STAGES 1–3: LangGraph StateGraph (or sequential compatibility fallback) ====
         analysis_id = str(uuid.uuid4())

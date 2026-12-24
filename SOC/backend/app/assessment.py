@@ -567,7 +567,7 @@ class AssessmentEngine:
             from app.ml_shadow import fuse_rule_and_ml_detection
             ev_h_rows = conn.execute(
                 """
-                SELECT e.detection_event_id, e.detection_type, e.os, e.data
+                SELECT e.detection_event_id, e.data
                 FROM incident_evidence ie
                 JOIN events e ON ie.detection_event_id = e.detection_event_id
                 WHERE ie.incident_id = ?
@@ -584,13 +584,19 @@ class AssessmentEngine:
                     "FROM ml_shadow_scores WHERE detection_event_id = ? ORDER BY created_at DESC LIMIT 1",
                     (eid,),
                 ).fetchone()
-                ev_payload = {}
+                ev_data: Dict[str, Any] = {}
                 try:
-                    ev_payload = json.loads(ehr["data"]).get("evidence") or {}
+                    ev_data = json.loads(ehr["data"]) if ehr["data"] else {}
                 except Exception:
-                    ev_payload = {}
+                    ev_data = {}
+                ev_payload = ev_data.get("evidence") if isinstance(ev_data.get("evidence"), dict) else {}
                 fused = fuse_rule_and_ml_detection(
-                    {"detection_event_id": eid, "detection_type": ehr["detection_type"], "os": ehr["os"], "evidence": ev_payload},
+                    {
+                        "detection_event_id": eid,
+                        "detection_type": ev_data.get("detection_type"),
+                        "os": ev_data.get("os"),
+                        "evidence": ev_payload,
+                    },
                     dict(ml_r) if ml_r else None,
                 )
                 m = str(fused["combined_mode"])

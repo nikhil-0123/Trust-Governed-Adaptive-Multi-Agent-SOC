@@ -2043,6 +2043,12 @@ class WindowsEventCollector:
                     ("PrivilegeList", "privilege_list"),
                     ("CreationUtcTime", "process_creation_time"),
                     ("UtcTime", "utc_time"),
+                    ("SourceImage", "source_image"),
+                    ("TargetImage", "target_image"),
+                    ("GrantedAccess", "granted_access"),
+                    ("SourceProcessId", "source_process_id"),
+                    ("TargetProcessId", "target_process_id"),
+                    ("CallTrace", "call_trace"),
                 ]:
                     v = data_dict.get(tag)
                     if v and v.strip() and v.strip() != "-" and field not in event_data:

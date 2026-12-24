@@ -148,6 +148,111 @@
       "technique_id": "T1082",
       "technique_name": "System Information Discovery",
       "tactic": "Discovery"
+    },
+    {
+      "mapping_rule_id": "rule_phishing_windows",
+      "detection_type": "windows_phishing_indicator",
+      "technique_id": "T1566",
+      "technique_name": "Phishing",
+      "tactic": "Initial Access"
+    },
+    {
+      "mapping_rule_id": "rule_cred_theft_windows",
+      "detection_type": "windows_credential_theft",
+      "technique_id": "T1003",
+      "technique_name": "OS Credential Dumping",
+      "tactic": "Credential Access"
+    },
+    {
+      "mapping_rule_id": "rule_lateral_windows",
+      "detection_type": "windows_lateral_movement",
+      "technique_id": "T1021",
+      "technique_name": "Remote Services",
+      "tactic": "Lateral Movement"
+    },
+    {
+      "mapping_rule_id": "rule_exfil_windows",
+      "detection_type": "windows_data_exfiltration",
+      "technique_id": "T1048",
+      "technique_name": "Exfiltration Over Alternative Protocol",
+      "tactic": "Exfiltration"
+    },
+    {
+      "mapping_rule_id": "rule_dos_windows",
+      "detection_type": "windows_dos_activity",
+      "technique_id": "T1498",
+      "technique_name": "Network Denial of Service",
+      "tactic": "Impact"
+    },
+    {
+      "mapping_rule_id": "rule_supply_chain_windows",
+      "detection_type": "windows_supply_chain_indicator",
+      "technique_id": "T1195.002",
+      "technique_name": "Supply Chain Compromise: Compromise Software Supply Chain",
+      "tactic": "Initial Access"
+    },
+    {
+      "mapping_rule_id": "rule_insider_windows",
+      "detection_type": "windows_insider_threat",
+      "technique_id": "T1078",
+      "technique_name": "Valid Accounts",
+      "tactic": "Defense Evasion"
+    },
+    {
+      "mapping_rule_id": "rule_cred_theft_ubuntu",
+      "detection_type": "linux_credential_theft",
+      "technique_id": "T1003.008",
+      "technique_name": "OS Credential Dumping: /etc/passwd and /etc/shadow",
+      "tactic": "Credential Access"
+    },
+    {
+      "mapping_rule_id": "rule_lateral_ubuntu",
+      "detection_type": "linux_lateral_movement",
+      "technique_id": "T1021.004",
+      "technique_name": "Remote Services: SSH",
+      "tactic": "Lateral Movement"
+    },
+    {
+      "mapping_rule_id": "rule_persistence_ubuntu",
+      "detection_type": "linux_persistence",
+      "technique_id": "T1053.003",
+      "technique_name": "Scheduled Task/Job: Cron",
+      "tactic": "Persistence"
+    },
+    {
+      "mapping_rule_id": "rule_evasion_ubuntu",
+      "detection_type": "linux_defense_evasion",
+      "technique_id": "T1070.002",
+      "technique_name": "Indicator Removal: Clear Linux or Mac System Logs",
+      "tactic": "Defense Evasion"
+    },
+    {
+      "mapping_rule_id": "rule_exfil_ubuntu",
+      "detection_type": "linux_data_exfiltration",
+      "technique_id": "T1048",
+      "technique_name": "Exfiltration Over Alternative Protocol",
+      "tactic": "Exfiltration"
+    },
+    {
+      "mapping_rule_id": "rule_dos_ubuntu",
+      "detection_type": "linux_dos_activity",
+      "technique_id": "T1498",
+      "technique_name": "Network Denial of Service",
+      "tactic": "Impact"
+    },
+    {
+      "mapping_rule_id": "rule_supply_chain_ubuntu",
+      "detection_type": "linux_supply_chain_indicator",
+      "technique_id": "T1195.002",
+      "technique_name": "Supply Chain Compromise: Compromise Software Supply Chain",
+      "tactic": "Initial Access"
+    },
+    {
+      "mapping_rule_id": "rule_ransomware_ubuntu",
+      "detection_type": "linux_ransomware_indicator",
+      "technique_id": "T1486",
+      "technique_name": "Data Encrypted for Impact",
+      "tactic": "Impact"
     }
   ],
   "techniques": [

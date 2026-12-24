@@ -3127,6 +3127,20 @@ def post_ml_registry_promote(
     from ml.native_ml.registry import LifecycleState
     reg = _get_configured_ml_registry()
     try:
+        from pathlib import Path
+        from app.ai_security import inspect_ml_data_poisoning
+        for mrec in reg.list_models():
+            if (
+                str(mrec.get("model_id") or "") == payload.model_id
+                and str(mrec.get("model_version") or "") == payload.model_version
+                and mrec.get("manifest_path")
+            ):
+                dp_res = inspect_ml_data_poisoning(manifest_path=Path(str(mrec["manifest_path"])))
+                if dp_res.get("poisoning_indicator_detected"):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Data poisoning / manifest integrity guard blocked promotion: {dp_res.get('anomalies')}",
+                    )
         t_state = LifecycleState(payload.target_state.strip().upper())
         exp_state = (
             LifecycleState(payload.expected_current_state.strip().upper())
@@ -3147,6 +3161,8 @@ def post_ml_registry_promote(
             operation_id=payload.operation_id,
             activate_operational=payload.activate_operational,
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         msg = str(exc)
         if "Stale" in msg or "Duplicate" in msg or "Conflicting" in msg:
@@ -3576,7 +3592,7 @@ def get_incident_hybrid_status(
 
     rows = db.execute(
         """
-        SELECT e.detection_event_id, e.detection_type, e.os, e.data
+        SELECT e.detection_event_id, e.data
         FROM incident_evidence ie
         JOIN events e ON ie.detection_event_id = e.detection_event_id
         WHERE ie.incident_id = ?
@@ -3596,15 +3612,39 @@ def get_incident_hybrid_status(
             """,
             (ev_id,),
         ).fetchone()
-        ev_payload = {}
+        ev_data: Dict[str, Any] = {}
         try:
-            ev_payload = json.loads(r["data"]).get("evidence") or {}
+            ev_data = json.loads(r["data"]) if r["data"] else {}
         except Exception:
-            ev_payload = {}
+            ev_data = {}
+        ev_payload = ev_data.get("evidence") if isinstance(ev_data.get("evidence"), dict) else {}
         fused.append(
             fuse_rule_and_ml_detection(
-                {"detection_event_id": ev_id, "detection_type": r["detection_type"], "os": r["os"], "evidence": ev_payload},
+                {
+                    "detection_event_id": ev_id,
+                    "detection_type": ev_data.get("detection_type"),
+                    "os": ev_data.get("os"),
+                    "evidence": ev_payload,
+                },
                 dict(ml_row) if ml_row else None,
             )
         )
     return {"incident_id": incident_id, "fused_detections": fused}
+
+
+@app.get("/api/v1/threat-categories")
+def list_approved_threat_categories(
+    principal: str = Depends(verify_operator_or_admin_token),
+):
+    from app.threat_categories import APPROVED_THREAT_CATEGORIES
+    return {"total": len(APPROVED_THREAT_CATEGORIES), "categories": APPROVED_THREAT_CATEGORIES}
+
+
+@app.get("/api/v1/incidents/{incident_id}/threat-categories")
+def get_incident_threat_categories(
+    incident_id: str,
+    principal: str = Depends(verify_operator_or_admin_token),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    from app.threat_categories import classify_incident_threat_categories
+    return classify_incident_threat_categories(db, incident_id)

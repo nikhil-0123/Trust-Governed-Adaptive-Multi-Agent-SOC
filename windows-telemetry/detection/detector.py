@@ -23,6 +23,15 @@ from .correlation import (
     DnsFailureBurstRule,
     parse_event_timestamp_utc,
 )
+from .threat_expansion_rules import (
+    WindowsPhishingRule,
+    WindowsCredentialTheftRule,
+    WindowsLateralMovementRule,
+    WindowsDataExfiltrationRule,
+    WindowsDosFloodRule,
+    WindowsSupplyChainRule,
+    WindowsInsiderThreatRule,
+)
 from .manifest import build_detector_revision_manifest, compute_detector_revision_hash
 from .xgboost_detector import XGBoostDetector, ModelNotAvailableError
 
@@ -43,6 +52,12 @@ class ProcessAlertDeduplicator:
         "windows_defense_evasion",
         "windows_persistence_execution",
         "windows_suspicious_process_relationship",
+        "windows_phishing_indicator",
+        "windows_credential_theft",
+        "windows_lateral_movement",
+        "windows_data_exfiltration",
+        "windows_supply_chain_indicator",
+        "windows_insider_threat",
     })
 
     def __init__(
@@ -241,6 +256,13 @@ class DetectionEngine:
             ProcessNetworkCorrelationRule(detector_version=self.detector_version),
             DiscoveryBurstRule(detector_version=self.detector_version),
             DnsFailureBurstRule(detector_version=self.detector_version),
+            WindowsPhishingRule(detector_version=self.detector_version),
+            WindowsCredentialTheftRule(detector_version=self.detector_version),
+            WindowsLateralMovementRule(detector_version=self.detector_version),
+            WindowsDataExfiltrationRule(detector_version=self.detector_version),
+            WindowsDosFloodRule(detector_version=self.detector_version),
+            WindowsSupplyChainRule(detector_version=self.detector_version),
+            WindowsInsiderThreatRule(detector_version=self.detector_version),
         ]
         self.process_deduplicator = ProcessAlertDeduplicator()
         self.ml_detector = XGBoostDetector(

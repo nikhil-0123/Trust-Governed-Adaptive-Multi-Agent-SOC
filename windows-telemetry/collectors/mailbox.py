@@ -160,7 +160,15 @@ class TransitionMailbox:
                 f.flush()
                 os.fsync(f.fileno())
             try:
-                os.link(temp_file, target_file)
+                if os.name == "nt":
+                    # On Windows, os.rename() uses MoveFileExW without REPLACE_EXISTING,
+                    # atomically failing with FileExistsError if target_file exists without
+                    # requiring CreateHardLinkW (os.link) which raises WinError 5 under restricted ACLs.
+                    os.rename(temp_file, target_file)
+                    moved_directly = True
+                else:
+                    os.link(temp_file, target_file)
+                    moved_directly = False
             except FileExistsError:
                 try:
                     with open(target_file, "r", encoding="utf-8") as existing:
@@ -175,7 +183,8 @@ class TransitionMailbox:
                     raise ValueError(f"Invalid existing transition envelope for {transition_id}")
                 os.remove(temp_file)
             else:
-                os.remove(temp_file)
+                if not moved_directly:
+                    os.remove(temp_file)
             self.logger.info(f"Published transition envelope {transition_id} to {target_file}")
             return transition_id
         except Exception as e:

@@ -7,6 +7,16 @@ from .rules import (
     LinuxSuspiciousProcessRule,
     LinuxSuspiciousSudoRule,
 )
+from .threat_expansion_rules import (
+    LinuxCredentialTheftRule,
+    LinuxLateralMovementRule,
+    LinuxPersistenceRule,
+    LinuxDefenseEvasionRule,
+    LinuxDataExfiltrationRule,
+    LinuxDosFloodRule,
+    LinuxSupplyChainRule,
+    LinuxRansomwareRule,
+)
 
 class DetectionEngine:
     """
@@ -20,6 +30,14 @@ class DetectionEngine:
             LinuxSuspiciousSudoRule(),
             LinuxSuspiciousProcessRule(),
             LinuxSuspiciousNetworkRule(),
+            LinuxCredentialTheftRule(),
+            LinuxLateralMovementRule(),
+            LinuxPersistenceRule(),
+            LinuxDefenseEvasionRule(),
+            LinuxDataExfiltrationRule(),
+            LinuxDosFloodRule(),
+            LinuxSupplyChainRule(),
+            LinuxRansomwareRule(),
         ]
 
     def process_event(self, normalized_event: Dict[str, Any]) -> List[DetectionResult]:

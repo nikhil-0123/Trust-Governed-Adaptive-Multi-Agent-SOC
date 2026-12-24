@@ -222,13 +222,15 @@ class WindowsEventNormalizer:
             and not has_non_sysmon_provider
         )
 
-        if is_sysmon and win_event_id in (1, 3, 22):
+        if is_sysmon and win_event_id in (1, 3, 10, 22):
             evidence["sysmon_event_id"] = win_event_id
 
         # Copy Sysmon/Process/Network/DNS/Account/Privilege baseline evidence fields if present
         for fld in (
             "parent_command_line", "parent_user", "process_guid", "parent_process_guid",
             "integrity_level", "current_directory", "user",
+            "source_image", "target_image", "granted_access",
+            "source_process_id", "target_process_id", "call_trace",
             "hashes", "hashes_parsed", "sha256", "md5", "sha1", "imphash",
             "original_file_name", "file_version", "description", "product", "company",
             "terminal_session_id", "logon_guid", "logon_id", "subject_logon_id", "target_logon_id",
@@ -373,6 +375,8 @@ class WindowsEventNormalizer:
             event_type = "windows_process_event"
         elif is_sysmon and win_event_id == 3:
             event_type = "windows_network_event"
+        elif is_sysmon and win_event_id == 10:
+            event_type = "windows_process_access_event"
         elif is_sysmon and win_event_id == 22:
             event_type = "windows_dns_event"
         else:
