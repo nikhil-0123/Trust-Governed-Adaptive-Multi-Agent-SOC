@@ -176,13 +176,8 @@ Every event is normalized strictly against `docs/contracts/normalized_event_cont
 - **Current Detector Version**: `1.1.0` (frozen in Phase 2.4).
 - **SemVer Compatibility Policy**:
   - In `PRODUCTION` mode, the pipeline strictly validates and requires detector version `1.1.0`. Incompatible historical versions (e.g. `1.0.0`) are rejected during startup.
-- **Active Built-in Rule Set**:
-  1. `windows_reconnaissance`: Detects system information discovery (`whoami`, `systeminfo`, `net user`, `nltest`, `ipconfig /all`).
-  2. `windows_user_discovery`: Detects Active Directory / local user enumeration (`net user`, `net group`).
-  3. `windows_bruteforce_rule`: Correlates repeated 4625 logon failures within temporal sliding window.
-  4. `windows_powershell_execution`: Detects encoded, bypassed, or obfuscated PowerShell commands (`-enc`, `-ExecutionPolicy Bypass`).
-  5. `windows_lolbin_download`: Detects Living-off-the-Land binaries downloading payloads (`certutil -urlcache`, `bitsadmin /transfer`).
-  6. `windows_defense_evasion`: Detects service stopping, security tool tampering, or event log clearing.
+- **Active Built-in Rule Set & Local ML**:
+  The `DetectionEngine` runs **22 rules** (15 baseline rules covering reconnaissance, brute force, PowerShell, LOLBins, defense evasion, Sysmon network/DNS, plus 7 expansion rules covering the 18 approved threat categories including Sysmon Event 10 process access). In addition, `WindowsLocalMLEngine` runs endpoint-local Isolation Forest and XGBoost inference in **shadow-only** mode when configured via `WINDOWS_LOCAL_IFOREST_MANIFEST` and `WINDOWS_LOCAL_XGB_MANIFEST` (logging to `ml_local_shadow.jsonl` with routine ML vector transport disabled by default).
 
 ---
 
@@ -197,7 +192,7 @@ Every event is normalized strictly against `docs/contracts/normalized_event_cont
    - Dedicated authentication backoff on 401/403 responses.
    - HTTP 409 conflict preservation: conflicting payloads are moved to an audit table and never retransmitted destructively.
 5. **Disk Watermark Protection**:
-   - Checks available disk space prior to batch ingestion. If free space is below `WINDOWS_OUTBOX_DISK_WATERMARK_MB` (default: 500 MB), collection pauses safely until space is cleared or outbox is drained.
+   - Checks available disk space prior to batch ingestion. If free space is below `OUTBOX_DISK_WATERMARK_MB` (default: 500 MB), collection pauses safely until space is cleared or outbox is drained.
 
 ---
 
@@ -253,9 +248,10 @@ The endpoint includes `WindowsResponseExecutor` supporting governed mitigation a
    WINDOWS_EVENT_BATCH_SIZE="100"
    WINDOWS_EVENT_POLL_INTERVAL_SECONDS="5"
 
-   # Transport Settings
+   # Transport Settings (replace placeholders; never use dev-token-123 in DEMONSTRATION)
    SOC_API_URL="http://127.0.0.1:8000/api/v1/detection-events"
-   SOC_AGENT_API_TOKEN="dev-token-123"
+   SOC_API_TOKEN="<replace-with-endpoint-token>"
+   SOC_AGENT_API_TOKEN="<replace-with-distinct-agent-token>"
    WINDOWS_DETECTOR_VERSION="1.1.0"
    ```
 

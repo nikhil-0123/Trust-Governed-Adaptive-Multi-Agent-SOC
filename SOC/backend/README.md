@@ -15,25 +15,33 @@ This backend implements the first entry point for the Central SOC: receiving `De
 The endpoint uses a durable local outbox with at-least-once delivery semantics. It expects a definitive HTTP 200/201 ACK from this backend before marking an event as delivered.
 
 ### Configuration
-Configure using environment variables:
-- `SOC_API_TOKEN`: Bearer token for endpoint authentication.
-- `SOC_DB_PATH`: Path to SQLite database file.
-
-See `.env.example` for details.
+Configure using environment variables (see `SOC/backend/.env.example` for the full template):
+- `EXECUTION_MODE`: `DEMONSTRATION` (recommended for isolated live demos), `SIMULATION`, `TEST`, or `PRODUCTION`.
+- `SOC_REAL_CONTAINMENT_ENABLED`: `false` by default (never enable during development).
+- `SOC_API_TOKEN`, `SOC_ADMIN_API_TOKEN`, `SOC_AGENT_API_TOKENS`: Distinct Bearer credentials (default dev tokens like `dev-token-123` are rejected in `DEMONSTRATION` mode).
+- `SOC_DB_PATH`: SQLite database path (must be isolated and non-default in `DEMONSTRATION` mode).
+- `TGAM_USE_POSTGRES_PRIMARY` & `TGAM_DATABASE_URL`: Optional PostgreSQL + pgvector primary backend.
+- `TGAM_REASONING_PROVIDER` (`mock` or `ollama`), `OLLAMA_BASE_URL`, `OLLAMA_MODEL` (`qwen3:4b`): Multi-agent LangGraph reasoning and deterministic semantic verification.
+- `SOC_ML_MODE` (`shadow`) & `SOC_ML_REGISTRY_DIR`: Shadow ML scoring and registry governance.
+- `TAXII_COLLECTION_URL` & `TAXII_API_TOKEN`: Optional Threat Intelligence TAXII 2.1 feed.
 
 ### How to Run Local Integration Test
-1. Start the central SOC backend:
+1. Configure `SOC/backend/.env` from `SOC/backend/.env.example` with non-default tokens and an isolated `SOC_DB_PATH`.
+2. Start the central SOC backend:
    ```bash
    cd SOC/backend
    uvicorn app.main:app --host 127.0.0.1 --port 8000
    ```
-2. In another terminal, trigger the Windows Telemetry pipeline:
-   ```bash
-   cd windows-telemetry
-   $env:SOC_API_TOKEN="dev-token-123"
-   python main.py
-   ```
-3. Observe the outbox logs indicating successful delivery.
+3. In another terminal, configure `windows-telemetry/.env` (or `ubuntu-telemetry/.env`) with matching credentials and run `python main.py`.
+4. Observe the outbox and backend logs indicating authenticated delivery, fusion, MITRE enrichment, assessment, reasoning, and governance.
+
+## Complete Central SOC Pipeline (Beyond Step 7)
+In addition to Step 6 ingestion and Step 7 fusion, the backend executes:
+- **MITRE Enrichment (`MitreWorker`)**: Maps detections to MITRE ATT&CK tactics/techniques.
+- **Threat Intelligence & Threat Memory**: IOC matching (with optional TAXII 2.1 refresh) and semantic/vector incident memory retrieval (with pgvector support on PostgreSQL).
+- **Dual-Axis Assessment (`AssessmentWorker`)**: Computes bounded `Trust = f(E, V, R, H)` and `Risk = f(S, A, I, C)` with adaptive detector reliability and post-verification reassessment.
+- **Multi-Agent Reasoning (`ReasoningWorker`)**: LangGraph 3-node workflow (Analysis, Verification, Synthesis) with deterministic evidence verification and prompt-injection/data-poisoning guards.
+- **Governance & Response Bridge (`GovernanceWorker`)**: Append-only `governance_decisions` (`AUTO_APPROVE`, `HUMAN_APPROVAL`, `HOLD`, `REJECT`), authoritative target binding, unique action leases, endpoint command delivery, verification, and rollback (`w4_rollback_v1`).
 
 ## Step 7 Architecture (Evidence Fusion Engine)
 

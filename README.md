@@ -66,12 +66,13 @@ Real-Time Fleet Heatmap & Audit Verification
 
 | Directory | Subsystem | Description |
 | :--- | :--- | :--- |
-| **`SOC/backend/`** | Central SOC Server | FastAPI application hosting ingestion APIs, database persistence, and autonomous multi-agent workers (`FusionWorker`, `MitreWorker`, `AssessmentWorker`, `ReasoningWorker`, `GovernanceWorker`). |
-| **`SOC/dashboard/`** | Analyst Console | React 19 analyst console featuring Incident Triage, Governance Approval Hub, MITRE ATT&CK Matrix Heatmap, and Fleet Manager. |
-| **`windows-telemetry/`** | Windows Endpoint Agent | Lightweight Windows telemetry collector (EventLog 4625/4688), rule engine, local outbox, heartbeat worker, and `netsh`/`taskkill` response executor. |
-| **`ubuntu-telemetry/`** | Linux Endpoint Agent | Zero-dependency Linux telemetry agent tailing `/var/log/auth.log`, detecting SSH brute-force/sudo anomalies, and enforcing `iptables` mitigations. |
-| **`ubuntu-server-telemetry/`** | Server Endpoint Agent | Planned dedicated server instrumentation for web and infrastructure logs. |
-| **`scripts/`** | Operational Tools | Standalone administration scripts, including `reset_soc_data.py` for one-click clean database re-initialization. |
+| **`SOC/backend/`** | Central SOC Server | FastAPI application hosting ingestion APIs, SQLite (default) or optional PostgreSQL + pgvector persistence, Threat Intel (TAXII 2.1), Threat Memory, and autonomous workers (`FusionWorker`, `MitreWorker`, `AssessmentWorker`, `ReasoningWorker`, `GovernanceWorker`, `MLShadowWorker`). |
+| **`SOC/dashboard/`** | Analyst Console | React 19 analyst console featuring Overview, Incidents, Investigation, ML Intelligence, Trust & Governance, MITRE ATT&CK Matrix, Endpoints, and System Health. |
+| **`windows-telemetry/`** | Windows Endpoint Agent | Windows telemetry collector (Security, System, Sysmon 1/3/10/22), 22 local rules + shadow Isolation Forest/XGBoost (`WindowsLocalMLEngine`), durable SQLite outbox, heartbeat worker, and governed `netsh`/`taskkill` response + rollback executor. |
+| **`ubuntu-telemetry/`** | Linux Endpoint Agent | Linux telemetry agent collecting `/var/log/auth.log`, `/proc`, and `/proc/net/tcp`, 12 local rules + shadow Isolation Forest/XGBoost (`UbuntuLocalMLEngine`), persistent exponential-backoff outbox, and governed `iptables`/process response + rollback executor. |
+| **`ubuntu-server-telemetry/`** | Server Endpoint Agent | Deferred to Future Scope (not part of active desktop/central runtime). |
+| **`ml/`** | Offline ML & Public Adapters | Offline dataset pipelines (`ml/auth_anomaly/`, `ml/lanl_benchmark/`, `ml/native_ml/`, `ml/public_datasets/`). Trained artifacts and datasets are stored externally outside Git. |
+| **`scripts/`** | Operational Tools | Standalone administration and evaluation scripts, including `reset_soc_data.py` and baseline/dataset runners. |
 
 ---
 
@@ -85,6 +86,8 @@ Real-Time Fleet Heatmap & Audit Verification
 ---
 
 ### 1. Central SOC Backend Setup
+Copy `.env.example` to `.env` and configure distinct tokens (`SOC_API_TOKEN`, `SOC_ADMIN_API_TOKEN`, `SOC_AGENT_API_TOKENS`) and an isolated `SOC_DB_PATH` when running in `EXECUTION_MODE=DEMONSTRATION` (real containment remains disabled via `SOC_REAL_CONTAINMENT_ENABLED=false`).
+
 ```bash
 cd SOC/backend
 
@@ -92,9 +95,10 @@ cd SOC/backend
 pip install -r requirements.txt
 
 # Start backend server (listening on port 8000)
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 - API Documentation (Swagger UI): `http://127.0.0.1:8000/docs`
+- Optional PostgreSQL + pgvector stack: `docker compose --profile postgres up --build`
 
 ---
 
@@ -123,7 +127,7 @@ powershell -ExecutionPolicy Bypass -File .\agent.ps1 run
 #### Ubuntu Telemetry Agent:
 ```bash
 cd ubuntu-telemetry
-sudo python3 main.py
+python3 main.py
 ```
 
 ---

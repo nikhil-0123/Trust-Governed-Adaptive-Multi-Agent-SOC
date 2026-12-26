@@ -79,8 +79,8 @@ It implements the local endpoint collection, normalization, local detection, and
   ```bash
   sudo usermod -a -G adm <telemetry_user>
   ```
-- **Zero Attack Payloads / Remediation:**
-  The collector performs observation and local detection only. It never executes shell commands on behalf of remote systems or modifies system configurations.
+- **Governed Response & Simulation Safety:**
+  The agent supports governed response execution and rollback (`UbuntuResponseExecutor`, `COMMAND_CONTRACT_W4_V1`) via authenticated heartbeat/command polling, with real OS containment disabled by default in `DEMONSTRATION` and `SIMULATION` modes.
 - **Untrusted Input Treatment:**
   All log lines and process strings are treated as untrusted input. Message lengths are bounded and malformed lines are safely handled without unhandled exceptions.
 - **Credential Protection:**
@@ -96,20 +96,29 @@ Configure the agent using environment variables or a `.env` file:
 # General
 APP_NAME="TGAM-SOC Ubuntu Telemetry"
 APP_VERSION=0.1.0
-ENVIRONMENT=production
+ENVIRONMENT=development
+EXECUTION_MODE=DEMONSTRATION
 LOG_LEVEL=INFO
 
 # Collector
 AUTH_LOG_PATH=/var/log/auth.log
+ENABLE_PROCESS_COLLECTION=true
+ENABLE_NETWORK_COLLECTION=true
 UBUNTU_EVENT_BATCH_SIZE=100
 UBUNTU_EVENT_POLL_INTERVAL_SECONDS=5
 
 # Central SOC API Transport
-SOC_API_URL=https://soc.example.internal:8000/api/v1/detection-events
-SOC_API_TOKEN=<CHANGE_ME_STATIC_BEARER_TOKEN>
+SOC_API_URL=http://127.0.0.1:8000/api/v1/detection-events
+SOC_API_TOKEN=<replace-with-endpoint-token>
+SOC_AGENT_API_TOKEN=<replace-with-distinct-agent-token>
 
 # Filtering Thresholds
 MEDIUM_CONFIDENCE_THRESHOLD=0.8
+
+# Endpoint-Local ML (Shadow-only; 12 local rules + UbuntuLocalMLEngine)
+UBUNTU_ML_TRANSPORT_ENABLED=false
+# UBUNTU_LOCAL_IFOREST_MANIFEST=/path/to/iforest/model_manifest.json
+# UBUNTU_LOCAL_XGB_MANIFEST=/path/to/xgb/model_manifest.json
 ```
 
 ---
